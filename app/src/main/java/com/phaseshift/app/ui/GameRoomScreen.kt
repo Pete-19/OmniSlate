@@ -1,0 +1,907 @@
+package com.phaseshift.app.ui
+
+import android.provider.OpenableColumns
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.phaseshift.app.data.network.MultiplayerRole
+import com.phaseshift.app.data.network.PeerSeatStatus
+import com.phaseshift.app.data.network.RoomPhase
+import com.phaseshift.app.data.network.RoomSeatInfo
+import com.phaseshift.app.data.network.StartingPlayerRule
+import com.phaseshift.app.data.persistence.SavedDeck
+import com.phaseshift.app.domain.deck.DeckZone
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun GameRoomScreen(
+    viewModel: MainViewModel,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    val clipboardManager = LocalClipboardManager.current
+
+    val role by viewModel.multiplayerRole.collectAsStateWithLifecycle()
+    val localSeatPlayerId by viewModel.localSeatPlayerId.collectAsStateWithLifecycle()
+    val localFriendCode by viewModel.localFriendCode.collectAsStateWithLifecycle()
+    val savedFriends by viewModel.savedFriends.collectAsStateWithLifecycle()
+    val onlineFriends by viewModel.onlineFriends.collectAsStateWithLifecycle()
+    val hostSeats by viewModel.hostSeats.collectAsStateWithLifecycle()
+    val guestStatus by viewModel.guestStatus.collectAsStateWithLifecycle()
+    val guestAnswerCode by viewModel.guestAnswerCode.collectAsStateWithLifecycle()
+    val guestError by viewModel.guestError.collectAsStateWithLifecycle()
+    val transportLabel by viewModel.multiplayerTransportLabel.collectAsStateWithLifecycle()
+    val incomingInvite by viewModel.incomingInvite.collectAsStateWithLifecycle()
+
+    val isResumingMatch by viewModel.isResumingMultiplayerMatch.collectAsStateWithLifecycle()
+    val activeMatchState by viewModel.activeMatchState.collectAsStateWithLifecycle()
+    val roomState by viewModel.lobbyRoomState.collectAsStateWithLifecycle()
+    val isLocalGuestReady by viewModel.isLocalGuestReady.collectAsStateWithLifecycle()
+    val sessionSideboardEntries by viewModel.sessionSideboardEntries.collectAsStateWithLifecycle()
+    val hasSessionSideboardSwaps by viewModel.hasSessionSideboardSwaps.collectAsStateWithLifecycle()
+
+    val deckNameInput by viewModel.deckNameInput.collectAsStateWithLifecycle()
+    val deckParseResult by viewModel.deckParseResult.collectAsStateWithLifecycle()
+    val selectedCommanderName by viewModel.selectedCommanderName.collectAsStateWithLifecycle()
+    val savedDecks by viewModel.savedDecks.collectAsStateWithLifecycle()
+
+    var showSavedDecksPopup by remember { mutableStateOf(false) }
+    var showCommanderPickerDialog by remember { mutableStateOf(false) }
+    var showSideboardModal by remember { mutableStateOf(false) }
+    var showInviteFriendsDialog by remember { mutableStateOf(false) }
+    var inspectedRoomSeat by remember { mutableStateOf<RoomSeatInfo?>(null) }
+    var showForceLaunchConfirm by remember { mutableStateOf(false) }
+    var showLeaveRoomConfirm by remember { mutableStateOf(false) }
+    var deckPendingDeletion by remember { mutableStateOf<SavedDeck?>(null) }
+    var showEditLeavesRoomWarning by remember { mutableStateOf(false) }
+    var deckPendingEditInBuilder by remember { mutableStateOf<SavedDeck?>(null) }
+
+    val onlineFriendCount = remember(savedFriends, onlineFriends) {
+        savedFriends.count { onlineFriends[it.friendCode.uppercase()]?.isOnline == true }
+    }
+
+    val deckFileLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            val fileName = runCatching {
+                context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+                    val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (nameIdx >= 0 && cursor.moveToFirst()) cursor.getString(nameIdx) else null
+                }
+            }.getOrNull()
+            viewModel.importDeckFromUri(uri, fallbackFileName = fileName)
+        }
+    }
+
+    BackHandler {
+        showLeaveRoomConfirm = true
+    }
+
+    val activeRoom = roomState
+
+    Scaffold(
+        modifier = modifier.fillMaxSize(),
+        containerColor = MaterialTheme.colorScheme.background,
+        topBar = {
+            TopAppBar(
+                title = {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.primaryContainer,
+                            border = BorderStroke(
+                                1.dp,
+                                MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)
+                            ),
+                            modifier = Modifier.size(36.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = ArenaIcons.Bolt,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(19.dp)
+                                )
+                            }
+                        }
+                        Column {
+                            Text(
+                                text = when {
+                                    isResumingMatch -> "Reconnect Room #${activeMatchState?.matchId.orEmpty()}"
+                                    activeRoom?.phase == RoomPhase.POST_MATCH -> "Post-Match Room"
+                                    else -> "Game Room"
+                                },
+                                style = MaterialTheme.typography.titleLarge,
+                                fontWeight = FontWeight.ExtraBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = if (role == MultiplayerRole.GUEST) {
+                                    "Guest • $transportLabel"
+                                } else {
+                                    "Host • $transportLabel"
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                },
+                actions = {
+                    Row(
+                        modifier = Modifier.padding(end = 12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        if (role != MultiplayerRole.GUEST) {
+                            FilledTonalButton(
+                                onClick = {
+                                    viewModel.refreshFriendsOnlineStatus()
+                                    showInviteFriendsDialog = true
+                                },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                modifier = Modifier.height(32.dp)
+                            ) {
+                                Icon(
+                                    imageVector = ArenaIcons.People,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Spacer(modifier = Modifier.width(5.dp))
+                                Text(
+                                    text = if (onlineFriendCount > 0) "Invite ($onlineFriendCount)" else "Invite Friends",
+                                    style = MaterialTheme.typography.labelMedium
+                                )
+                            }
+                        }
+                        OutlinedButton(
+                            onClick = { showLeaveRoomConfirm = true },
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.6f)),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                            modifier = Modifier.height(32.dp)
+                        ) {
+                            Text(
+                                text = "Leave",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        }
+                    }
+                },
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.background
+                )
+            )
+        }
+    ) { innerPadding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+                .verticalScrollWithIndicator(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp)
+        ) {
+            val currentInvite = incomingInvite
+            if (currentInvite != null) {
+                IncomingInviteBanner(
+                    invite = currentInvite,
+                    onAccept = { viewModel.acceptIncomingInvite(currentInvite) },
+                    onDismiss = viewModel::dismissIncomingInvite
+                )
+            }
+
+            // 1. Post-Match Banner & Series Scoreboard
+            if (activeRoom != null && (activeRoom.phase == RoomPhase.POST_MATCH || activeRoom.gamesPlayed > 0)) {
+                PostMatchScoreboardBanner(roomState = activeRoom)
+            }
+
+            // 2. Room Match Rules Card (Starting Life, Who Goes First, Hand Size, Open Decklists)
+            if (!isResumingMatch && activeRoom != null) {
+                RoomRulesConfigCard(
+                    roomState = activeRoom,
+                    isHost = role != MultiplayerRole.GUEST,
+                    onSelectStartingLife = viewModel::updateRoomStartingLife,
+                    onSelectStartingHandSize = viewModel::updateRoomStartingHandSize,
+                    onSelectStartingPlayer = viewModel::updateRoomStartingPlayer,
+                    onToggleOpenDecklists = viewModel::toggleRoomOpenDecklists,
+                    onRollHighDie = viewModel::rollHighDieInRoom
+                )
+            }
+
+            // 3. Room Seats, Public Deck Profiles & Ready / Launch Controls
+            ArenaSectionCard(
+                accentColor = MaterialTheme.colorScheme.primary
+            ) {
+                val connectedCount = hostSeats.count { it.status == PeerSeatStatus.CONNECTED }
+
+                ArenaSectionHeader(
+                    title = "Players in Room",
+                    subtitle = if (role == MultiplayerRole.GUEST) {
+                        if (guestStatus == PeerSeatStatus.CONNECTED) {
+                            "Connected to Host • Load your deck below & Ready Up"
+                        } else {
+                            "Connecting to Host (${guestStatus.label})..."
+                        }
+                    } else {
+                        "$connectedCount guest${if (connectedCount == 1) "" else "s"} connected"
+                    },
+                    icon = ArenaIcons.People,
+                    accentColor = MaterialTheme.colorScheme.primary,
+                    trailing = if (role != MultiplayerRole.GUEST) {
+                        {
+                            FilledTonalButton(
+                                onClick = {
+                                    viewModel.refreshFriendsOnlineStatus()
+                                    showInviteFriendsDialog = true
+                                },
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                                modifier = Modifier.height(32.dp)
+                            ) {
+                                Icon(
+                                    imageVector = ArenaIcons.Plus,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("Invite Friends", style = MaterialTheme.typography.labelMedium)
+                            }
+                        }
+                    } else {
+                        null
+                    }
+                )
+
+                if (role == MultiplayerRole.GUEST && guestStatus != PeerSeatStatus.CONNECTED) {
+                    LinearProgressIndicator(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(4.dp))
+                    )
+                }
+
+                if (activeRoom != null && activeRoom.seats.isNotEmpty()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        activeRoom.seats.forEach { seat ->
+                            val isDesignatedFirst = when (activeRoom.startingPlayerRule) {
+                                StartingPlayerRule.HOST -> seat.isHost
+                                StartingPlayerRule.SEAT -> activeRoom.designatedFirstPlayerId == seat.seatPlayerId
+                                StartingPlayerRule.LAST_LOSER -> activeRoom.lastLoserSeatId == seat.seatPlayerId
+                                StartingPlayerRule.RANDOM -> false
+                            }
+                            RoomSeatCard(
+                                seat = seat,
+                                isLocalSeat = seat.seatPlayerId == localSeatPlayerId,
+                                isDesignatedFirst = isDesignatedFirst,
+                                onInspectDeck = { inspectedRoomSeat = it }
+                            )
+                        }
+                    }
+                }
+
+                if (role == MultiplayerRole.GUEST) {
+                    val parseResult = deckParseResult
+                    val hasLocalDeck = ((parseResult?.totalResolvedCount ?: 0) +
+                        (parseResult?.unrecognizedCards?.sumOf { it.quantity } ?: 0)) > 0
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Button(
+                            onClick = viewModel::toggleLocalGuestReady,
+                            enabled = hasLocalDeck && guestStatus == PeerSeatStatus.CONNECTED,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = if (isLocalGuestReady) {
+                                    MaterialTheme.colorScheme.tertiary
+                                } else {
+                                    MaterialTheme.colorScheme.primary
+                                }
+                            ),
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                        ) {
+                            Icon(
+                                imageVector = if (isLocalGuestReady) ArenaIcons.Check else ArenaIcons.Play,
+                                contentDescription = null,
+                                modifier = Modifier.size(17.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = if (isLocalGuestReady) "✓ Ready! (Tap to Unready)" else "Ready Up for Match",
+                                fontWeight = FontWeight.ExtraBold,
+                                maxLines = 1
+                            )
+                        }
+
+                        if (activeMatchState != null && activeRoom?.phase == RoomPhase.IN_MATCH) {
+                            FilledTonalButton(
+                                onClick = { viewModel.navigateTo(AppDestination.TABLETOP) },
+                                modifier = Modifier.height(48.dp),
+                                shape = RoundedCornerShape(14.dp)
+                            ) {
+                                Text("Board", fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+
+                    if (!hasLocalDeck) {
+                        Text(
+                            text = "Select or import a deck below to enable Ready Up.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.secondary
+                        )
+                    }
+                } else {
+                    val connectedGuestSeats = activeRoom?.seats?.filter { !it.isHost && it.isConnected }.orEmpty()
+                    val allConnectedGuestsReady = connectedGuestSeats.isNotEmpty() &&
+                        connectedGuestSeats.all { it.isReady && it.deckSummary != null }
+                    val canLaunch = isResumingMatch || connectedCount > 0
+
+                    Button(
+                        onClick = {
+                            if (!isResumingMatch && !allConnectedGuestsReady && connectedGuestSeats.isNotEmpty()) {
+                                showForceLaunchConfirm = true
+                            } else {
+                                viewModel.launchHostMultiplayerMatch()
+                            }
+                        },
+                        enabled = canLaunch,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(50.dp)
+                    ) {
+                        Icon(
+                            imageVector = ArenaIcons.Play,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = when {
+                                isResumingMatch -> "Resume Saved Match ($connectedCount Connected)"
+                                allConnectedGuestsReady -> "Launch Match (All Ready ✓)"
+                                connectedCount > 0 -> "Launch Match (${connectedGuestSeats.count { it.isReady }}/$connectedCount Ready)"
+                                else -> "Waiting for Friend to Connect..."
+                            },
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.ExtraBold
+                        )
+                    }
+
+                    if (!canLaunch) {
+                        OutlinedButton(
+                            onClick = {
+                                viewModel.refreshFriendsOnlineStatus()
+                                showInviteFriendsDialog = true
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Icon(
+                                imageVector = ArenaIcons.People,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = if (onlineFriendCount > 0) {
+                                    "Invite Friends to Room ($onlineFriendCount Online)"
+                                } else {
+                                    "Invite Friends to Room"
+                                },
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                }
+            }
+
+            // 4. Your Room Loadout (Deck Loading, Commander & Sideboard live inside the Room!)
+            if (!isResumingMatch) {
+                val parseResult = deckParseResult
+                val totalCards = (parseResult?.totalResolvedCount ?: 0) +
+                    (parseResult?.unrecognizedCards?.sumOf { it.quantity } ?: 0)
+                val equippedSavedDeck = remember(savedDecks, deckNameInput) {
+                    savedDecks.firstOrNull { deckNameInput.equals(it.name, ignoreCase = true) }
+                }
+
+                ArenaSectionCard {
+                    ArenaSectionHeader(
+                        title = "Your Deck Loadout",
+                        subtitle = if (totalCards > 0) {
+                            "${deckNameInput.ifBlank { "Loaded Deck" }} ($totalCards cards)" +
+                                (if (hasSessionSideboardSwaps) " • Sideboarded ✓" else "") +
+                                " • Cmdr: ${selectedCommanderName ?: "None"}"
+                        } else {
+                            "Load or import your deck for this match"
+                        },
+                        icon = ArenaIcons.Cards,
+                        accentColor = MaterialTheme.colorScheme.primary,
+                        trailing = {
+                            if (savedDecks.isNotEmpty()) {
+                                Button(
+                                    onClick = { showSavedDecksPopup = true },
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                                    modifier = Modifier.height(32.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = ArenaIcons.Folder,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(5.dp))
+                                    Text("Select Deck (${savedDecks.size})", style = MaterialTheme.typography.labelMedium)
+                                }
+                            }
+                        }
+                    )
+
+                    if (equippedSavedDeck != null) {
+                        SavedDeckRow(
+                            deck = equippedSavedDeck,
+                            isActivePlayerDeck = true,
+                            isSelectedAsOpponent = false,
+                            showOpponentToggle = false,
+                            onLoadForPlayer = {},
+                            onEditDeck = {
+                                deckPendingEditInBuilder = equippedSavedDeck
+                                showEditLeavesRoomWarning = true
+                            },
+                            onDelete = { deckPendingDeletion = equippedSavedDeck }
+                        )
+                    } else if (totalCards > 0) {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Text(
+                                            text = deckNameInput.ifBlank { "Loaded Deck" },
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                        ArenaStatusPill(
+                                            text = "Equipped (You)",
+                                            color = MaterialTheme.colorScheme.primary
+                                        )
+                                    }
+                                    Text(
+                                        text = "$totalCards cards • Cmdr: ${selectedCommanderName ?: "None"}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        deckPendingEditInBuilder = null
+                                        showEditLeavesRoomWarning = true
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                    modifier = Modifier.height(32.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = ArenaIcons.Edit,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(13.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text("Edit", style = MaterialTheme.typography.labelMedium)
+                                }
+                            }
+                        }
+                    }
+
+                    if (totalCards > 0) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            FilledTonalButton(
+                                onClick = { showCommanderPickerDialog = true },
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(
+                                    imageVector = ArenaIcons.Crown,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Spacer(modifier = Modifier.width(5.dp))
+                                Text("Commander", maxLines = 1)
+                            }
+                            FilledTonalButton(
+                                onClick = { showSideboardModal = true },
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(
+                                    imageVector = ArenaIcons.Layers,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Spacer(modifier = Modifier.width(5.dp))
+                                val sbQty = sessionSideboardEntries
+                                    .filter { it.zone == DeckZone.SIDEBOARD }
+                                    .sumOf { it.quantity }
+                                Text(
+                                    text = if (sbQty > 0) "Sideboard ($sbQty)" else "Sideboard",
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        if (savedDecks.size > 1 || (savedDecks.isNotEmpty() && equippedSavedDeck == null)) {
+                            OutlinedButton(
+                                onClick = { showSavedDecksPopup = true },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                                modifier = Modifier.weight(1.1f)
+                            ) {
+                                Icon(
+                                    imageVector = ArenaIcons.Cards,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Change Deck", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
+                        OutlinedButton(
+                            onClick = { deckFileLauncher.launch(arrayOf("*/*")) },
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                imageVector = ArenaIcons.Folder,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Load File", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                val clip = clipboardManager.getText()?.text
+                                if (!clip.isNullOrBlank()) {
+                                    viewModel.importDeckFromClipboardText(clip)
+                                }
+                            },
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                imageVector = ArenaIcons.Clipboard,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Paste List", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                }
+            }
+
+            // 5. Room Roll-Off & Quick Status / Chat Card
+            if (activeRoom != null) {
+                RoomRollAndChatCard(
+                    chatLog = activeRoom.chatLog,
+                    onSendChat = viewModel::sendRoomChatMessage,
+                    onRollHighDie = viewModel::rollHighDieInRoom
+                )
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+        }
+    }
+
+    if (showSavedDecksPopup) {
+        SavedDecksPopupModal(
+            savedDecks = savedDecks,
+            activeDeckName = deckNameInput,
+            showOpponentControls = false,
+            onLoadForPlayer = { saved ->
+                viewModel.loadSavedDeck(saved)
+                showSavedDecksPopup = false
+            },
+            onEditDeck = { saved ->
+                deckPendingEditInBuilder = saved
+                showEditLeavesRoomWarning = true
+            },
+            onDeleteDeck = { saved -> deckPendingDeletion = saved },
+            onBuildOrImportNew = {
+                deckPendingEditInBuilder = null
+                showEditLeavesRoomWarning = true
+            },
+            onDismiss = { showSavedDecksPopup = false }
+        )
+    }
+
+    if (showEditLeavesRoomWarning) {
+        val targetDeck = deckPendingEditInBuilder
+        AlertDialog(
+            onDismissRequest = {
+                showEditLeavesRoomWarning = false
+                deckPendingEditInBuilder = null
+            },
+            title = {
+                Text(
+                    text = if (targetDeck != null) {
+                        "Leave Game Room to Edit \"${targetDeck.name}\"?"
+                    } else {
+                        "Leave Game Room to Open Deck Builder?"
+                    },
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Text(
+                    text = if (role == MultiplayerRole.GUEST) {
+                        "Opening the Deck Builder will leave this Game Room and disconnect you from the Host.\n\nTip: You can still swap cards using In-Room Sideboarding or change your Commander without leaving the room."
+                    } else {
+                        "Opening the Deck Builder will close this Game Room and disconnect any players in the room.\n\nTip: You can still swap cards using In-Room Sideboarding or change your Commander without leaving the room."
+                    }
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val deckToEdit = deckPendingEditInBuilder
+                        showEditLeavesRoomWarning = false
+                        deckPendingEditInBuilder = null
+                        showSavedDecksPopup = false
+                        if (deckToEdit != null) {
+                            viewModel.openDeckBuilderWithSavedDeck(deckToEdit)
+                        } else {
+                            viewModel.openDeckBuilderWithActiveDeck()
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError
+                    )
+                ) {
+                    Text("Leave Room & Edit", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        showEditLeavesRoomWarning = false
+                        deckPendingEditInBuilder = null
+                    }
+                ) {
+                    Text("Stay in Room")
+                }
+            }
+        )
+    }
+
+    val currentParsedForCmd = deckParseResult
+    if (currentParsedForCmd != null && showCommanderPickerDialog) {
+        CommanderPickerDialog(
+            parseResult = currentParsedForCmd,
+            selectedCommanderName = selectedCommanderName,
+            onSelectCommander = { chosen ->
+                viewModel.selectCommanderName(chosen)
+                showCommanderPickerDialog = false
+            },
+            onDismiss = { showCommanderPickerDialog = false }
+        )
+    }
+
+    if (showSideboardModal) {
+        SideboardSwapModal(
+            deckName = deckNameInput.ifBlank { "Loaded Deck" },
+            entries = sessionSideboardEntries,
+            hasSwaps = hasSessionSideboardSwaps,
+            onSwapCard = viewModel::swapSessionSideboardCard,
+            onResetSwaps = viewModel::resetSessionSideboardSwaps,
+            onDismiss = { showSideboardModal = false }
+        )
+    }
+
+    if (showInviteFriendsDialog) {
+        RoomInviteFriendsDialog(
+            role = role,
+            localFriendCode = localFriendCode,
+            savedFriends = savedFriends,
+            onlineFriends = onlineFriends,
+            hostSeats = hostSeats,
+            guestAnswerCode = guestAnswerCode,
+            guestError = guestError,
+            onScanFriends = viewModel::refreshFriendsOnlineStatus,
+            onAddFriendByCode = viewModel::addFriendByCode,
+            onConfirmFriendRequest = viewModel::confirmFriendRequest,
+            onDenyOrCancelFriendRequest = viewModel::denyOrCancelFriendRequest,
+            onInviteAndConnectFriend = { friend ->
+                viewModel.inviteAndConnectFriend(friend)
+            },
+            onRemoveFriend = viewModel::removeSavedFriend,
+            onCopyCode = { code -> clipboardManager.setText(AnnotatedString(code)) },
+            onReadClipboard = { clipboardManager.getText()?.text.orEmpty() },
+            onGenerateHostOffer = viewModel::generateHostOfferForSeat,
+            onAcceptGuestAnswer = viewModel::acceptGuestAnswerForSeat,
+            onAcceptHostOffer = viewModel::acceptHostOfferAndGenerateAnswer,
+            onDismiss = { showInviteFriendsDialog = false }
+        )
+    }
+
+    inspectedRoomSeat?.let { targetSeat ->
+        val canViewFull = (roomState?.openDecklists == true) ||
+            (targetSeat.seatPlayerId == localSeatPlayerId)
+        DeckProfileDialog(
+            seat = targetSeat,
+            canViewFullCardList = canViewFull,
+            onDismiss = { inspectedRoomSeat = null }
+        )
+    }
+
+    if (showForceLaunchConfirm) {
+        AlertDialog(
+            onDismissRequest = { showForceLaunchConfirm = false },
+            title = { Text("Not All Players Ready", fontWeight = FontWeight.Bold) },
+            text = {
+                Text("One or more connected guests are still selecting a deck or haven't tapped Ready. Launch the match anyway?")
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showForceLaunchConfirm = false
+                        viewModel.launchHostMultiplayerMatch()
+                    }
+                ) {
+                    Text("Launch Anyway", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showForceLaunchConfirm = false }) {
+                    Text("Wait")
+                }
+            }
+        )
+    }
+
+    if (showLeaveRoomConfirm) {
+        AlertDialog(
+            onDismissRequest = { showLeaveRoomConfirm = false },
+            title = { Text("Leave Game Room?", fontWeight = FontWeight.Bold) },
+            text = {
+                Text("Disconnect from the current Game Room and return to the Multiplayer Lobby?")
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showLeaveRoomConfirm = false
+                        viewModel.leaveGameRoomToLobby()
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError
+                    )
+                ) {
+                    Text("Leave Room", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showLeaveRoomConfirm = false }) {
+                    Text("Stay")
+                }
+            }
+        )
+    }
+
+    val pendingDeleteDeck = deckPendingDeletion
+    if (pendingDeleteDeck != null) {
+        AlertDialog(
+            onDismissRequest = { deckPendingDeletion = null },
+            title = {
+                Text(
+                    text = "Delete \"${pendingDeleteDeck.name}\"?",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Text(
+                    text = "Are you sure you want to permanently delete this saved deck (${pendingDeleteDeck.cardCount} cards • ${pendingDeleteDeck.formatLabel})?",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        viewModel.deleteSavedDeck(pendingDeleteDeck.deckId)
+                        deckPendingDeletion = null
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError
+                    )
+                ) {
+                    Icon(
+                        imageVector = ArenaIcons.Trash,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Delete Deck", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { deckPendingDeletion = null }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+}

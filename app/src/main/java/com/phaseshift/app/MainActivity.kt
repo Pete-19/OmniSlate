@@ -1,0 +1,179 @@
+package com.phaseshift.app
+
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
+import coil3.ImageLoader
+import coil3.SingletonImageLoader
+import coil3.disk.DiskCache
+import coil3.disk.directory
+import coil3.network.okhttp.OkHttpNetworkFetcherFactory
+import coil3.request.crossfade
+import com.phaseshift.app.data.network.MultiplayerRole
+import com.phaseshift.app.ui.AppDestination
+import com.phaseshift.app.ui.ArenaBottomNavigationBar
+import com.phaseshift.app.ui.ArenaGlobalTouchFeedbackWrapper
+import com.phaseshift.app.ui.GameRoomScreen
+import com.phaseshift.app.ui.HomeScreen
+import com.phaseshift.app.ui.MainViewModel
+import com.phaseshift.app.ui.MultiplayerLobbyScreen
+import com.phaseshift.app.ui.RoomMessageTopPopupBanner
+import com.phaseshift.app.ui.Slice1Screen
+import com.phaseshift.app.ui.TabletopScreen
+import com.phaseshift.app.ui.theme.PhaseShiftTheme
+import okhttp3.OkHttpClient
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        configureCoilImageLoader()
+        enableEdgeToEdge()
+        setContent {
+            PhaseShiftTheme {
+                val mainViewModel: MainViewModel = viewModel()
+                val destination by mainViewModel.currentDestination.collectAsStateWithLifecycle()
+                val activeMatch by mainViewModel.activeMatchState.collectAsStateWithLifecycle()
+                val localSeatPlayerId by mainViewModel.localSeatPlayerId.collectAsStateWithLifecycle()
+                val multiplayerRole by mainViewModel.multiplayerRole.collectAsStateWithLifecycle()
+                val areAllPlayersPresent by mainViewModel.areAllPlayersPresent.collectAsStateWithLifecycle()
+                val presentPlayerIds by mainViewModel.presentTabletopPlayerIds.collectAsStateWithLifecycle()
+                val canUndo by mainViewModel.canUndo.collectAsStateWithLifecycle()
+                val savedFriends by mainViewModel.savedFriends.collectAsStateWithLifecycle()
+                val onlineFriends by mainViewModel.onlineFriends.collectAsStateWithLifecycle()
+                val incomingInvite by mainViewModel.incomingInvite.collectAsStateWithLifecycle()
+                val incomingRoomMessagePopup by mainViewModel.incomingRoomMessagePopup.collectAsStateWithLifecycle()
+                val matchElapsedSeconds by mainViewModel.matchElapsedSeconds.collectAsStateWithLifecycle()
+
+                val onlineFriendCount = remember(savedFriends, onlineFriends) {
+                    savedFriends.count { onlineFriends[it.friendCode.uppercase()]?.isOnline == true }
+                }
+
+                ArenaGlobalTouchFeedbackWrapper(modifier = Modifier.fillMaxSize()) {
+                    if (destination == AppDestination.TABLETOP && activeMatch != null) {
+                        val matchState = activeMatch!!
+                        TabletopScreen(
+                            matchState = matchState,
+                            localPlayerId = localSeatPlayerId,
+                            canUndo = canUndo,
+                            isMultiplayer = multiplayerRole != MultiplayerRole.SOLO || matchState.isMultiplayerMatch,
+                            areAllPlayersPresent = areAllPlayersPresent,
+                            presentPlayerIds = presentPlayerIds,
+                            isGuestPeer = multiplayerRole == MultiplayerRole.GUEST,
+                            matchElapsedSeconds = matchElapsedSeconds,
+                            onDispatchAction = mainViewModel::dispatchAction,
+                            onSpawnLinkedToken = mainViewModel::spawnLinkedTokenForCard,
+                            onSpawnCustomTokens = mainViewModel::spawnCustomTokens,
+                            onUndo = mainViewModel::undoLastAction,
+                            onRestartMatch = { mainViewModel.restartCurrentMatch() },
+                            onReturnToRoom = mainViewModel::returnAllPlayersToPostMatchRoom,
+                            onRequestSync = mainViewModel::requestBoardSyncFromHost,
+                            onTabletopPresenceChanged = mainViewModel::updateLocalTabletopPresence,
+                            onOpenMultiplayerLobby = { mainViewModel.enterGameRoom() },
+                            onExitToHome = { mainViewModel.navigateTo(AppDestination.HOME) }
+                        )
+                    } else if (destination == AppDestination.GAME_ROOM) {
+                        GameRoomScreen(viewModel = mainViewModel)
+                    } else {
+                        val effectiveTab = if (destination == AppDestination.TABLETOP) {
+                            AppDestination.HOME
+                        } else {
+                            destination
+                        }
+
+                        val navBar: @Composable () -> Unit = {
+                            ArenaBottomNavigationBar(
+                                currentDestination = effectiveTab,
+                                onlineFriendCount = onlineFriendCount,
+                                hasPendingInvite = incomingInvite != null,
+                                onSelectHome = { mainViewModel.selectTabDestination(AppDestination.HOME) },
+                                onSelectMultiplayer = { mainViewModel.selectTabDestination(AppDestination.MULTIPLAYER_LOBBY) },
+                                onSelectOracle = { mainViewModel.selectTabDestination(AppDestination.ORACLE_TOOLS) }
+                            )
+                        }
+
+                        Crossfade(
+                            targetState = effectiveTab,
+                            animationSpec = tween(durationMillis = 180),
+                            label = "ArenaMainNavigation"
+                        ) { tab ->
+                            when (tab) {
+                                AppDestination.HOME, AppDestination.TABLETOP, AppDestination.GAME_ROOM -> {
+                                    HomeScreen(
+                                        viewModel = mainViewModel,
+                                        bottomBar = navBar
+                                    )
+                                }
+                                AppDestination.MULTIPLAYER_LOBBY -> {
+                                    MultiplayerLobbyScreen(
+                                        viewModel = mainViewModel,
+                                        bottomBar = navBar
+                                    )
+                                }
+                                AppDestination.ORACLE_TOOLS -> {
+                                    Slice1Screen(
+                                        viewModel = mainViewModel,
+                                        onBackToHome = mainViewModel::navigateBackFromOracleTools,
+                                        bottomBar = navBar
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    RoomMessageTopPopupBanner(
+                        message = incomingRoomMessagePopup,
+                        onDismiss = mainViewModel::dismissIncomingRoomMessagePopup,
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .zIndex(50f)
+                            .statusBarsPadding()
+                            .padding(top = 8.dp, start = 14.dp, end = 14.dp)
+                    )
+                }
+            }
+        }
+    }
+
+    private fun configureCoilImageLoader() {
+        SingletonImageLoader.setSafe { context ->
+            val okHttpClient = OkHttpClient.Builder()
+                .addInterceptor { chain ->
+                    val request = chain.request().newBuilder()
+                        .header("User-Agent", "PhaseShift/1.0")
+                        .header("Accept", "image/*")
+                        .build()
+                    chain.proceed(request)
+                }
+                .build()
+
+            ImageLoader.Builder(context)
+                .components {
+                    add(OkHttpNetworkFetcherFactory(callFactory = { okHttpClient }))
+                }
+                .diskCache {
+                    DiskCache.Builder()
+                        .directory(context.cacheDir.resolve("scryfall_card_image_cache"))
+                        .maxSizeBytes(250L * 1024L * 1024L) // 250 MB offline cache
+                        .build()
+                }
+                .crossfade(true)
+                .build()
+        }
+    }
+}

@@ -1,0 +1,1334 @@
+package com.phaseshift.app
+
+import com.phaseshift.app.data.local.CardDao
+import com.phaseshift.app.data.local.OracleCard
+import com.phaseshift.app.data.persistence.MatchPersistenceRepository
+import com.phaseshift.app.data.remote.ScryfallBulkDataDto
+import com.phaseshift.app.data.remote.ScryfallCardDto
+import com.phaseshift.app.data.remote.ScryfallOracleSyncer
+import com.phaseshift.app.domain.deck.DeckParser
+import com.phaseshift.app.domain.deck.DeckZone
+import com.phaseshift.app.game.model.BattlefieldRow
+import com.phaseshift.app.game.model.CardInstance
+import com.phaseshift.app.game.model.GameAction
+import com.phaseshift.app.game.model.GameReducer
+import com.phaseshift.app.game.model.GameZone
+import com.phaseshift.app.game.model.MatchState
+import com.phaseshift.app.game.model.PlayerState
+import com.phaseshift.app.game.model.TurnPhase
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.nio.file.Files
+import java.util.zip.GZIPInputStream
+import java.util.zip.GZIPOutputStream
+
+class ExampleUnitTest {
+
+    @Test
+    fun scryfallBulkMetadataAndGzipJsonlStream_extractsCardsAndImages() {
+        val bulkMetadataJson = """
+            {
+              "object": "bulk_data",
+              "type": "oracle_cards",
+              "jsonl_download_uri": "https://data.scryfall.io/oracle-cards/oracle-cards.jsonl.gz",
+              "compressed_size": 12345678,
+              "updated_at": "2026-11-14T09:00:00.000+00:00"
+            }
+        """.trimIndent()
+
+        val bulkDto = ScryfallOracleSyncer.defaultJson.decodeFromString<ScryfallBulkDataDto>(bulkMetadataJson)
+        assertEquals("https://data.scryfall.io/oracle-cards/oracle-cards.jsonl.gz", bulkDto.jsonlDownloadUri)
+        assertEquals(12345678L, bulkDto.compressedSize)
+
+        val sampleJsonLines = """
+            {"id":"card-1","oracle_id":"oracle-sol-ring","name":"Sol Ring","mana_cost":"{1}","cmc":1.0,"type_line":"Artifact","oracle_text":"{T}: Add {C}{C}.","image_uris":{"normal":"https://cards.scryfall.io/normal/front/sol-ring.jpg"},"all_parts":[{"id":"part-1","component":"combo_piece","name":"Sol Ring"}]}
+            
+            {"id":"card-2","oracle_id":"oracle-delver","name":"Delver of Secrets // Insectile Aberration","cmc":1.0,"type_line":"Creature — Human Wizard // Creature — Human Insect","card_faces":[{"name":"Delver of Secrets","mana_cost":"{U}","type_line":"Creature — Human Wizard","oracle_text":"At the beginning of your upkeep, look at the top card of your library.","power":"1","toughness":"1","image_uris":{"normal":"https://cards.scryfall.io/normal/front/delver-front.jpg"}},{"name":"Insectile Aberration","mana_cost":"","type_line":"Creature — Human Insect","oracle_text":"Flying","power":"3","toughness":"2","image_uris":{"normal":"https://cards.scryfall.io/normal/back/delver-back.jpg"}}]}
+        """.trimIndent()
+
+        val gzippedBytes = ByteArrayOutputStream().use { byteOut ->
+            GZIPOutputStream(byteOut).bufferedWriter(Charsets.UTF_8).use { writer ->
+                writer.write(sampleJsonLines)
+            }
+            byteOut.toByteArray()
+        }
+
+        val cards = GZIPInputStream(ByteArrayInputStream(gzippedBytes))
+            .bufferedReader(Charsets.UTF_8)
+            .useLines { lines ->
+                lines
+                    .filter { it.isNotBlank() }
+                    .mapNotNull { line ->
+                        ScryfallOracleSyncer.defaultJson
+                            .decodeFromString<ScryfallCardDto>(line)
+                            .toEntity()
+                    }
+                    .toList()
+            }
+
+        assertEquals(2, cards.size)
+
+        val solRing = cards[0]
+        assertEquals("oracle-sol-ring", solRing.oracleId)
+        assertEquals("Sol Ring", solRing.name)
+        assertEquals("https://cards.scryfall.io/normal/front/sol-ring.jpg", solRing.imageUriNormal)
+        assertNull(solRing.backImageUri)
+        assertNotNull(solRing.allPartsJson)
+        assertTrue(solRing.allPartsJson!!.contains("combo_piece"))
+
+        val delver = cards[1]
+        assertEquals("oracle-delver", delver.oracleId)
+        assertEquals("https://cards.scryfall.io/normal/front/delver-front.jpg", delver.imageUriNormal)
+        assertEquals("https://cards.scryfall.io/normal/back/delver-back.jpg", delver.backImageUri)
+        assertEquals("1", delver.power)
+        assertEquals("1", delver.toughness)
+    }
+
+    @Test
+    fun deckParser_parsesPlaintextAndCockatriceXml_andFlagsUnrecognized() = runBlocking {
+        val fakeDao = FakeCardDao(
+            listOf(
+                OracleCard(
+                    oracleId = "oracle-sol-ring",
+                    name = "Sol Ring",
+                    manaCost = "{1}",
+                    cmc = 1.0,
+                    typeLine = "Artifact",
+                    oracleText = "{T}: Add {C}{C}.",
+                    power = null,
+                    toughness = null,
+                    imageUriNormal = "https://example.com/sol.jpg",
+                    backImageUri = null,
+                    allPartsJson = null
+                ),
+                OracleCard(
+                    oracleId = "oracle-bolt",
+                    name = "Lightning Bolt",
+                    manaCost = "{R}",
+                    cmc = 1.0,
+                    typeLine = "Instant",
+                    oracleText = "Lightning Bolt deals 3 damage to any target.",
+                    power = null,
+                    toughness = null,
+                    imageUriNormal = "https://example.com/bolt.jpg",
+                    backImageUri = null,
+                    allPartsJson = null
+                ),
+                OracleCard(
+                    oracleId = "oracle-negate",
+                    name = "Negate",
+                    manaCost = "{1}{U}",
+                    cmc = 2.0,
+                    typeLine = "Instant",
+                    oracleText = "Counter target noncreature spell.",
+                    power = null,
+                    toughness = null,
+                    imageUriNormal = "https://example.com/negate.jpg",
+                    backImageUri = null,
+                    allPartsJson = null
+                )
+            )
+        )
+        val parser = DeckParser(fakeDao)
+
+        val plaintextResult = parser.parse(
+            """
+            1 Sol Ring
+            4 Lightning Bolt
+            1 Totally Fake Card
+
+            Sideboard
+            2 Negate
+            """.trimIndent()
+        )
+        assertEquals(5, plaintextResult.mainboardCount)
+        assertEquals(2, plaintextResult.sideboardCount)
+        assertEquals(listOf("Totally Fake Card"), plaintextResult.unrecognizedNames)
+
+        val xmlResult = parser.parse(
+            """
+            <cockatrice_deck version="1">
+                <deckname>My XML Deck</deckname>
+                <zone name="main">
+                    <card number="1" name="Sol Ring"/>
+                    <card number="4" name="Lightning Bolt"/>
+                </zone>
+                <zone name="sideboard">
+                    <card number="2" name="Negate"/>
+                    <card number="1" name="Unknown Sideboard Card"/>
+                </zone>
+            </cockatrice_deck>
+            """.trimIndent()
+        )
+        assertEquals("My XML Deck", xmlResult.deckName)
+        assertEquals(com.phaseshift.app.domain.deck.DeckFormat.COCKATRICE_XML, xmlResult.detectedFormat)
+        assertEquals(5, xmlResult.mainboardCount)
+        assertEquals(2, xmlResult.sideboardCount)
+        assertEquals(1, xmlResult.unrecognizedCards.size)
+        assertEquals("Unknown Sideboard Card", xmlResult.unrecognizedCards.first().name)
+        assertEquals(DeckZone.SIDEBOARD, xmlResult.unrecognizedCards.first().zone)
+
+        // Verify MTGO .dek XML format
+        val mtgoResult = parser.parse(
+            """
+            <Deck Name="MTGO Burn">
+                <Cards CatID="1" Quantity="1" Sideboard="false" Name="Sol Ring" />
+                <Cards CatID="2" Quantity="4" Sideboard="false" Name="Lightning Bolt" />
+                <Cards CatID="3" Quantity="2" Sideboard="true" Name="Negate" />
+            </Deck>
+            """.trimIndent()
+        )
+        assertEquals("MTGO Burn", mtgoResult.deckName)
+        assertEquals(com.phaseshift.app.domain.deck.DeckFormat.MTGO_XML, mtgoResult.detectedFormat)
+        assertEquals(5, mtgoResult.mainboardCount)
+        assertEquals(2, mtgoResult.sideboardCount)
+
+        // Verify Magic Workstation (.mwDeck) format + Archidekt/Moxfield tags
+        val mwResult = parser.parse(
+            """
+            // NAME: MWS Classic
+            1 [CMM] Sol Ring *CMDR*
+            4 [LEA] Lightning Bolt *F* ^Have,#37d67a^
+            SB: 2 [MOM] Negate #Counter
+            """.trimIndent()
+        )
+        assertEquals("MWS Classic", mwResult.deckName)
+        assertEquals(com.phaseshift.app.domain.deck.DeckFormat.MWDECK, mwResult.detectedFormat)
+        assertEquals(1, mwResult.commanderCount)
+        assertEquals(4, mwResult.mainboardCount)
+        assertEquals(2, mwResult.sideboardCount)
+
+        // Verify JSON deck format
+        val jsonResult = parser.parse(
+            """
+            {
+              "name": "Moxfield JSON",
+              "commanders": [{"quantity": 1, "name": "Sol Ring"}],
+              "mainboard": [{"quantity": 4, "name": "Lightning Bolt"}],
+              "sideboard": [{"quantity": 2, "name": "Negate"}]
+            }
+            """.trimIndent()
+        )
+        assertEquals("Moxfield JSON", jsonResult.deckName)
+        assertEquals(com.phaseshift.app.domain.deck.DeckFormat.JSON, jsonResult.detectedFormat)
+        assertEquals(1, jsonResult.commanderCount)
+        assertEquals(4, jsonResult.mainboardCount)
+        assertEquals(2, jsonResult.sideboardCount)
+
+        // Verify CSV deck format (ManaBox / Archidekt CSV)
+        val csvResult = parser.parse(
+            """
+            Quantity,Name,Set,Zone
+            1,Sol Ring,CMM,Commander
+            4,"Lightning Bolt",2X2,Mainboard
+            2,Negate,MOM,Sideboard
+            """.trimIndent()
+        )
+        assertEquals(com.phaseshift.app.domain.deck.DeckFormat.CSV, csvResult.detectedFormat)
+        assertEquals(1, csvResult.commanderCount)
+        assertEquals(4, csvResult.mainboardCount)
+        assertEquals(2, csvResult.sideboardCount)
+    }
+
+    @Test
+    fun gameReducer_assignsRowsResetsOnZoneLeaveAndPersistsMatchState() = runBlocking {
+        val p1 = PlayerState(playerId = "p1", name = "Alice", life = 40)
+        val p2 = PlayerState(playerId = "p2", name = "Bob", life = 40)
+
+        val creatureCard = CardInstance(
+            instanceId = "c1",
+            oracleId = "o1",
+            name = "Grizzly Bears",
+            typeLine = "Creature — Bear",
+            power = "2",
+            toughness = "2",
+            ownerId = "p1",
+            controllerId = "p1",
+            zone = GameZone.HAND
+        )
+        val landCard = CardInstance(
+            instanceId = "c2",
+            oracleId = "o2",
+            name = "Forest",
+            typeLine = "Basic Land — Forest",
+            ownerId = "p1",
+            controllerId = "p1",
+            zone = GameZone.HAND
+        )
+
+        var state = MatchState(
+            matchId = "test_match_1",
+            players = listOf(p1, p2),
+            activePlayerId = "p1",
+            currentPhase = TurnPhase.MAIN_1,
+            turnNumber = 1,
+            cards = listOf(creatureCard, landCard)
+        )
+
+        // Move Creature and Land onto Battlefield -> Creature to FRONTLINE, Land to BACKLINE
+        state = GameReducer.reduce(state, GameAction.MoveCard(instanceId = "c1", targetZone = GameZone.BATTLEFIELD))
+        state = GameReducer.reduce(state, GameAction.MoveCard(instanceId = "c2", targetZone = GameZone.BATTLEFIELD))
+
+        val boardCreature = state.cards.first { it.instanceId == "c1" }
+        val boardLand = state.cards.first { it.instanceId == "c2" }
+        assertEquals(BattlefieldRow.FRONTLINE, boardCreature.row)
+        assertEquals(BattlefieldRow.BACKLINE, boardLand.row)
+
+        // Add targeting arrow from Creature to Opponent Player and to Land
+        state = GameReducer.reduce(
+            state,
+            GameAction.AddArrow(arrowId = "a1", sourceCardId = "c1", targetId = "PLAYER_p2")
+        )
+        state = GameReducer.reduce(
+            state,
+            GameAction.AddArrow(arrowId = "a2", sourceCardId = "c1", targetId = "c2")
+        )
+        assertEquals(2, state.arrows.size)
+
+        // Advancing phase automatically clears all targeting arrows
+        state = GameReducer.reduce(state, GameAction.AdvancePhase(passTurn = false))
+        assertTrue(state.arrows.isEmpty())
+
+        // Re-add an arrow and verify moving Creature to Graveyard also auto-removes attached arrows
+        state = GameReducer.reduce(
+            state,
+            GameAction.AddArrow(arrowId = "a3", sourceCardId = "c1", targetId = "PLAYER_p2")
+        )
+        assertEquals(1, state.arrows.size)
+
+        // Tap and add +1/+1 counter to Creature
+        state = GameReducer.reduce(state, GameAction.TapCard(instanceId = "c1"))
+        state = GameReducer.reduce(state, GameAction.ModifyCounter(instanceId = "c1", counterType = "+1/+1", delta = 2))
+        val buffedCreature = state.cards.first { it.instanceId == "c1" }
+        assertTrue(buffedCreature.isTapped)
+        assertEquals(2, buffedCreature.plusOneCounters)
+
+        // Move Creature to Graveyard -> resets tap, counters, and auto-removes attached arrows
+        state = GameReducer.reduce(state, GameAction.MoveCard(instanceId = "c1", targetZone = GameZone.GRAVEYARD))
+        val gyCreature = state.cards.first { it.instanceId == "c1" }
+        assertEquals(GameZone.GRAVEYARD, gyCreature.zone)
+        assertFalse(gyCreature.isTapped)
+        assertTrue(gyCreature.counters.isEmpty())
+        assertTrue(state.arrows.isEmpty())
+
+        // Verify StartMatch always starts with 0 cards on BATTLEFIELD/GRAVEYARD/EXILE/STACK, Commander in COMMAND, Sideboard in SIDEBOARD, and 7 in HAND
+        val initialPool = (1..12).map { idx ->
+            CardInstance(
+                instanceId = "init_$idx",
+                oracleId = "o_$idx",
+                name = "Card $idx",
+                typeLine = "Creature",
+                ownerId = "p1",
+                controllerId = "p1",
+                zone = when (idx) {
+                    1 -> GameZone.COMMAND
+                    2, 3 -> GameZone.SIDEBOARD
+                    else -> GameZone.BATTLEFIELD
+                }
+            )
+        }
+        var cleanStart = GameReducer.reduce(
+            state,
+            GameAction.StartMatch(
+                matchId = "clean_match",
+                players = listOf(p1, p2),
+                initialCards = initialPool,
+                startingHandSize = 7
+            )
+        )
+        assertEquals(1, cleanStart.turnNumber)
+        assertEquals(0, cleanStart.cards.count { it.zone == GameZone.BATTLEFIELD })
+        assertEquals(0, cleanStart.cards.count { it.zone == GameZone.GRAVEYARD })
+        assertEquals(1, cleanStart.cards.count { it.zone == GameZone.COMMAND })
+        assertEquals(2, cleanStart.cards.count { it.zone == GameZone.SIDEBOARD })
+        assertEquals(7, cleanStart.cards.count { it.zone == GameZone.HAND })
+        assertEquals(2, cleanStart.cards.count { it.zone == GameZone.LIBRARY })
+
+        // Tutor a card from LIBRARY onto BATTLEFIELD tapped and shuffle atomically
+        val tutoredCardId = cleanStart.cards.first { it.zone == GameZone.LIBRARY }.instanceId
+        cleanStart = GameReducer.reduce(
+            cleanStart,
+            GameAction.MoveCardAndShuffle(
+                cardId = tutoredCardId,
+                targetZone = GameZone.BATTLEFIELD,
+                enterTapped = true
+            )
+        )
+        val tutoredCard = cleanStart.cards.first { it.instanceId == tutoredCardId }
+        assertEquals(GameZone.BATTLEFIELD, tutoredCard.zone)
+        assertTrue(tutoredCard.isTapped)
+        assertEquals(1, cleanStart.cards.count { it.zone == GameZone.LIBRARY })
+
+        // Test MatchPersistenceRepository save/load/list/delete
+        val tempDir = Files.createTempDirectory("arena_saves_test").toFile()
+        try {
+            val repo = MatchPersistenceRepository(tempDir)
+            repo.saveMatch(state)
+
+            val summaries = repo.listSavedMatches()
+            assertEquals(1, summaries.size)
+            assertEquals("test_match_1", summaries.first().matchId)
+
+            val loaded = repo.loadMatch("test_match_1")
+            assertNotNull(loaded)
+            assertEquals(state.matchId, loaded!!.matchId)
+            assertEquals(2, loaded.cards.size)
+
+            repo.deleteMatch("test_match_1")
+            assertTrue(repo.listSavedMatches().isEmpty())
+        } finally {
+            tempDir.deleteRecursively()
+        }
+
+        // Verify mana symbol parser extracts standard, generic, tap, and hybrid pips
+        assertEquals(
+            listOf("G", "W", "U", "B"),
+            com.phaseshift.app.ui.parseManaSymbols("{G}{W}{U}{B}")
+        )
+        assertEquals(
+            listOf("2", "G/U", "T"),
+            com.phaseshift.app.ui.parseManaSymbols("{2}{G/U}: {T}")
+        )
+
+        // Verify backline partitioning splits Lands to one side (sorted) and non-Lands to the other side
+        val backlineMix = listOf(
+            CardInstance(instanceId = "b1", oracleId = "o1", name = "Sol Ring", typeLine = "Artifact", ownerId = "p1", controllerId = "p1", zone = GameZone.BATTLEFIELD),
+            CardInstance(instanceId = "b2", oracleId = "o2", name = "Island", typeLine = "Basic Land — Island", ownerId = "p1", controllerId = "p1", zone = GameZone.BATTLEFIELD),
+            CardInstance(instanceId = "b3", oracleId = "o3", name = "Arcane Signet", typeLine = "Artifact", ownerId = "p1", controllerId = "p1", zone = GameZone.BATTLEFIELD),
+            CardInstance(instanceId = "b4", oracleId = "o4", name = "Command Tower", typeLine = "Land", ownerId = "p1", controllerId = "p1", zone = GameZone.BATTLEFIELD)
+        )
+        val (lands, others) = com.phaseshift.app.ui.partitionBacklineCards(backlineMix)
+        assertEquals(listOf("Command Tower", "Island"), lands.map { it.name })
+        assertEquals(listOf("Arcane Signet", "Sol Ring"), others.map { it.name })
+
+        // Verify RollDie and actionLog record player attribution and dice/coin outcomes
+        cleanStart = GameReducer.reduce(
+            cleanStart,
+            GameAction.RollDie(playerId = "p1", sides = 20, result = 19)
+        )
+        cleanStart = GameReducer.reduce(
+            cleanStart,
+            GameAction.RollDie(playerId = "p2", sides = 2, result = 1)
+        )
+        assertTrue(cleanStart.actionLog.any { it.actorName == "Alice" && it.message == "Rolled d20 → 19" })
+        assertTrue(cleanStart.actionLog.any { it.actorName == "Bob" && it.message == "Flipped a coin → HEADS" })
+    }
+
+    @Test
+    fun webrtcSignalingAndNetworkEnvelope_roundTripsAndHandlesJoinSeat() {
+        val offerPayload = com.phaseshift.app.data.network.SignalingPayload(
+            type = "offer",
+            sdp = "v=0\r\no=- 12345 2 IN IP4 127.0.0.1\r\ns=-\r\n",
+            candidates = listOf(
+                com.phaseshift.app.data.network.IceCandidateDto(
+                    sdpMid = "0",
+                    sdpMLineIndex = 0,
+                    sdp = "candidate:1 1 UDP 2122252543 192.168.1.50 54321 typ host"
+                )
+            ),
+            seatPlayerId = "opponent_1",
+            matchId = "match_42"
+        )
+
+        val encodedOffer = com.phaseshift.app.data.network.SignalingCodec.encode(offerPayload)
+        assertTrue(encodedOffer.startsWith(com.phaseshift.app.data.network.SignalingCodec.CODE_PREFIX))
+
+        val decodedOffer = com.phaseshift.app.data.network.SignalingCodec.decode(encodedOffer)
+        assertEquals(offerPayload, decodedOffer)
+
+        // Verify JoinSeat action + NetworkEnvelope GZIP wire round-trip
+        val guestDeckCards = (1..10).map { idx ->
+            CardInstance(
+                instanceId = "guest_c_$idx",
+                oracleId = "o_$idx",
+                name = "Guest Card $idx",
+                typeLine = "Creature",
+                ownerId = "opponent_1",
+                controllerId = "opponent_1",
+                zone = if (idx == 1) GameZone.COMMAND else GameZone.LIBRARY
+            )
+        }
+        val joinAction = GameAction.JoinSeat(
+            playerId = "opponent_1",
+            playerName = "Guest Bob",
+            deckCards = guestDeckCards,
+            startingLife = 40,
+            startingHandSize = 7,
+            randomSeed = 99L
+        )
+
+        val reqBytes = com.phaseshift.app.data.network.NetworkEnvelopeCodec.encodeToGzipBytes(
+            com.phaseshift.app.data.network.NetworkEnvelope.ActionRequest(
+                senderPlayerId = "opponent_1",
+                action = joinAction
+            )
+        )
+        val decodedReq = com.phaseshift.app.data.network.NetworkEnvelopeCodec.decodeFromBytes(
+            bytes = reqBytes,
+            isGzipped = true
+        ) as com.phaseshift.app.data.network.NetworkEnvelope.ActionRequest
+        assertEquals("opponent_1", decodedReq.senderPlayerId)
+
+        val initialHostState = MatchState(
+            matchId = "match_42",
+            players = listOf(
+                PlayerState(playerId = "player_1", name = "Host Alice", life = 40),
+                PlayerState(playerId = "opponent_1", name = "Seat 2", life = 40)
+            ),
+            activePlayerId = "player_1",
+            cards = emptyList()
+        )
+        val afterJoinState = GameReducer.reduce(initialHostState, decodedReq.action)
+        assertEquals("Guest Bob", afterJoinState.playerById("opponent_1")?.name)
+        assertEquals(
+            1,
+            afterJoinState.cardsInZone("opponent_1", GameZone.COMMAND).size
+        )
+        assertEquals(
+            7,
+            afterJoinState.cardsInZone("opponent_1", GameZone.HAND).size
+        )
+        assertEquals(
+            2,
+            afterJoinState.cardsInZone("opponent_1", GameZone.LIBRARY).size
+        )
+
+        val snapBytes = com.phaseshift.app.data.network.NetworkEnvelopeCodec.encodeToGzipBytes(
+            com.phaseshift.app.data.network.NetworkEnvelope.StateSnapshot(afterJoinState)
+        )
+        val decodedSnap = com.phaseshift.app.data.network.NetworkEnvelopeCodec.decodeFromBytes(
+            bytes = snapBytes,
+            isGzipped = true
+        ) as com.phaseshift.app.data.network.NetworkEnvelope.StateSnapshot
+        assertEquals("match_42", decodedSnap.matchState.matchId)
+        assertEquals(10, decodedSnap.matchState.cards.size)
+
+        // Verify FriendsRepository creates persistent 6-char code and stores Friends List
+        val tempDir = Files.createTempDirectory("arena_friends_test").toFile()
+        try {
+            runBlocking {
+                val friendsRepo = com.phaseshift.app.data.persistence.FriendsRepository(tempDir)
+                val profile = friendsRepo.getOrCreateLocalProfile("Alice")
+                assertEquals(6, profile.friendCode.length)
+                assertEquals("Alice", profile.displayName)
+
+                val added = friendsRepo.addOrUpdateFriend("k7m-9p2", "Bob", "192.168.1.25")
+                assertEquals(1, added.size)
+                assertEquals("K7M9P2", added.first().friendCode)
+                assertEquals("Bob", added.first().displayName)
+                assertEquals("192.168.1.25", added.first().lastKnownLanIp)
+            }
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun cockatriceSqlFilterAndDeckSerializer_buildsParameterizedQueriesAndRoundTripsCod() = runBlocking {
+        val atraxa = OracleCard(
+            oracleId = "oracle-atraxa",
+            name = "Atraxa, Praetors' Voice",
+            manaCost = "{G}{W}{U}{B}",
+            cmc = 4.0,
+            typeLine = "Legendary Creature — Phyrexian Angel Horror",
+            oracleText = "Flying, vigilance, deathtouch, lifelink",
+            power = "4",
+            toughness = "4",
+            imageUriNormal = null,
+            backImageUri = null,
+            allPartsJson = null
+        )
+        val solRing = OracleCard(
+            oracleId = "oracle-sol-ring",
+            name = "Sol Ring",
+            manaCost = "{1}",
+            cmc = 1.0,
+            typeLine = "Artifact",
+            oracleText = "{T}: Add {C}{C}.",
+            power = null,
+            toughness = null,
+            imageUriNormal = null,
+            backImageUri = null,
+            allPartsJson = null
+        )
+        val negate = OracleCard(
+            oracleId = "oracle-negate",
+            name = "Negate",
+            manaCost = "{1}{U}",
+            cmc = 2.0,
+            typeLine = "Instant",
+            oracleText = "Counter target noncreature spell.",
+            power = null,
+            toughness = null,
+            imageUriNormal = null,
+            backImageUri = null,
+            allPartsJson = null
+        )
+
+        val filter = com.phaseshift.app.domain.deck.CardSearchFilter(
+            nameQuery = "Atraxa",
+            oracleTextQuery = "vigilance",
+            selectedCardTypes = setOf("Creature"),
+            selectedColors = setOf(
+                com.phaseshift.app.domain.deck.MtgColor.WHITE,
+                com.phaseshift.app.domain.deck.MtgColor.BLUE
+            ),
+            colorMode = com.phaseshift.app.domain.deck.ColorFilterMode.INCLUDE_ALL,
+            exactCmc = 4,
+            powerFilter = ">=4",
+            legendaryOnly = true
+        )
+        assertTrue(filter.activeFilterCount >= 6)
+
+        val sqlQuery = com.phaseshift.app.domain.deck.OracleSqlQueryBuilder.buildFilteredSearchQuery(filter)
+        assertTrue(sqlQuery.sql.contains("SELECT * FROM oracle_cards"))
+        assertTrue(sqlQuery.sql.contains("Legendary"))
+        assertTrue(sqlQuery.sql.contains("cmc = ?"))
+
+        val editorEntries = listOf(
+            com.phaseshift.app.domain.deck.DeckEditorEntry(
+                name = atraxa.name,
+                quantity = 1,
+                zone = DeckZone.COMMANDER,
+                card = atraxa
+            ),
+            com.phaseshift.app.domain.deck.DeckEditorEntry(
+                name = solRing.name,
+                quantity = 1,
+                zone = DeckZone.MAIN,
+                card = solRing
+            ),
+            com.phaseshift.app.domain.deck.DeckEditorEntry(
+                name = negate.name,
+                quantity = 2,
+                zone = DeckZone.SIDEBOARD,
+                card = negate
+            )
+        )
+
+        val codXml = com.phaseshift.app.domain.deck.DeckSerializer.toCockatriceXml(
+            deckName = "Studio Test Deck",
+            entries = editorEntries
+        )
+        val parser = DeckParser(FakeCardDao(listOf(atraxa, solRing, negate)))
+        val reparsed = parser.parse(codXml)
+
+        assertEquals("Studio Test Deck", reparsed.deckName)
+        assertEquals(1, reparsed.commanderCount)
+        assertEquals(1, reparsed.mainboardCount)
+        assertEquals(2, reparsed.sideboardCount)
+    }
+
+    @Test
+    fun cockatriceBoardMechanics_directPhasesAttachmentsCloneManaAndStacking() {
+        val p1 = PlayerState(playerId = "p1", name = "Alice", life = 40)
+        val p2 = PlayerState(playerId = "p2", name = "Bob", life = 40)
+
+        val commander = CardInstance(
+            instanceId = "cmd_1",
+            oracleId = "o_cmd",
+            name = "Atraxa, Praetors' Voice",
+            typeLine = "Legendary Creature — Phyrexian Angel Horror",
+            power = "4",
+            toughness = "4",
+            ownerId = "p1",
+            controllerId = "p1",
+            zone = GameZone.COMMAND
+        )
+        val equipment = CardInstance(
+            instanceId = "eq_1",
+            oracleId = "o_eq",
+            name = "Swiftfoot Boots",
+            typeLine = "Artifact — Equipment",
+            ownerId = "p1",
+            controllerId = "p1",
+            zone = GameZone.BATTLEFIELD,
+            row = BattlefieldRow.BACKLINE
+        )
+        val monolith = CardInstance(
+            instanceId = "art_1",
+            oracleId = "o_mono",
+            name = "Basalt Monolith",
+            typeLine = "Artifact",
+            ownerId = "p1",
+            controllerId = "p1",
+            zone = GameZone.BATTLEFIELD,
+            isTapped = true,
+            row = BattlefieldRow.BACKLINE
+        )
+        val island1 = CardInstance(
+            instanceId = "isl_1",
+            oracleId = "o_isl",
+            name = "Island",
+            typeLine = "Basic Land — Island",
+            ownerId = "p1",
+            controllerId = "p1",
+            zone = GameZone.BATTLEFIELD,
+            row = BattlefieldRow.BACKLINE
+        )
+        val island2 = island1.copy(instanceId = "isl_2")
+        val islandTapped = island1.copy(instanceId = "isl_3", isTapped = true)
+
+        var state = MatchState(
+            matchId = "cockatrice_test",
+            players = listOf(p1, p2),
+            activePlayerId = "p1",
+            currentPhase = TurnPhase.MAIN_1,
+            turnNumber = 1,
+            cards = listOf(commander, equipment, monolith, island1, island2, islandTapped)
+        )
+
+        // 1. Cast Commander to Stack -> increments Commander Cast Count (+2 tax) AND Storm count
+        state = GameReducer.reduce(
+            state,
+            GameAction.MoveCard(instanceId = "cmd_1", targetZone = GameZone.STACK)
+        )
+        assertEquals(1, state.playerById("p1")?.commanderCastCount)
+        assertEquals(2, state.playerById("p1")?.commanderTax)
+        assertEquals(1, state.playerById("p1")?.stormCount)
+
+        // Resolve Commander to Battlefield
+        state = GameReducer.reduce(
+            state,
+            GameAction.MoveCard(instanceId = "cmd_1", targetZone = GameZone.BATTLEFIELD)
+        )
+
+        // 2. Attach Equipment to Commander & apply temporary +3/+1 pump + annotation
+        state = GameReducer.reduce(
+            state,
+            GameAction.AttachCard(sourceCardId = "eq_1", targetCardId = "cmd_1")
+        )
+        state = GameReducer.reduce(
+            state,
+            GameAction.UpdateCardMetadata(
+                instanceId = "cmd_1",
+                powerModDelta = 3,
+                toughnessModDelta = 1,
+                setAnnotation = "Hexproof / Haste",
+                updateAnnotation = true
+            )
+        )
+        val equippedCmd = state.cards.first { it.instanceId == "cmd_1" }
+        val attachedBoots = state.cards.first { it.instanceId == "eq_1" }
+        assertEquals("cmd_1", attachedBoots.attachedToCardId)
+        assertEquals("7/5", equippedCmd.formattedPowerToughness())
+        assertEquals("Hexproof / Haste", equippedCmd.annotation)
+
+        // 3. Smart Battlefield Grouping: 2 untapped Islands stack (x2), 1 tapped Island stays separate,
+        //    and Swiftfoot Boots nests under Atraxa!
+        val p1Board = state.cardsInZone("p1", GameZone.BATTLEFIELD)
+        val frontlineGroups = com.phaseshift.app.ui.groupBattlefieldCards(
+            laneCards = p1Board.filter { it.row == BattlefieldRow.FRONTLINE },
+            allControllerBattlefield = p1Board,
+            arrowCardIds = emptySet()
+        )
+        assertEquals(1, frontlineGroups.size)
+        assertEquals("cmd_1", frontlineGroups.first().primaryCard.instanceId)
+        assertEquals(listOf("eq_1"), frontlineGroups.first().attachedCards.map { it.instanceId })
+
+        val landGroups = com.phaseshift.app.ui.groupBattlefieldCards(
+            laneCards = p1Board.filter { it.typeLine.contains("Land", ignoreCase = true) },
+            allControllerBattlefield = p1Board,
+            arrowCardIds = emptySet()
+        )
+        assertEquals(2, landGroups.size)
+        assertEquals(2, landGroups.first { !it.primaryCard.isTapped }.stackCount)
+        assertEquals(1, landGroups.first { it.primaryCard.isTapped }.stackCount)
+
+        // 4. Clone Commander -> creates a token copy on battlefield
+        state = GameReducer.reduce(
+            state,
+            GameAction.CloneCard(sourceCardId = "cmd_1", newInstanceId = "cmd_clone")
+        )
+        val cloned = state.cards.first { it.instanceId == "cmd_clone" }
+        assertTrue(cloned.isToken)
+        assertEquals(GameZone.BATTLEFIELD, cloned.zone)
+        assertEquals("Copy", cloned.annotation)
+
+        // 5. Lock Basalt Monolith ("Does Not Untap") and verify UntapAll skips it while untapping Island
+        state = GameReducer.reduce(
+            state,
+            GameAction.UpdateCardMetadata(instanceId = "art_1", toggleDoesNotUntap = true)
+        )
+        state = GameReducer.reduce(state, GameAction.UntapAll(playerId = "p1"))
+        assertTrue(state.cards.first { it.instanceId == "art_1" }.isTapped)
+        assertFalse(state.cards.first { it.instanceId == "isl_3" }.isTapped)
+
+        // 6. Floating Mana Pool + Direct Phase Jump clears mana pool without passing turn
+        state = GameReducer.reduce(
+            state,
+            GameAction.UpdateManaPool(playerId = "p1", symbol = "U", delta = 3)
+        )
+        assertEquals(3, state.playerById("p1")?.totalFloatingMana)
+
+        state = GameReducer.reduce(
+            state,
+            GameAction.AdvancePhase(passTurn = false, targetPhase = TurnPhase.MAIN_2)
+        )
+        assertEquals(TurnPhase.MAIN_2, state.currentPhase)
+        assertEquals(1, state.turnNumber)
+        assertEquals(0, state.playerById("p1")?.totalFloatingMana)
+
+        // 7. Passing turn resets temporary P/T mods and Storm count, but preserves permanent annotation
+        state = GameReducer.reduce(state, GameAction.AdvancePhase(passTurn = true))
+        assertEquals(2, state.turnNumber)
+        assertEquals("p2", state.activePlayerId)
+        assertEquals(0, state.playerById("p1")?.stormCount)
+        val cmdNextTurn = state.cards.first { it.instanceId == "cmd_1" }
+        assertEquals("4/4", cmdNextTurn.formattedPowerToughness())
+        assertEquals("Hexproof / Haste", cmdNextTurn.annotation)
+
+        // 8. Moving Commander off Battlefield automatically detaches Swiftfoot Boots
+        state = GameReducer.reduce(
+            state,
+            GameAction.MoveCard(instanceId = "cmd_1", targetZone = GameZone.COMMAND)
+        )
+        assertNull(state.cards.first { it.instanceId == "eq_1" }.attachedToCardId)
+
+        // 9. Network GZIP serialization round-trips new GameAction & MatchState fields cleanly
+        val gz = com.phaseshift.app.data.network.NetworkEnvelopeCodec.encodeToGzipBytes(
+            com.phaseshift.app.data.network.NetworkEnvelope.StateSnapshot(state, seq = 7L)
+        )
+        val decoded = com.phaseshift.app.data.network.NetworkEnvelopeCodec.decodeFromBytes(
+            bytes = gz,
+            isGzipped = true
+        ) as com.phaseshift.app.data.network.NetworkEnvelope.StateSnapshot
+        assertEquals(state.turnNumber, decoded.matchState.turnNumber)
+        assertTrue(decoded.matchState.cards.first { it.instanceId == "art_1" }.doesNotUntap)
+    }
+
+    @Test
+    fun p2pLockdownExileTopAndInspectableLogMentions_enforcesRulesAndPrivacy() {
+        val alice = PlayerState(playerId = "p1", name = "Alice", life = 40)
+        val bob = PlayerState(playerId = "p2", name = "Bob", life = 40)
+
+        val aliceTop1 = CardInstance(
+            instanceId = "a_lib_1",
+            oracleId = "o_ragavan",
+            name = "Ragavan, Nimble Pilferer",
+            manaCost = "{R}",
+            typeLine = "Legendary Creature — Monkey Pirate",
+            power = "2",
+            toughness = "1",
+            ownerId = "p1",
+            controllerId = "p1",
+            zone = GameZone.LIBRARY
+        )
+        val aliceTop2 = CardInstance(
+            instanceId = "a_lib_2",
+            oracleId = "o_tutor",
+            name = "Demonic Tutor",
+            manaCost = "{1}{B}",
+            typeLine = "Sorcery",
+            ownerId = "p1",
+            controllerId = "p1",
+            zone = GameZone.LIBRARY
+        )
+        val aliceTop3 = CardInstance(
+            instanceId = "a_lib_3",
+            oracleId = "o_bolt",
+            name = "Lightning Bolt",
+            manaCost = "{R}",
+            typeLine = "Instant",
+            ownerId = "p1",
+            controllerId = "p1",
+            zone = GameZone.LIBRARY
+        )
+        val bobMorph = CardInstance(
+            instanceId = "b_morph",
+            oracleId = "o_willbender",
+            name = "Willbender",
+            manaCost = "{1}{U}",
+            typeLine = "Creature — Human Wizard",
+            power = "1",
+            toughness = "2",
+            ownerId = "p2",
+            controllerId = "p2",
+            zone = GameZone.BATTLEFIELD,
+            isFaceDown = true
+        )
+        val bobFaceUpBear = CardInstance(
+            instanceId = "b_bear",
+            oracleId = "o_bear",
+            name = "Grizzly Bears",
+            typeLine = "Creature — Bear",
+            power = "2",
+            toughness = "2",
+            ownerId = "p2",
+            controllerId = "p2",
+            zone = GameZone.BATTLEFIELD
+        )
+
+        var state = MatchState(
+            matchId = "p2p_lockdown_test",
+            players = listOf(alice, bob),
+            activePlayerId = "p1",
+            currentPhase = TurnPhase.MAIN_1,
+            turnNumber = 1,
+            cards = listOf(aliceTop1, aliceTop2, aliceTop3, bobMorph, bobFaceUpBear)
+        )
+
+        // 1. P2P Authorization: Bob (non-active) cannot advance phases, edit Alice's life, or tap Alice's cards
+        assertFalse(
+            GameReducer.isActionAuthorized(
+                state = state,
+                actorPlayerId = "p2",
+                action = GameAction.AdvancePhase(passTurn = true),
+                isMultiplayer = true
+            )
+        )
+        assertFalse(
+            GameReducer.isActionAuthorized(
+                state = state,
+                actorPlayerId = "p2",
+                action = GameAction.UpdateLife(playerId = "p1", delta = -5),
+                isMultiplayer = true
+            )
+        )
+        assertFalse(
+            GameReducer.isActionAuthorized(
+                state = state,
+                actorPlayerId = "p1",
+                action = GameAction.TapCard(instanceId = "b_bear"),
+                isMultiplayer = true
+            )
+        )
+        // Alice CAN clone Bob's face-up creature to her own board, but CANNOT clone Bob's face-down morph!
+        assertTrue(
+            GameReducer.isActionAuthorized(
+                state = state,
+                actorPlayerId = "p1",
+                action = GameAction.CloneCard(sourceCardId = "b_bear", newInstanceId = "clone_ok", controllerId = "p1"),
+                isMultiplayer = true
+            )
+        )
+        assertFalse(
+            GameReducer.isActionAuthorized(
+                state = state,
+                actorPlayerId = "p1",
+                action = GameAction.CloneCard(sourceCardId = "b_morph", newInstanceId = "clone_leak", controllerId = "p1"),
+                isMultiplayer = true
+            )
+        )
+
+        // 2. Viewer Identity Masking: Alice cannot see Bob's face-down morph, while Bob can
+        assertFalse(bobMorph.canViewerSeeIdentity(viewerPlayerId = "p1", isMultiplayer = true))
+        assertTrue(bobMorph.canViewerSeeIdentity(viewerPlayerId = "p2", isMultiplayer = true))
+        assertEquals("2/2", bobMorph.formattedPowerToughness())
+
+        // 3. ExileTopCards Face-Up populates inspectable mentionedCards; Face-Down redacts card names & mentionedCards
+        state = GameReducer.reduce(
+            state,
+            GameAction.ExileTopCards(playerId = "p1", count = 1, isFaceDown = false)
+        )
+        val faceUpExileLog = state.actionLog.last()
+        assertTrue(faceUpExileLog.message.contains("Ragavan"))
+        assertEquals(listOf("Ragavan, Nimble Pilferer"), faceUpExileLog.mentionedCards.map { it.name })
+
+        state = GameReducer.reduce(
+            state,
+            GameAction.ExileTopCards(playerId = "p1", count = 1, isFaceDown = true)
+        )
+        val faceDownExileCard = state.cards.first { it.instanceId == "a_lib_2" }
+        assertEquals(GameZone.EXILE, faceDownExileCard.zone)
+        assertTrue(faceDownExileCard.isFaceDown)
+        assertFalse(faceDownExileCard.canViewerSeeIdentity(viewerPlayerId = "p2", isMultiplayer = true))
+
+        val faceDownExileLog = state.actionLog.last()
+        assertFalse(faceDownExileLog.message.contains("Demonic Tutor"))
+        assertTrue(faceDownExileLog.mentionedCards.isEmpty())
+
+        // 4. Tutoring from LIBRARY -> HAND masks card name in log (no hidden-zone name leak)
+        state = GameReducer.reduce(
+            state,
+            GameAction.MoveCardAndShuffle(cardId = "a_lib_3", targetZone = GameZone.HAND)
+        )
+        val tutorLog = state.actionLog.last()
+        assertFalse(tutorLog.message.contains("Lightning Bolt"))
+        assertTrue(tutorLog.mentionedCards.isEmpty())
+
+        // 5. Playing Lightning Bolt to STACK attaches inspectable LogCardRef
+        state = GameReducer.reduce(
+            state,
+            GameAction.MoveCard(instanceId = "a_lib_3", targetZone = GameZone.STACK)
+        )
+        val castLog = state.actionLog.last()
+        assertTrue(castLog.message.contains("Lightning Bolt"))
+        assertEquals(listOf("Lightning Bolt"), castLog.mentionedCards.map { it.name })
+    }
+
+    @Test
+    fun p2pPart2ShowcasePriorityControlHandshakeAndOwnerRouting() {
+        val alice = PlayerState(playerId = "p1", name = "Alice", life = 40)
+        val bob = PlayerState(playerId = "p2", name = "Bob", life = 40)
+
+        val aliceHandCard = CardInstance(
+            instanceId = "a_fow",
+            oracleId = "o_fow",
+            name = "Force of Will",
+            manaCost = "{3}{U}{U}",
+            typeLine = "Instant",
+            ownerId = "p1",
+            controllerId = "p1",
+            zone = GameZone.HAND
+        )
+        val bobDragon = CardInstance(
+            instanceId = "b_dragon",
+            oracleId = "o_shivan",
+            name = "Shivan Dragon",
+            manaCost = "{4}{R}{R}",
+            typeLine = "Creature — Dragon",
+            power = "5",
+            toughness = "5",
+            ownerId = "p2",
+            controllerId = "p2",
+            zone = GameZone.BATTLEFIELD
+        )
+
+        var state = MatchState(
+            matchId = "p2p_part2_test",
+            players = listOf(alice, bob),
+            activePlayerId = "p1",
+            currentPhase = TurnPhase.MAIN_1,
+            turnNumber = 1,
+            cards = listOf(aliceHandCard, bobDragon)
+        )
+
+        // 1. SetActiveStartingPlayer allowed on Turn 1 in P2P
+        assertTrue(
+            GameReducer.isActionAuthorized(
+                state = state,
+                actorPlayerId = "p1",
+                action = GameAction.SetActiveStartingPlayer("p2"),
+                isMultiplayer = true
+            )
+        )
+        state = GameReducer.reduce(state, GameAction.SetActiveStartingPlayer("p2"))
+        assertEquals("p2", state.activePlayerId)
+
+        // 2. Non-active player Alice sends Priority Alert ("In response!")
+        assertTrue(
+            GameReducer.isActionAuthorized(
+                state = state,
+                actorPlayerId = "p1",
+                action = GameAction.SendPriorityAlert(playerId = "p1"),
+                isMultiplayer = true
+            )
+        )
+        state = GameReducer.reduce(state, GameAction.SendPriorityAlert(playerId = "p1"))
+        assertNotNull(state.activePriorityAlert)
+        assertEquals("Alice", state.activePriorityAlert?.senderName)
+        state = GameReducer.reduce(state, GameAction.DismissPriorityAlert())
+        assertNull(state.activePriorityAlert)
+
+        // 3. RevealCards showcase stays open until BOTH seats dismiss it
+        state = GameReducer.reduce(
+            state,
+            GameAction.RevealCards(
+                playerId = "p1",
+                cardInstanceIds = listOf("a_fow"),
+                title = "Revealed Card from Hand"
+            )
+        )
+        assertNotNull(state.activeReveal)
+        assertEquals(listOf("Force of Will"), state.activeReveal?.cards?.map { it.name })
+        assertEquals(listOf("Force of Will"), state.actionLog.last().mentionedCards.map { it.name })
+
+        state = GameReducer.reduce(state, GameAction.DismissReveal("p1"))
+        assertNotNull(state.activeReveal) // Still visible for Bob ("p2")
+        state = GameReducer.reduce(state, GameAction.DismissReveal("p2"))
+        assertNull(state.activeReveal) // Dismissed by all seats!
+
+        // 4. RequestCardControl + RespondControlRequest transfers control to Alice, keeping ownerId = Bob ("p2")
+        assertTrue(
+            GameReducer.isActionAuthorized(
+                state = state,
+                actorPlayerId = "p1",
+                action = GameAction.RequestCardControl(requesterId = "p1", cardId = "b_dragon"),
+                isMultiplayer = true
+            )
+        )
+        state = GameReducer.reduce(
+            state,
+            GameAction.RequestCardControl(requesterId = "p1", cardId = "b_dragon")
+        )
+        assertEquals("p1", state.pendingControlRequest?.requesterPlayerId)
+        assertEquals("p2", state.pendingControlRequest?.currentControllerId)
+
+        // Alice cannot self-approve her own steal request! Only Bob ("p2") can respond.
+        assertFalse(
+            GameReducer.isActionAuthorized(
+                state = state,
+                actorPlayerId = "p1",
+                action = GameAction.RespondControlRequest(responderId = "p1", accept = true),
+                isMultiplayer = true
+            )
+        )
+        assertTrue(
+            GameReducer.isActionAuthorized(
+                state = state,
+                actorPlayerId = "p2",
+                action = GameAction.RespondControlRequest(responderId = "p2", accept = true),
+                isMultiplayer = true
+            )
+        )
+        state = GameReducer.reduce(
+            state,
+            GameAction.RespondControlRequest(responderId = "p2", accept = true)
+        )
+        assertNull(state.pendingControlRequest)
+        val stolenDragon = state.cards.first { it.instanceId == "b_dragon" }
+        assertEquals("p1", stolenDragon.controllerId)
+        assertEquals("p2", stolenDragon.ownerId)
+
+        // 5. Strict Owner-Zone Routing: When stolen Shivan Dragon dies or bounces, it MUST return to Bob ("p2")!
+        state = GameReducer.reduce(
+            state,
+            GameAction.MoveCard(instanceId = "b_dragon", targetZone = GameZone.GRAVEYARD)
+        )
+        val deadDragon = state.cards.first { it.instanceId == "b_dragon" }
+        assertEquals(GameZone.GRAVEYARD, deadDragon.zone)
+        assertEquals("p2", deadDragon.controllerId)
+        assertEquals("p2", deadDragon.ownerId)
+
+        // 6. ConcedePlayer records concession in concededPlayerIds
+        state = GameReducer.reduce(state, GameAction.ConcedePlayer("p2"))
+        assertTrue("p2" in state.concededPlayerIds)
+
+        // 7. PeerPresenceUpdate round-trips over GZIP and StartMatch preserves isMultiplayerMatch flag
+        val presenceEnv = com.phaseshift.app.data.network.NetworkEnvelope.PeerPresenceUpdate(
+            senderPlayerId = "p1",
+            matchId = "p2p_part2_test",
+            isPresentAtTable = true,
+            knownPresentPlayerIds = setOf("p1", "p2")
+        )
+        val encodedPresence = com.phaseshift.app.data.network.NetworkEnvelopeCodec.encodeToBase64Gzip(presenceEnv)
+        val decodedPresence = com.phaseshift.app.data.network.NetworkEnvelopeCodec.decodeFromBase64Gzip(encodedPresence)
+            as com.phaseshift.app.data.network.NetworkEnvelope.PeerPresenceUpdate
+        assertTrue(decodedPresence.isPresentAtTable)
+        assertEquals(setOf("p1", "p2"), decodedPresence.knownPresentPlayerIds)
+
+        val mpStarted = GameReducer.reduce(
+            state,
+            GameAction.StartMatch(
+                matchId = "mp_persist_check",
+                players = listOf(alice, bob),
+                initialCards = listOf(aliceHandCard, bobDragon),
+                isMultiplayerMatch = true
+            )
+        )
+        assertTrue(mpStarted.isMultiplayerMatch)
+    }
+
+    @Test
+    fun lobbyRoomSummaryWireSyncAndStartingPlayer_computesStatsAndRoundTrips() {
+        val samplePool = listOf(
+            CardInstance(
+                instanceId = "c_cmd",
+                oracleId = "o_atraxa",
+                name = "Atraxa, Praetors' Voice",
+                manaCost = "{G}{W}{U}{B}",
+                typeLine = "Legendary Creature — Phyrexian Angel Horror",
+                oracleText = "Flying, vigilance, deathtouch, lifelink",
+                ownerId = "p2",
+                controllerId = "p2",
+                zone = GameZone.COMMAND
+            ),
+            CardInstance(
+                instanceId = "c_spell",
+                oracleId = "o_swords",
+                name = "Swords to Plowshares",
+                manaCost = "{W}",
+                typeLine = "Instant",
+                ownerId = "p2",
+                controllerId = "p2",
+                zone = GameZone.LIBRARY
+            ),
+            CardInstance(
+                instanceId = "c_rock",
+                oracleId = "o_sol",
+                name = "Sol Ring",
+                manaCost = "{1}",
+                typeLine = "Artifact",
+                oracleText = "{T}: Add {C}{C}.",
+                ownerId = "p2",
+                controllerId = "p2",
+                zone = GameZone.LIBRARY
+            ),
+            CardInstance(
+                instanceId = "c_land",
+                oracleId = "o_tower",
+                name = "Command Tower",
+                typeLine = "Land",
+                oracleText = "{T}: Add one mana of any color in your commander's color identity.",
+                ownerId = "p2",
+                controllerId = "p2",
+                zone = GameZone.LIBRARY
+            ),
+            CardInstance(
+                instanceId = "c_sb",
+                oracleId = "o_negate",
+                name = "Negate",
+                manaCost = "{1}{U}",
+                typeLine = "Instant",
+                ownerId = "p2",
+                controllerId = "p2",
+                zone = GameZone.SIDEBOARD
+            )
+        )
+
+        val summary = com.phaseshift.app.data.network.PublicDeckSummary.fromCardPool(
+            deckName = "Atraxa Superfriends",
+            formatLabel = "Commander",
+            cards = samplePool
+        )
+        assertEquals("Atraxa Superfriends", summary.deckName)
+        assertEquals(listOf("Atraxa, Praetors' Voice"), summary.commanderNames)
+        assertEquals(listOf("W", "U", "B", "G"), summary.colorIdentity)
+        assertEquals(1, summary.commanderCount)
+        assertEquals(3, summary.mainboardCount)
+        assertEquals(1, summary.sideboardCount)
+        assertEquals(1, summary.creatureCount)
+        assertEquals(1, summary.spellCount)
+        assertEquals(1, summary.artifactEnchantmentCount)
+        assertEquals(1, summary.landCount)
+        // Non-land CMCs: Atraxa (4) + Swords (1) + Sol Ring (1) = 6 / 3 = 2.0
+        assertEquals(2.0f, summary.averageCmc)
+
+        // Verify GuestRoomUpdate and RoomStateSnapshot round-trip over GZIP
+        val guestUpdate = com.phaseshift.app.data.network.NetworkEnvelope.GuestRoomUpdate(
+            senderPlayerId = "opponent_1",
+            displayName = "Bob",
+            isReady = true,
+            deckSummary = summary,
+            deckCards = samplePool,
+            updateDeck = true,
+            rollResult = 18,
+            chatMessage = "Ready!"
+        )
+        val guestB64 = com.phaseshift.app.data.network.NetworkEnvelopeCodec.encodeToBase64Gzip(guestUpdate)
+        val decodedGuest = com.phaseshift.app.data.network.NetworkEnvelopeCodec.decodeFromBase64Gzip(guestB64)
+            as com.phaseshift.app.data.network.NetworkEnvelope.GuestRoomUpdate
+        assertTrue(decodedGuest.isReady)
+        assertEquals(18, decodedGuest.rollResult)
+        assertEquals("Atraxa Superfriends", decodedGuest.deckSummary?.deckName)
+
+        val roomState = com.phaseshift.app.data.network.LobbyRoomState(
+            roomId = "room_test",
+            phase = com.phaseshift.app.data.network.RoomPhase.POST_MATCH,
+            startingLife = 25,
+            startingHandSize = 6,
+            startingPlayerRule = com.phaseshift.app.data.network.StartingPlayerRule.LAST_LOSER,
+            designatedFirstPlayerId = "opponent_1",
+            gamesPlayed = 1,
+            winCountsBySeat = mapOf("player_1" to 1),
+            lastWinnerSeatId = "player_1",
+            lastLoserSeatId = "opponent_1",
+            seats = listOf(
+                com.phaseshift.app.data.network.RoomSeatInfo(
+                    seatPlayerId = "opponent_1",
+                    displayName = "Bob",
+                    isConnected = true,
+                    isReady = true,
+                    deckSummary = summary
+                )
+            )
+        )
+        val roomSnap = com.phaseshift.app.data.network.NetworkEnvelope.RoomStateSnapshot(
+            roomState = roomState,
+            seq = 42L,
+            returnToRoomScreen = true
+        )
+        val roomB64 = com.phaseshift.app.data.network.NetworkEnvelopeCodec.encodeToBase64Gzip(roomSnap)
+        val decodedRoom = com.phaseshift.app.data.network.NetworkEnvelopeCodec.decodeFromBase64Gzip(roomB64)
+            as com.phaseshift.app.data.network.NetworkEnvelope.RoomStateSnapshot
+        assertTrue(decodedRoom.returnToRoomScreen)
+        assertEquals(25, decodedRoom.roomState.startingLife)
+        assertEquals(1, decodedRoom.roomState.winCountsBySeat["player_1"])
+
+        // Verify StartMatch honors custom startingPlayerId and startingHandSize
+        val p1 = PlayerState(playerId = "player_1", name = "Alice", life = 25)
+        val p2 = PlayerState(playerId = "opponent_1", name = "Bob", life = 25)
+        val p2Deck = (1..10).map { idx ->
+            CardInstance(
+                instanceId = "p2_$idx",
+                oracleId = "o_$idx",
+                name = "Card $idx",
+                typeLine = "Creature",
+                ownerId = "opponent_1",
+                controllerId = "opponent_1",
+                zone = GameZone.LIBRARY
+            )
+        }
+        val started = GameReducer.reduce(
+            MatchState(matchId = "m1", players = listOf(p1, p2), activePlayerId = "player_1", cards = emptyList()),
+            GameAction.StartMatch(
+                matchId = "m1",
+                players = listOf(p1, p2),
+                initialCards = p2Deck,
+                startingHandSize = 6,
+                isMultiplayerMatch = true,
+                startingPlayerId = "opponent_1"
+            )
+        )
+        assertEquals("opponent_1", started.activePlayerId)
+        assertEquals(6, started.cardsInZone("opponent_1", GameZone.HAND).size)
+    }
+
+    private class FakeCardDao(initialCards: List<OracleCard>) : CardDao {
+        private val cards = initialCards.toMutableList()
+        private val countFlow = MutableStateFlow(cards.size)
+
+        override suspend fun upsertCards(cards: List<OracleCard>) {
+            this.cards.addAll(cards)
+            countFlow.value = this.cards.size
+        }
+
+        override suspend fun rebuildFts() = Unit
+
+        override fun observeCardCount(): Flow<Int> = countFlow
+
+        override suspend fun getCardCount(): Int = cards.size
+
+        override suspend fun searchCardsFts(
+            ftsQuery: String,
+            rawQuery: String,
+            limit: Int
+        ): List<OracleCard> = searchCardsByNameOrType(rawQuery, limit)
+
+        override suspend fun searchCardsByNameOrType(query: String, limit: Int): List<OracleCard> {
+            return cards.filter {
+                it.name.contains(query, ignoreCase = true) ||
+                    it.typeLine.contains(query, ignoreCase = true)
+            }.take(limit)
+        }
+
+        override suspend fun findCardByName(name: String): OracleCard? {
+            return cards.firstOrNull {
+                it.name.equals(name, ignoreCase = true) ||
+                    it.name.startsWith("$name // ", ignoreCase = true)
+            }
+        }
+
+        override suspend fun getCardByOracleId(oracleId: String): OracleCard? {
+            return cards.firstOrNull { it.oracleId == oracleId }
+        }
+
+        override suspend fun searchCardsFiltered(
+            query: androidx.sqlite.db.SupportSQLiteQuery
+        ): List<OracleCard> = cards
+
+        override suspend fun countCardsFiltered(
+            query: androidx.sqlite.db.SupportSQLiteQuery
+        ): Int = cards.size
+    }
+}
