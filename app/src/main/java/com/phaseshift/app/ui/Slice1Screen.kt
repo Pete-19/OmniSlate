@@ -103,6 +103,9 @@ import com.phaseshift.app.domain.deck.DeckExportFormat
 import com.phaseshift.app.domain.deck.DeckZone
 import com.phaseshift.app.domain.deck.MtgColor
 import com.phaseshift.app.domain.deck.OracleSqlQueryBuilder
+import com.phaseshift.app.domain.deck.PlayFormat
+import com.phaseshift.app.domain.deck.PlayFormatValidator
+import com.phaseshift.app.domain.deck.ValidationSeverity
 import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -126,6 +129,7 @@ fun Slice1Screen(
     val isDbSearching by viewModel.isDbSearching.collectAsStateWithLifecycle()
 
     val deckEditorName by viewModel.deckEditorName.collectAsStateWithLifecycle()
+    val deckEditorFormat by viewModel.deckEditorFormat.collectAsStateWithLifecycle()
     val deckEditorEntries by viewModel.deckEditorEntries.collectAsStateWithLifecycle()
     val deckEditorStatus by viewModel.deckEditorStatus.collectAsStateWithLifecycle()
     val deckImportStatus by viewModel.deckImportStatus.collectAsStateWithLifecycle()
@@ -351,6 +355,8 @@ fun Slice1Screen(
                         DeckBuilderEditorTab(
                             deckName = deckEditorName,
                             onDeckNameChange = viewModel::onDeckEditorNameChange,
+                            deckFormat = deckEditorFormat,
+                            onDeckFormatChange = viewModel::onDeckEditorFormatChange,
                             entries = deckEditorEntries,
                             statusMessage = deckEditorStatus,
                             onClearStatus = viewModel::clearDeckEditorStatus,
@@ -620,35 +626,35 @@ private fun LargeVerticalCardShowcase(
             modifier = Modifier.fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Row(
+            CardNameAndManaHeader(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = card.name,
-                    style = MaterialTheme.typography.headlineSmall,
-                    fontWeight = FontWeight.ExtraBold,
-                    modifier = Modifier.weight(1f)
-                )
-                if (!card.manaCost.isNullOrBlank()) {
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        ManaCostPipsRow(
-                            manaCost = card.manaCost,
-                            pipSize = 22.dp,
-                            spacing = 3.dp
-                        )
-                        ArenaStatusPill(
-                            text = "MV ${card.cmc.toInt()}",
-                            color = MaterialTheme.colorScheme.primary
-                        )
+                name = {
+                    Text(
+                        text = card.name,
+                        style = MaterialTheme.typography.headlineSmall,
+                        fontWeight = FontWeight.ExtraBold
+                    )
+                },
+                mana = {
+                    if (!card.manaCost.isNullOrBlank()) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                            itemVerticalAlignment = Alignment.CenterVertically
+                        ) {
+                            ManaCostPipsRow(
+                                manaCost = card.manaCost,
+                                pipSize = 22.dp,
+                                spacing = 3.dp
+                            )
+                            ArenaStatusPill(
+                                text = "MV ${card.cmc.toInt()}",
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
                     }
                 }
-            }
+            )
 
             Text(
                 text = card.typeLine,
@@ -1293,28 +1299,28 @@ private fun DbCardResultRow(
             }
 
             Column(modifier = Modifier.weight(1f)) {
-                Row(
+                CardNameAndManaHeader(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = card.name,
-                        style = MaterialTheme.typography.bodyMedium,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f)
-                    )
-                    if (!card.manaCost.isNullOrBlank()) {
-                        Spacer(modifier = Modifier.width(6.dp))
-                        ManaCostPipsRow(
-                            manaCost = card.manaCost,
-                            pipSize = 17.dp,
-                            spacing = 2.dp
+                    horizontalGap = 6.dp,
+                    name = {
+                        Text(
+                            text = card.name,
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
+                    },
+                    mana = {
+                        if (!card.manaCost.isNullOrBlank()) {
+                            ManaCostPipsRow(
+                                manaCost = card.manaCost,
+                                pipSize = 17.dp,
+                                spacing = 2.dp
+                            )
+                        }
                     }
-                }
+                )
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -1415,6 +1421,8 @@ private fun DbCardResultRow(
 private fun DeckBuilderEditorTab(
     deckName: String,
     onDeckNameChange: (String) -> Unit,
+    deckFormat: PlayFormat,
+    onDeckFormatChange: (PlayFormat) -> Unit,
     entries: List<DeckEditorEntry>,
     statusMessage: String?,
     onClearStatus: () -> Unit,
@@ -1453,6 +1461,8 @@ private fun DeckBuilderEditorTab(
 
     var editorViewModeIndex by rememberSaveable { mutableIntStateOf(0) } // 0 = Compact, 1 = Detailed
     var showDeckManagerDialog by remember { mutableStateOf(false) }
+    var showFormatMenu by remember { mutableStateOf(false) }
+    var showValidationChecklist by remember { mutableStateOf(false) }
     var showLoadDeckMenu by remember { mutableStateOf(false) }
     var deckPendingDeletion by remember { mutableStateOf<SavedDeck?>(null) }
     var deckPendingRename by remember { mutableStateOf<SavedDeck?>(null) }
@@ -1461,6 +1471,10 @@ private fun DeckBuilderEditorTab(
     var showClipboardImportDialog by remember { mutableStateOf(false) }
     var showUrlImportDialog by remember { mutableStateOf(false) }
     var entryPendingRemoval by remember { mutableStateOf<DeckEditorEntry?>(null) }
+
+    val validationReport = remember(entries, deckFormat) {
+        PlayFormatValidator.validate(entries, deckFormat)
+    }
 
     val commanderCount = remember(entries) {
         entries.filter { it.zone == DeckZone.COMMANDER }.sumOf { it.quantity }
@@ -1573,6 +1587,182 @@ private fun DeckBuilderEditorTab(
                         )
                         Spacer(modifier = Modifier.width(6.dp))
                         Text("Deck Menu", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+                    }
+                }
+
+                // Format Selector + Live Legality Badge Row
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box {
+                        Surface(
+                            shape = RoundedCornerShape(9.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainer,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                            modifier = Modifier
+                                .height(30.dp)
+                                .clip(RoundedCornerShape(9.dp))
+                                .clickable { showFormatMenu = true }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 9.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Text(
+                                    text = "Format:",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Text(
+                                    text = deckFormat.shortLabel,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Icon(
+                                    imageVector = ArenaIcons.ChevronDown,
+                                    contentDescription = "Choose deck format",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(13.dp)
+                                )
+                            }
+                        }
+
+                        DropdownMenu(
+                            expanded = showFormatMenu,
+                            onDismissRequest = { showFormatMenu = false }
+                        ) {
+                            PlayFormat.entries.forEach { fmt ->
+                                val selected = fmt == deckFormat
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = fmt.displayName,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                                            color = if (selected) {
+                                                MaterialTheme.colorScheme.primary
+                                            } else {
+                                                MaterialTheme.colorScheme.onSurface
+                                            }
+                                        )
+                                    },
+                                    trailingIcon = if (selected) {
+                                        {
+                                            Icon(
+                                                imageVector = ArenaIcons.Check,
+                                                contentDescription = null,
+                                                tint = MaterialTheme.colorScheme.primary,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        }
+                                    } else {
+                                        null
+                                    },
+                                    onClick = {
+                                        onDeckFormatChange(fmt)
+                                        showFormatMenu = false
+                                    }
+                                )
+                            }
+                        }
+                    }
+
+                    if (entries.isNotEmpty()) {
+                        val badgeColor = when {
+                            validationReport.errorCount > 0 -> MaterialTheme.colorScheme.error
+                            validationReport.warningCount > 0 -> MaterialTheme.colorScheme.primary
+                            else -> Color(0xFF10B981)
+                        }
+                        val badgeText = when {
+                            validationReport.errorCount > 0 ->
+                                "${validationReport.errorCount} Issue${if (validationReport.errorCount == 1) "" else "s"}"
+                            validationReport.warningCount > 0 ->
+                                "${validationReport.warningCount} Note${if (validationReport.warningCount == 1) "" else "s"}"
+                            else -> "✓ ${deckFormat.shortLabel} Legal"
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(9.dp),
+                            color = badgeColor.copy(alpha = 0.14f),
+                            border = BorderStroke(1.dp, badgeColor.copy(alpha = 0.55f)),
+                            modifier = Modifier
+                                .height(30.dp)
+                                .clip(RoundedCornerShape(9.dp))
+                                .clickable { showValidationChecklist = !showValidationChecklist }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 9.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Text(
+                                    text = badgeText,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = badgeColor
+                                )
+                                if (validationReport.issues.isNotEmpty()) {
+                                    Icon(
+                                        imageVector = if (showValidationChecklist) ArenaIcons.ChevronUp else ArenaIcons.ChevronDown,
+                                        contentDescription = "Toggle legality checklist",
+                                        tint = badgeColor,
+                                        modifier = Modifier.size(13.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                AnimatedVisibility(visible = showValidationChecklist && validationReport.issues.isNotEmpty()) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainer,
+                        border = BorderStroke(
+                            1.dp,
+                            if (validationReport.errorCount > 0) {
+                                MaterialTheme.colorScheme.error.copy(alpha = 0.45f)
+                            } else {
+                                MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)
+                            }
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = "${deckFormat.displayName} Validation Checklist",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.ExtraBold,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            validationReport.issues.forEach { issue ->
+                                val issueColor = if (issue.severity == ValidationSeverity.ERROR) {
+                                    MaterialTheme.colorScheme.error
+                                } else {
+                                    MaterialTheme.colorScheme.primary
+                                }
+                                Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                                    Text(
+                                        text = (if (issue.severity == ValidationSeverity.ERROR) "• " else "◦ ") + issue.title,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.Bold,
+                                        color = issueColor
+                                    )
+                                    Text(
+                                        text = issue.detail,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(start = 10.dp)
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -3146,13 +3336,32 @@ private fun DeckEditorCardRow(
                 }
             }
 
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = entry.name,
-                    style = MaterialTheme.typography.bodyMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                val entryManaCost = entry.card?.manaCost
+                CardNameAndManaHeader(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalGap = 6.dp,
+                    name = {
+                        Text(
+                            text = entry.name,
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    },
+                    mana = {
+                        if (!entryManaCost.isNullOrBlank()) {
+                            ManaCostPipsRow(
+                                manaCost = entryManaCost,
+                                pipSize = 16.dp,
+                                spacing = 2.dp
+                            )
+                        }
+                    }
                 )
                 Text(
                     text = entry.card?.typeLine ?: "Unrecognized (Sync Oracle DB)",
@@ -3164,15 +3373,6 @@ private fun DeckEditorCardRow(
                     },
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
-                )
-            }
-
-            val entryManaCost = entry.card?.manaCost
-            if (!entryManaCost.isNullOrBlank()) {
-                ManaCostPipsRow(
-                    manaCost = entryManaCost,
-                    pipSize = 17.dp,
-                    spacing = 2.dp
                 )
             }
 
@@ -3318,79 +3518,76 @@ private fun DeckEditorDetailedCardRow(
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Row(
-                        modifier = Modifier.weight(1f),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    // - / Qty / + Stepper
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
                     ) {
-                        // - / Qty / + Stepper
-                        Surface(
-                            shape = RoundedCornerShape(8.dp),
-                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(2.dp),
+                            modifier = Modifier.padding(horizontal = 2.dp)
                         ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(2.dp),
-                                modifier = Modifier.padding(horizontal = 2.dp)
+                            IconButton(
+                                onClick = onDecrement,
+                                modifier = Modifier.size(26.dp)
                             ) {
-                                IconButton(
-                                    onClick = onDecrement,
-                                    modifier = Modifier.size(26.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = ArenaIcons.Minus,
-                                        contentDescription = "Decrease quantity",
-                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.size(13.dp)
-                                    )
-                                }
-                                Text(
-                                    text = "${entry.quantity}x",
-                                    style = MaterialTheme.typography.labelLarge,
-                                    fontWeight = FontWeight.ExtraBold,
-                                    color = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.widthIn(min = 22.dp),
-                                    textAlign = TextAlign.Center
+                                Icon(
+                                    imageVector = ArenaIcons.Minus,
+                                    contentDescription = "Decrease quantity",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(13.dp)
                                 )
-                                IconButton(
-                                    onClick = onIncrement,
-                                    modifier = Modifier.size(26.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = ArenaIcons.Plus,
-                                        contentDescription = "Increase quantity",
-                                        tint = MaterialTheme.colorScheme.primary,
-                                        modifier = Modifier.size(13.dp)
-                                    )
-                                }
+                            }
+                            Text(
+                                text = "${entry.quantity}x",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.ExtraBold,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.widthIn(min = 22.dp),
+                                textAlign = TextAlign.Center
+                            )
+                            IconButton(
+                                onClick = onIncrement,
+                                modifier = Modifier.size(26.dp)
+                            ) {
+                                Icon(
+                                    imageVector = ArenaIcons.Plus,
+                                    contentDescription = "Increase quantity",
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(13.dp)
+                                )
                             }
                         }
-
-                        Spacer(modifier = Modifier.width(4.dp))
-
-                        Text(
-                            text = entry.name,
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.ExtraBold,
-                            color = MaterialTheme.colorScheme.onSurface,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f, fill = false)
-                        )
                     }
 
-                    if (!card?.manaCost.isNullOrBlank()) {
-                        Spacer(modifier = Modifier.width(6.dp))
-                        ManaCostPipsRow(
-                            manaCost = card?.manaCost,
-                            pipSize = 16.dp,
-                            spacing = 2.dp
-                        )
-                    }
+                    CardNameAndManaHeader(
+                        modifier = Modifier.weight(1f),
+                        horizontalGap = 6.dp,
+                        name = {
+                            Text(
+                                text = entry.name,
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.ExtraBold,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        },
+                        mana = {
+                            if (!card?.manaCost.isNullOrBlank()) {
+                                ManaCostPipsRow(
+                                    manaCost = card?.manaCost,
+                                    pipSize = 16.dp,
+                                    spacing = 2.dp
+                                )
+                            }
+                        }
+                    )
                 }
 
                 Row(
@@ -3962,8 +4159,8 @@ private fun OracleSyncSection(
                 .background(
                     Brush.verticalGradient(
                         colors = listOf(
-                            Color(0xFF132A26),
-                            Color(0xFF111A24)
+                            MaterialTheme.colorScheme.surfaceContainerHigh,
+                            MaterialTheme.colorScheme.surfaceContainerLow
                         )
                     )
                 )

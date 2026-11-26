@@ -80,6 +80,7 @@ import com.phaseshift.app.game.model.LogCardRef
 import com.phaseshift.app.game.model.PlayerState
 import com.phaseshift.app.game.model.RevealedCardsEvent
 import com.phaseshift.app.game.model.formatMatchTimer
+import com.phaseshift.app.ui.theme.AppThemeId
 import com.phaseshift.app.ui.theme.ArenaCrimson
 import com.phaseshift.app.ui.theme.ArenaCyan
 import com.phaseshift.app.ui.theme.ArenaEmerald
@@ -91,6 +92,16 @@ import com.phaseshift.app.ui.theme.ArenaSurfaceContainerDark
 import com.phaseshift.app.ui.theme.ArenaSurfaceDark
 import com.phaseshift.app.ui.theme.ArenaSurfaceHighDark
 import com.phaseshift.app.ui.theme.ArenaSurfaceLowDark
+import com.phaseshift.app.ui.theme.ArenaCardBackView
+import com.phaseshift.app.ui.theme.CardSleeveId
+import com.phaseshift.app.ui.theme.CustomThemeEditorTarget
+import com.phaseshift.app.ui.theme.CustomThemePaletteConfig
+import com.phaseshift.app.ui.theme.LocalCardSleeveId
+import com.phaseshift.app.ui.theme.LocalTabletopPalette
+import com.phaseshift.app.ui.theme.PlaymatPattern
+import com.phaseshift.app.ui.theme.SavedCustomThemeSlot
+import com.phaseshift.app.ui.theme.TabletopThemeId
+import com.phaseshift.app.ui.theme.ThemeAppearanceSelectorSection
 
 internal enum class MatchToolsTab {
     DICE,
@@ -106,9 +117,10 @@ internal fun ArenaConfirmDialog(
     onConfirm: () -> Unit,
     onDismiss: () -> Unit
 ) {
+    val tabletopPalette = LocalTabletopPalette.current
     AlertDialog(
         onDismissRequest = onDismiss,
-        containerColor = ArenaSurfaceDark,
+        containerColor = tabletopPalette.hudSurface,
         titleContentColor = Color.White,
         textContentColor = Color(0xFFE2E8F0),
         title = {
@@ -759,36 +771,47 @@ internal fun HandSpreadModal(
                                                     },
                                                 verticalArrangement = Arrangement.spacedBy(2.dp)
                                             ) {
-                                                Row(
-                                                    verticalAlignment = Alignment.CenterVertically,
-                                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                                ) {
-                                                    Text(
-                                                        text = card.name,
-                                                        fontSize = 13.sp,
-                                                        fontWeight = FontWeight.ExtraBold,
-                                                        color = Color.White,
-                                                        maxLines = 1,
-                                                        overflow = TextOverflow.Ellipsis,
-                                                        modifier = Modifier.weight(1f, fill = false)
-                                                    )
-                                                    ManaCostPipsRow(manaCost = card.manaCost, pipSize = 14.dp)
-                                                    if (ptText != null) {
-                                                        Surface(
-                                                            shape = RoundedCornerShape(5.dp),
-                                                            color = ArenaSurfaceHighDark,
-                                                            border = BorderStroke(1.dp, ArenaGold.copy(alpha = 0.45f))
-                                                        ) {
-                                                            Text(
-                                                                text = ptText,
-                                                                fontSize = 10.sp,
-                                                                fontWeight = FontWeight.Bold,
-                                                                color = ArenaGold,
-                                                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
-                                                            )
+                                                CardNameAndManaHeader(
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    horizontalGap = 8.dp,
+                                                    alignManaEnd = false,
+                                                    name = {
+                                                        Text(
+                                                            text = card.name,
+                                                            fontSize = 13.sp,
+                                                            fontWeight = FontWeight.ExtraBold,
+                                                            color = Color.White,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis
+                                                        )
+                                                    },
+                                                    mana = {
+                                                        if (!card.manaCost.isNullOrBlank() || ptText != null) {
+                                                            FlowRow(
+                                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                                verticalArrangement = Arrangement.spacedBy(3.dp),
+                                                                itemVerticalAlignment = Alignment.CenterVertically
+                                                            ) {
+                                                                ManaCostPipsRow(manaCost = card.manaCost, pipSize = 14.dp)
+                                                                if (ptText != null) {
+                                                                    Surface(
+                                                                        shape = RoundedCornerShape(5.dp),
+                                                                        color = ArenaSurfaceHighDark,
+                                                                        border = BorderStroke(1.dp, ArenaGold.copy(alpha = 0.45f))
+                                                                    ) {
+                                                                        Text(
+                                                                            text = ptText,
+                                                                            fontSize = 10.sp,
+                                                                            fontWeight = FontWeight.Bold,
+                                                                            color = ArenaGold,
+                                                                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                                                                        )
+                                                                    }
+                                                                }
+                                                            }
                                                         }
                                                     }
-                                                }
+                                                )
                                                 Text(
                                                     text = card.typeLine,
                                                     fontSize = 10.5.sp,
@@ -877,23 +900,23 @@ internal fun HandSpreadModal(
                                                 modifier = Modifier.weight(1f),
                                                 verticalArrangement = Arrangement.spacedBy(4.dp)
                                             ) {
-                                                Row(
+                                                CardNameAndManaHeader(
                                                     modifier = Modifier.fillMaxWidth(),
-                                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                                    verticalAlignment = Alignment.CenterVertically
-                                                ) {
-                                                    Text(
-                                                        text = card.name,
-                                                        fontSize = 14.sp,
-                                                        fontWeight = FontWeight.ExtraBold,
-                                                        color = Color.White,
-                                                        maxLines = 1,
-                                                        overflow = TextOverflow.Ellipsis,
-                                                        modifier = Modifier.weight(1f)
-                                                    )
-                                                    Spacer(modifier = Modifier.width(8.dp))
-                                                    ManaCostPipsRow(manaCost = card.manaCost, pipSize = 15.dp)
-                                                }
+                                                    horizontalGap = 8.dp,
+                                                    name = {
+                                                        Text(
+                                                            text = card.name,
+                                                            fontSize = 14.sp,
+                                                            fontWeight = FontWeight.ExtraBold,
+                                                            color = Color.White,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis
+                                                        )
+                                                    },
+                                                    mana = {
+                                                        ManaCostPipsRow(manaCost = card.manaCost, pipSize = 15.dp)
+                                                    }
+                                                )
 
                                                 Row(
                                                     verticalAlignment = Alignment.CenterVertically,
@@ -1016,21 +1039,21 @@ internal fun HandSpreadModal(
                                                 modifier = Modifier.weight(1f),
                                                 verticalArrangement = Arrangement.spacedBy(6.dp)
                                             ) {
-                                                Row(
+                                                CardNameAndManaHeader(
                                                     modifier = Modifier.fillMaxWidth(),
-                                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                                    verticalAlignment = Alignment.CenterVertically
-                                                ) {
-                                                    Text(
-                                                        text = card.name,
-                                                        fontSize = 16.sp,
-                                                        fontWeight = FontWeight.ExtraBold,
-                                                        color = Color.White,
-                                                        modifier = Modifier.weight(1f)
-                                                    )
-                                                    Spacer(modifier = Modifier.width(8.dp))
-                                                    ManaCostPipsRow(manaCost = card.manaCost, pipSize = 17.dp)
-                                                }
+                                                    horizontalGap = 8.dp,
+                                                    name = {
+                                                        Text(
+                                                            text = card.name,
+                                                            fontSize = 16.sp,
+                                                            fontWeight = FontWeight.ExtraBold,
+                                                            color = Color.White
+                                                        )
+                                                    },
+                                                    mana = {
+                                                        ManaCostPipsRow(manaCost = card.manaCost, pipSize = 17.dp)
+                                                    }
+                                                )
 
                                                 Row(
                                                     verticalAlignment = Alignment.CenterVertically,
@@ -1452,7 +1475,19 @@ internal fun CardInspectorSheet(
                                 ),
                             contentAlignment = Alignment.Center
                         ) {
-                            if (previewUri != null && !pageCard.isFaceDown) {
+                            if (!pageCanSee || pageCard.isFaceDown) {
+                                ArenaCardBackView(
+                                    sleeveId = LocalCardSleeveId.current,
+                                    label = if (!pageCanSee) maskedTitle else "Face-Down Card",
+                                    subLabel = if (pageCard.isFaceDown && pageCard.zone == GameZone.BATTLEFIELD) {
+                                        "2/2 Creature"
+                                    } else {
+                                        "Hidden Identity"
+                                    },
+                                    cornerRadius = 10.dp,
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            } else if (previewUri != null) {
                                 AsyncImage(
                                     model = previewUri,
                                     contentDescription = pageCard.name,
@@ -1468,21 +1503,15 @@ internal fun CardInspectorSheet(
                                     horizontalAlignment = Alignment.CenterHorizontally
                                 ) {
                                     Text(
-                                        text = if (!pageCanSee) maskedTitle else if (pageCard.isFaceDown) "Face-Down Card" else pageCard.name,
+                                        text = pageCard.name,
                                         style = MaterialTheme.typography.labelLarge,
                                         fontWeight = FontWeight.Bold,
                                         color = Color.White,
                                         textAlign = TextAlign.Center
                                     )
-                                    if (pageCanSee && !pageCard.isFaceDown) {
-                                        ManaCostPipsRow(manaCost = pageCard.manaCost, pipSize = 14.dp)
-                                    }
+                                    ManaCostPipsRow(manaCost = pageCard.manaCost, pipSize = 14.dp)
                                     Text(
-                                        text = when {
-                                            pageCard.isFaceDown && pageCard.zone == GameZone.BATTLEFIELD -> "2/2 Face-Down Creature"
-                                            !pageCanSee -> "Hidden Identity"
-                                            else -> pageCard.typeLine
-                                        },
+                                        text = pageCard.typeLine,
                                         style = MaterialTheme.typography.labelSmall,
                                         color = ArenaOnSurfaceVariantDark,
                                         textAlign = TextAlign.Center
@@ -1502,9 +1531,10 @@ internal fun CardInspectorSheet(
                         textAlign = TextAlign.Center
                     )
 
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                        itemVerticalAlignment = Alignment.CenterVertically
                     ) {
                         if (canSeeIdentity && !card.isFaceDown) {
                             ManaCostPipsRow(manaCost = card.manaCost, pipSize = 14.dp)
@@ -2765,7 +2795,15 @@ internal fun ZoneBrowserModal(
                                         contentAlignment = Alignment.Center
                                     ) {
                                         val imageUri = if (canSeeIdentity) card.activeImageUri else null
-                                        if (imageUri != null) {
+                                        if (!canSeeIdentity || card.isFaceDown) {
+                                            ArenaCardBackView(
+                                                sleeveId = LocalCardSleeveId.current,
+                                                label = "Face-Down",
+                                                subLabel = if (card.zone == GameZone.EXILE) "Exile" else null,
+                                                cornerRadius = 8.dp,
+                                                modifier = Modifier.fillMaxSize()
+                                            )
+                                        } else if (imageUri != null) {
                                             AsyncImage(
                                                 model = imageUri,
                                                 contentDescription = cardDisplayTitle,
@@ -2774,7 +2812,7 @@ internal fun ZoneBrowserModal(
                                             )
                                         } else {
                                             Text(
-                                                text = if (!canSeeIdentity || card.isFaceDown) "Face-Down Exile" else card.name,
+                                                text = card.name,
                                                 fontSize = 10.sp,
                                                 color = Color.White,
                                                 textAlign = TextAlign.Center,
@@ -2919,32 +2957,46 @@ internal fun ZoneBrowserModal(
     }
 }
 
+internal data class CommanderDamageSourceEntry(
+    val damageKey: String,
+    val displayLabel: String,
+    val subtitle: String,
+    val accent: Color,
+    val legacyKey: String? = null
+)
+
 @Composable
 internal fun PlayerCountersAndCommanderModal(
     player: PlayerState,
-    commanderSeats: List<Pair<String, String>>,
-    legacyNameBySeatId: Map<String, String> = emptyMap(),
-    seatColorBySeatId: Map<String, Color> = emptyMap(),
+    playerCommanders: List<String> = emptyList(),
+    commanderDamageSources: List<CommanderDamageSourceEntry>,
     readOnly: Boolean = false,
     onPoisonDelta: (Int) -> Unit,
     onEnergyDelta: (Int) -> Unit,
     onExperienceDelta: (Int) -> Unit,
-    onCommanderCastDelta: (Int) -> Unit,
+    onCommanderCastDelta: (commanderKey: String?, delta: Int) -> Unit,
     onStormDelta: (Int) -> Unit,
     onCommanderDamageDelta: (String, Int) -> Unit,
     onDismiss: () -> Unit
 ) {
-    Dialog(onDismissRequest = onDismiss) {
+    val tabletopPalette = LocalTabletopPalette.current
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
         Surface(
-            shape = RoundedCornerShape(18.dp),
-            color = ArenaSurfaceDark,
-            border = BorderStroke(1.5.dp, ArenaGold.copy(alpha = 0.6f)),
-            modifier = Modifier.fillMaxWidth(0.95f)
+            shape = RoundedCornerShape(20.dp),
+            color = tabletopPalette.hudSurface,
+            border = BorderStroke(1.5.dp, tabletopPalette.accentPrimary.copy(alpha = 0.65f)),
+            modifier = Modifier
+                .fillMaxWidth(0.92f)
+                .widthIn(max = 680.dp)
+                .fillMaxHeight(0.90f)
         ) {
             Column(
                 modifier = Modifier
-                    .padding(16.dp)
-                    .verticalScrollWithIndicator(rememberScrollState()),
+                    .fillMaxSize()
+                    .padding(18.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Row(
@@ -2953,64 +3005,138 @@ internal fun PlayerCountersAndCommanderModal(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(end = 8.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = "${player.name} — Counters & Cmd Damage",
+                            text = "${player.name} — Counters & Commander Damage",
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.ExtraBold,
-                            color = Color.White
+                            color = Color.White,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
                         )
                         if (readOnly) {
                             ArenaStatusPill(text = "Read-Only", color = ArenaGold, icon = ArenaIcons.Lock)
                         }
                     }
-                    IconButton(onClick = onDismiss, modifier = Modifier.size(26.dp)) {
+                    IconButton(onClick = onDismiss, modifier = Modifier.size(30.dp)) {
                         Icon(ArenaIcons.Close, contentDescription = "Close", tint = ArenaOnSurfaceVariantDark)
                     }
                 }
 
-                CounterAdjustRow(
-                    label = if (player.poisonCounters >= 10) "Poison Counters (10+ LETHAL)" else "Poison Counters (10 = Lethal)",
-                    value = player.poisonCounters,
-                    accent = if (player.poisonCounters >= 10) ArenaCrimson else ArenaEmerald,
-                    readOnly = readOnly,
-                    onDelta = onPoisonDelta
-                )
-                CounterAdjustRow("Commander Cast Tax (+${player.commanderTax} mana)", player.commanderCastCount, ArenaGold, readOnly, onCommanderCastDelta)
-                CounterAdjustRow("Energy Counters {E}", player.energyCounters, ArenaCyan, readOnly, onEnergyDelta)
-                CounterAdjustRow("Experience Counters", player.experienceCounters, Color(0xFFC084FC), readOnly, onExperienceDelta)
-                CounterAdjustRow("Storm Count (This Turn)", player.stormCount, ArenaCrimson, readOnly, onStormDelta)
-
                 HorizontalDivider(color = ArenaOutlineVariantDark)
 
-                Text(
-                    text = "COMMANDER DAMAGE RECEIVED BY PLAYER SEAT (ADJUSTS LIFE)",
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.ExtraBold,
-                    color = ArenaOnSurfaceVariantDark
-                )
-                commanderSeats.forEach { (seatKey, displayLabel) ->
-                    val legacyName = legacyNameBySeatId[seatKey]
-                    val currentDamage = player.commanderDamageReceived[seatKey]
-                        ?: legacyName?.let { player.commanderDamageReceived[it] }
-                        ?: 0
-                    val seatAccent = seatColorBySeatId[seatKey] ?: ArenaGold
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                        .verticalScrollWithIndicator(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
                     CounterAdjustRow(
-                        label = if (currentDamage >= 21) "$displayLabel (21+ LETHAL)" else displayLabel,
-                        value = currentDamage,
-                        accent = if (currentDamage >= 21) ArenaCrimson else seatAccent,
+                        label = "Poison Counters",
+                        subtitle = if (player.poisonCounters >= 10) "10+ LETHAL" else "10 counters = lethal",
+                        value = player.poisonCounters,
+                        accent = if (player.poisonCounters >= 10) ArenaCrimson else ArenaEmerald,
                         readOnly = readOnly,
-                        onDelta = { delta -> onCommanderDamageDelta(seatKey, delta) }
+                        onDelta = onPoisonDelta
                     )
+
+                    if (playerCommanders.size >= 2) {
+                        // Separate cast tax tracker per Partner / Background commander
+                        playerCommanders.forEach { cmdName ->
+                            val casts = player.castCountForCommander(cmdName, isSingleCommander = false)
+                            CounterAdjustRow(
+                                label = "$cmdName — Cast Tax",
+                                subtitle = "+${casts * 2} generic mana to recast from Command Zone",
+                                value = casts,
+                                accent = ArenaGold,
+                                readOnly = readOnly,
+                                onDelta = { delta -> onCommanderCastDelta(cmdName, delta) }
+                            )
+                        }
+                    } else {
+                        val singleCmd = playerCommanders.firstOrNull()
+                        val casts = if (singleCmd != null) {
+                            player.castCountForCommander(singleCmd, isSingleCommander = true)
+                        } else {
+                            player.commanderCastCount
+                        }
+                        CounterAdjustRow(
+                            label = if (singleCmd != null) "Commander Cast Tax ($singleCmd)" else "Commander Cast Tax",
+                            subtitle = "+${casts * 2} generic mana to recast from Command Zone",
+                            value = casts,
+                            accent = ArenaGold,
+                            readOnly = readOnly,
+                            onDelta = { delta -> onCommanderCastDelta(singleCmd, delta) }
+                        )
+                    }
+
+                    CounterAdjustRow(
+                        label = "Energy Counters {E}",
+                        subtitle = "Spend on energy abilities",
+                        value = player.energyCounters,
+                        accent = ArenaCyan,
+                        readOnly = readOnly,
+                        onDelta = onEnergyDelta
+                    )
+                    CounterAdjustRow(
+                        label = "Experience Counters",
+                        subtitle = "Persists on player across turns",
+                        value = player.experienceCounters,
+                        accent = Color(0xFFC084FC),
+                        readOnly = readOnly,
+                        onDelta = onExperienceDelta
+                    )
+                    CounterAdjustRow(
+                        label = "Storm Count",
+                        subtitle = "Spells cast this turn (resets on turn pass)",
+                        value = player.stormCount,
+                        accent = ArenaCrimson,
+                        readOnly = readOnly,
+                        onDelta = onStormDelta
+                    )
+
+                    HorizontalDivider(color = ArenaOutlineVariantDark)
+
+                    Text(
+                        text = "COMMANDER DAMAGE RECEIVED (21 PER COMMANDER = LETHAL • ADJUSTS LIFE)",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        color = ArenaOnSurfaceVariantDark
+                    )
+                    commanderDamageSources.forEach { source ->
+                        val currentDamage = player.commanderDamageReceived[source.damageKey]
+                            ?: source.legacyKey?.let { player.commanderDamageReceived[it] }
+                            ?: 0
+                        CounterAdjustRow(
+                            label = source.displayLabel,
+                            subtitle = if (currentDamage >= 21) {
+                                "${source.subtitle} • 21+ LETHAL"
+                            } else {
+                                source.subtitle
+                            },
+                            value = currentDamage,
+                            accent = if (currentDamage >= 21) ArenaCrimson else source.accent,
+                            readOnly = readOnly,
+                            onDelta = { delta -> onCommanderDamageDelta(source.damageKey, delta) }
+                        )
+                    }
                 }
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.End
                 ) {
-                    Button(onClick = onDismiss) {
+                    Button(
+                        onClick = onDismiss,
+                        contentPadding = PaddingValues(horizontal = 20.dp, vertical = 6.dp)
+                    ) {
                         Text("Done", fontWeight = FontWeight.Bold)
                     }
                 }
@@ -3024,11 +3150,12 @@ private fun CounterAdjustRow(
     label: String,
     value: Int,
     accent: Color,
+    subtitle: String? = null,
     readOnly: Boolean = false,
     onDelta: (Int) -> Unit
 ) {
     Surface(
-        shape = RoundedCornerShape(10.dp),
+        shape = RoundedCornerShape(12.dp),
         color = ArenaSurfaceContainerDark,
         border = BorderStroke(1.dp, ArenaOutlineVariantDark),
         modifier = Modifier.fillMaxWidth()
@@ -3036,19 +3163,36 @@ private fun CounterAdjustRow(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 10.dp, vertical = 6.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
+                .padding(horizontal = 12.dp, vertical = 9.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text(
-                text = label,
-                fontSize = 12.sp,
-                color = Color.White,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f)
-            )
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                Text(
+                    text = label,
+                    fontSize = 13.5.sp,
+                    color = Color.White,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (!subtitle.isNullOrBlank()) {
+                    Text(
+                        text = subtitle,
+                        fontSize = 11.sp,
+                        color = if (subtitle.contains("LETHAL", ignoreCase = true)) {
+                            ArenaCrimson
+                        } else {
+                            ArenaOnSurfaceVariantDark
+                        },
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
             Row(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
@@ -3058,9 +3202,11 @@ private fun CounterAdjustRow(
                 }
                 Text(
                     text = value.toString(),
-                    style = MaterialTheme.typography.titleSmall,
+                    style = MaterialTheme.typography.titleMedium,
                     color = accent,
-                    fontWeight = FontWeight.ExtraBold
+                    fontWeight = FontWeight.ExtraBold,
+                    modifier = Modifier.widthIn(min = 24.dp),
+                    textAlign = TextAlign.Center
                 )
                 if (!readOnly) {
                     InspectorChipButton("+1", ArenaEmerald) { onDelta(1) }
@@ -3266,7 +3412,15 @@ internal fun ReadCardOracleDialog(
                                 .border(1.5.dp, ArenaGold.copy(alpha = 0.55f), RoundedCornerShape(14.dp)),
                             contentAlignment = Alignment.Center
                         ) {
-                            if (artUri != null) {
+                            if (masked) {
+                                ArenaCardBackView(
+                                    sleeveId = LocalCardSleeveId.current,
+                                    label = "Face-Down Card",
+                                    subLabel = "Hidden Identity",
+                                    cornerRadius = 12.dp,
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            } else if (artUri != null) {
                                 AsyncImage(
                                     model = artUri,
                                     contentDescription = pageCard.name,
@@ -3280,14 +3434,14 @@ internal fun ReadCardOracleDialog(
                                     verticalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
                                     Text(
-                                        text = if (masked) "Face-Down Card" else pageCard.name,
+                                        text = pageCard.name,
                                         style = MaterialTheme.typography.titleMedium,
                                         fontWeight = FontWeight.ExtraBold,
                                         color = Color.White,
                                         textAlign = TextAlign.Center
                                     )
                                     Text(
-                                        text = if (masked) "Hidden Identity" else pageCard.typeLine,
+                                        text = pageCard.typeLine,
                                         style = MaterialTheme.typography.bodySmall,
                                         color = ArenaOnSurfaceVariantDark,
                                         textAlign = TextAlign.Center
@@ -3307,29 +3461,31 @@ internal fun ReadCardOracleDialog(
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Row(
+                                CardNameAndManaHeader(
                                     modifier = Modifier.weight(1f),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                                ) {
-                                    Text(
-                                        text = if (masked) "Face-Down Card" else pageCard.name,
-                                        style = MaterialTheme.typography.headlineSmall,
-                                        fontWeight = FontWeight.ExtraBold,
-                                        color = Color.White,
-                                        modifier = Modifier.weight(1f, fill = false)
-                                    )
-                                    if (headerManaSymbols.isNotEmpty()) {
-                                        FlowRow(
-                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                            verticalArrangement = Arrangement.spacedBy(4.dp)
-                                        ) {
-                                            headerManaSymbols.forEach { symbol ->
-                                                ManaSymbolPip(symbol = symbol, size = 24.dp)
+                                    horizontalGap = 10.dp,
+                                    alignManaEnd = false,
+                                    name = {
+                                        Text(
+                                            text = if (masked) "Face-Down Card" else pageCard.name,
+                                            style = MaterialTheme.typography.headlineSmall,
+                                            fontWeight = FontWeight.ExtraBold,
+                                            color = Color.White
+                                        )
+                                    },
+                                    mana = {
+                                        if (headerManaSymbols.isNotEmpty()) {
+                                            FlowRow(
+                                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                                            ) {
+                                                headerManaSymbols.forEach { symbol ->
+                                                    ManaSymbolPip(symbol = symbol, size = 24.dp)
+                                                }
                                             }
                                         }
                                     }
-                                }
+                                )
 
                                 if (activeCards.size > 1) {
                                     ArenaInlinePagerControl(
@@ -3442,6 +3598,7 @@ internal fun MatchToolsAndLogModal(
         }
     }
 
+    val tabletopPalette = LocalTabletopPalette.current
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false)
@@ -3451,8 +3608,8 @@ internal fun MatchToolsAndLogModal(
                 .fillMaxWidth(0.86f)
                 .fillMaxHeight(0.88f),
             shape = RoundedCornerShape(18.dp),
-            color = ArenaSurfaceDark,
-            border = BorderStroke(1.5.dp, ArenaCyan.copy(alpha = 0.6f))
+            color = tabletopPalette.hudSurface,
+            border = BorderStroke(1.5.dp, tabletopPalette.accentSecondary.copy(alpha = 0.6f))
         ) {
             Column(
                 modifier = Modifier
@@ -3792,6 +3949,154 @@ internal fun MatchToolsAndLogModal(
                                 }
                             }
                         }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun TabletopThemePickerModal(
+    selectedMenuTheme: AppThemeId,
+    selectedTabletopTheme: TabletopThemeId,
+    customThemeColors: CustomThemePaletteConfig,
+    selectedCardSleeve: CardSleeveId = CardSleeveId.CLASSIC_ARCANE,
+    savedCustomThemes: List<SavedCustomThemeSlot> = emptyList(),
+    activeDeckThemeNotice: String? = null,
+    customPlaymatPath: String?,
+    playmatDimAlpha: Float,
+    playmatStatusMessage: String?,
+    commanderBackdropUri: String? = null,
+    onSelectMenuTheme: (AppThemeId) -> Unit,
+    onSelectTabletopTheme: (TabletopThemeId) -> Unit,
+    onSelectPlaymatPattern: (PlaymatPattern?) -> Unit = {},
+    onPlaymatPatternIntensityChange: (Float) -> Unit = {},
+    onSelectCardSleeve: (CardSleeveId) -> Unit = {},
+    onUpdateCustomThemeColors: (CustomThemeEditorTarget, CustomThemePaletteConfig) -> Unit,
+    onSaveCustomThemeSlot: (String, CustomThemePaletteConfig) -> Unit = { _, _ -> },
+    onDeleteCustomThemeSlot: (String) -> Unit = {},
+    onPickCustomPlaymatPhoto: () -> Unit,
+    onClearCustomPlaymatPhoto: () -> Unit,
+    onPlaymatDimAlphaChange: (Float) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val tabletopPalette = LocalTabletopPalette.current
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Surface(
+            shape = RoundedCornerShape(16.dp),
+            color = tabletopPalette.hudSurface.copy(alpha = 0.96f),
+            border = BorderStroke(1.5.dp, tabletopPalette.accentPrimary.copy(alpha = 0.65f)),
+            modifier = Modifier
+                .fillMaxWidth(0.90f)
+                .widthIn(max = 680.dp)
+                .fillMaxHeight(0.88f)
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(
+                            imageVector = ArenaIcons.Sparkles,
+                            contentDescription = null,
+                            tint = tabletopPalette.accentPrimary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Column {
+                            Text(
+                                text = "Playmat, Sleeves & Theme",
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                color = Color.White
+                            )
+                            Text(
+                                text = "Changes preview live on the battlefield behind this window",
+                                fontSize = 11.sp,
+                                color = tabletopPalette.onSurfaceVariant
+                            )
+                        }
+                    }
+                    IconButton(
+                        onClick = onDismiss,
+                        modifier = Modifier.size(30.dp)
+                    ) {
+                        Icon(
+                            imageVector = ArenaIcons.Close,
+                            contentDescription = "Close",
+                            tint = tabletopPalette.onSurfaceVariant
+                        )
+                    }
+                }
+
+                HorizontalDivider(color = tabletopPalette.outlineVariant)
+
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .verticalScrollWithIndicator(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    ThemeAppearanceSelectorSection(
+                        selectedMenuTheme = selectedMenuTheme,
+                        selectedTabletopTheme = selectedTabletopTheme,
+                        customPlaymatPath = customPlaymatPath,
+                        playmatDimAlpha = playmatDimAlpha,
+                        playmatStatusMessage = playmatStatusMessage,
+                        customThemeColors = customThemeColors,
+                        commanderBackdropUri = commanderBackdropUri,
+                        selectedCardSleeve = selectedCardSleeve,
+                        onSelectCardSleeve = onSelectCardSleeve,
+                        playmatPatternOverride = PlaymatPattern.fromNullableStoredName(
+                            customThemeColors.playmatPatternOverride
+                        ),
+                        onSelectPlaymatPattern = onSelectPlaymatPattern,
+                        playmatPatternIntensity = customThemeColors.playmatPatternIntensity,
+                        onPlaymatPatternIntensityChange = onPlaymatPatternIntensityChange,
+                        savedCustomThemes = savedCustomThemes,
+                        onSaveCustomThemeSlot = onSaveCustomThemeSlot,
+                        onDeleteCustomThemeSlot = onDeleteCustomThemeSlot,
+                        activeDeckThemeNotice = activeDeckThemeNotice,
+                        onSelectMenuTheme = onSelectMenuTheme,
+                        onSelectTabletopTheme = onSelectTabletopTheme,
+                        onUpdateCustomThemeColors = onUpdateCustomThemeColors,
+                        onPickCustomPlaymatPhoto = onPickCustomPlaymatPhoto,
+                        onClearCustomPlaymatPhoto = onClearCustomPlaymatPhoto,
+                        onPlaymatDimAlphaChange = onPlaymatDimAlphaChange,
+                        compact = true
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End
+                ) {
+                    Button(
+                        onClick = onDismiss,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = tabletopPalette.accentPrimary,
+                            contentColor = Color(0xFF140E00)
+                        ),
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Text(
+                            text = "Done",
+                            fontWeight = FontWeight.ExtraBold
+                        )
                     }
                 }
             }

@@ -161,6 +161,7 @@ sealed interface GameAction {
         val energyDelta: Int = 0,
         val experienceDelta: Int = 0,
         val commanderCastDelta: Int = 0,
+        val commanderCastKey: String? = null,
         val stormDelta: Int = 0,
         val toggleRevealTopOfLibrary: Boolean = false,
         override val timestamp: Long = System.currentTimeMillis()

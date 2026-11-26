@@ -36,6 +36,7 @@ import com.phaseshift.app.ui.MultiplayerLobbyScreen
 import com.phaseshift.app.ui.RoomMessageTopPopupBanner
 import com.phaseshift.app.ui.Slice1Screen
 import com.phaseshift.app.ui.TabletopScreen
+import com.phaseshift.app.ui.resolveEffectiveThemeState
 import com.phaseshift.app.ui.theme.PhaseShiftTheme
 import okhttp3.OkHttpClient
 
@@ -45,8 +46,31 @@ class MainActivity : ComponentActivity() {
         configureCoilImageLoader()
         enableEdgeToEdge()
         setContent {
-            PhaseShiftTheme {
-                val mainViewModel: MainViewModel = viewModel()
+            val mainViewModel: MainViewModel = viewModel()
+            val appSettings by mainViewModel.appSettings.collectAsStateWithLifecycle()
+            val savedDecks by mainViewModel.savedDecks.collectAsStateWithLifecycle()
+            val deckNameInput by mainViewModel.deckNameInput.collectAsStateWithLifecycle()
+
+            val effectiveTheme = remember(appSettings, savedDecks, deckNameInput) {
+                val activeDeck = savedDecks.firstOrNull {
+                    deckNameInput.isNotBlank() && deckNameInput.equals(it.name, ignoreCase = true)
+                }
+                resolveEffectiveThemeState(appSettings = appSettings, activeDeck = activeDeck)
+            }
+            val activeMenuTheme = effectiveTheme.menuThemeId
+            val activeTabletopTheme = effectiveTheme.tabletopThemeId
+            val customThemeColors = effectiveTheme.customColors
+            val activeCardSleeve = effectiveTheme.cardSleeveId
+            val activeDeckThemeNotice = effectiveTheme.activeDeckProfileName?.let { deckName ->
+                "Using per-deck theme profile for \"$deckName\""
+            }
+
+            PhaseShiftTheme(
+                appThemeId = activeMenuTheme,
+                tabletopThemeId = activeTabletopTheme,
+                customColors = customThemeColors,
+                cardSleeveId = activeCardSleeve
+            ) {
                 val destination by mainViewModel.currentDestination.collectAsStateWithLifecycle()
                 val activeMatch by mainViewModel.activeMatchState.collectAsStateWithLifecycle()
                 val localSeatPlayerId by mainViewModel.localSeatPlayerId.collectAsStateWithLifecycle()
@@ -59,7 +83,6 @@ class MainActivity : ComponentActivity() {
                 val incomingInvite by mainViewModel.incomingInvite.collectAsStateWithLifecycle()
                 val incomingRoomMessagePopup by mainViewModel.incomingRoomMessagePopup.collectAsStateWithLifecycle()
                 val matchElapsedSeconds by mainViewModel.matchElapsedSeconds.collectAsStateWithLifecycle()
-                val appSettings by mainViewModel.appSettings.collectAsStateWithLifecycle()
 
                 val onlineFriendCount = remember(savedFriends, onlineFriends) {
                     savedFriends.count { onlineFriends[it.friendCode.uppercase()]?.isOnline == true }
@@ -83,6 +106,33 @@ class MainActivity : ComponentActivity() {
                             matchElapsedSeconds = matchElapsedSeconds,
                             keepScreenOn = appSettings.keepScreenOnTabletop,
                             showActionTicker = appSettings.showActionTickerOnTabletop,
+                            appThemeId = activeMenuTheme,
+                            tabletopThemeId = activeTabletopTheme,
+                            customThemeColors = customThemeColors,
+                            cardSleeveId = activeCardSleeve,
+                            savedCustomThemes = appSettings.savedCustomThemes,
+                            activeDeckThemeNotice = activeDeckThemeNotice,
+                            customPlaymatPath = appSettings.customPlaymatPath,
+                            playmatDimAlpha = appSettings.playmatDimAlpha,
+                            onSelectMenuTheme = { theme ->
+                                mainViewModel.updateAppSettings { it.copy(appThemeId = theme.name) }
+                            },
+                            onSelectTabletopTheme = mainViewModel::selectTabletopThemeFromMatch,
+                            onSelectPlaymatPattern = mainViewModel::selectPlaymatPatternFromMatch,
+                            onPlaymatPatternIntensityChange = { intensity ->
+                                mainViewModel.updateAppSettings {
+                                    it.copy(playmatPatternIntensity = intensity.coerceIn(0.25f, 2.0f))
+                                }
+                            },
+                            onSelectCardSleeve = mainViewModel::selectCardSleeveFromMatch,
+                            onUpdateCustomThemeColors = mainViewModel::applyCustomThemeColorsFromMatch,
+                            onSaveCustomThemeSlot = mainViewModel::saveCustomThemeSlot,
+                            onDeleteCustomThemeSlot = mainViewModel::deleteCustomThemeSlot,
+                            onImportCustomPlaymatUri = mainViewModel::importCustomPlaymatFromUri,
+                            onClearCustomPlaymat = mainViewModel::clearCustomPlaymat,
+                            onPlaymatDimAlphaChange = { alpha ->
+                                mainViewModel.updateAppSettings { it.copy(playmatDimAlpha = alpha) }
+                            },
                             onDispatchAction = mainViewModel::dispatchAction,
                             onSpawnLinkedToken = mainViewModel::spawnLinkedTokenForCard,
                             onSpawnCustomTokens = mainViewModel::spawnCustomTokens,

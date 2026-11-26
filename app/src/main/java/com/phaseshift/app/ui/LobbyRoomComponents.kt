@@ -104,8 +104,8 @@ internal fun PostMatchScoreboardBanner(
                 .background(
                     Brush.horizontalGradient(
                         colors = listOf(
-                            Color(0xFF2B210B),
-                            Color(0xFF151E2E)
+                            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
+                            MaterialTheme.colorScheme.surfaceContainerLow
                         )
                     )
                 )
@@ -1302,14 +1302,32 @@ private fun SideboardCompactCardRow(
                     )
                 }
 
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = entry.name,
-                        style = MaterialTheme.typography.bodyMedium,
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    CardNameAndManaHeader(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalGap = 6.dp,
+                        name = {
+                            Text(
+                                text = entry.name,
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        },
+                        mana = {
+                            if (!card?.manaCost.isNullOrBlank()) {
+                                ManaCostPipsRow(
+                                    manaCost = card?.manaCost,
+                                    pipSize = 15.dp,
+                                    spacing = 2.dp
+                                )
+                            }
+                        }
                     )
                     if (!card?.typeLine.isNullOrBlank()) {
                         Text(
@@ -1327,13 +1345,6 @@ private fun SideboardCompactCardRow(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                if (!card?.manaCost.isNullOrBlank()) {
-                    ManaCostPipsRow(
-                        manaCost = card?.manaCost,
-                        pipSize = 15.dp,
-                        spacing = 2.dp
-                    )
-                }
 
                 IconButton(
                     onClick = onInspect,
@@ -1432,37 +1443,36 @@ private fun SideboardDetailedCardRow(
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Row(
+                    ArenaStatusPill(
+                        text = "${entry.quantity}x",
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    CardNameAndManaHeader(
                         modifier = Modifier.weight(1f),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        ArenaStatusPill(
-                            text = "${entry.quantity}x",
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                        Text(
-                            text = entry.name,
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.ExtraBold,
-                            color = MaterialTheme.colorScheme.onSurface,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f, fill = false)
-                        )
-                    }
-
-                    if (!card?.manaCost.isNullOrBlank()) {
-                        Spacer(modifier = Modifier.width(6.dp))
-                        ManaCostPipsRow(
-                            manaCost = card?.manaCost,
-                            pipSize = 16.dp,
-                            spacing = 2.dp
-                        )
-                    }
+                        horizontalGap = 6.dp,
+                        name = {
+                            Text(
+                                text = entry.name,
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.ExtraBold,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        },
+                        mana = {
+                            if (!card?.manaCost.isNullOrBlank()) {
+                                ManaCostPipsRow(
+                                    manaCost = card?.manaCost,
+                                    pipSize = 16.dp,
+                                    spacing = 2.dp
+                                )
+                            }
+                        }
+                    )
                 }
 
                 Row(
@@ -1760,35 +1770,35 @@ internal fun RoomCardDetailPagerModal(
                                 modifier = Modifier.fillMaxWidth(),
                                 verticalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                Row(
+                                CardNameAndManaHeader(
                                     modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Text(
-                                        text = item.cardName,
-                                        style = MaterialTheme.typography.headlineSmall,
-                                        fontWeight = FontWeight.ExtraBold,
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                    if (!item.manaCost.isNullOrBlank()) {
-                                        Spacer(modifier = Modifier.width(8.dp))
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                        ) {
-                                            ManaCostPipsRow(
-                                                manaCost = item.manaCost,
-                                                pipSize = 20.dp,
-                                                spacing = 3.dp
-                                            )
-                                            ArenaStatusPill(
-                                                text = "MV ${item.cmc}",
-                                                color = MaterialTheme.colorScheme.primary
-                                            )
+                                    name = {
+                                        Text(
+                                            text = item.cardName,
+                                            style = MaterialTheme.typography.headlineSmall,
+                                            fontWeight = FontWeight.ExtraBold
+                                        )
+                                    },
+                                    mana = {
+                                        if (!item.manaCost.isNullOrBlank()) {
+                                            FlowRow(
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                                                itemVerticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                ManaCostPipsRow(
+                                                    manaCost = item.manaCost,
+                                                    pipSize = 20.dp,
+                                                    spacing = 3.dp
+                                                )
+                                                ArenaStatusPill(
+                                                    text = "MV ${item.cmc}",
+                                                    color = MaterialTheme.colorScheme.primary
+                                                )
+                                            }
                                         }
                                     }
-                                }
+                                )
 
                                 Text(
                                     text = item.typeLine,

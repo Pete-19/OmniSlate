@@ -1385,6 +1385,482 @@ class ExampleUnitTest {
         assertEquals(6, started.cardsInZone("opponent_1", GameZone.HAND).size)
     }
 
+    @Test
+    fun playFormatValidator_validatesCommanderPartnerColorIdentityAndConstructedRules() {
+        val tymna = OracleCard(
+            oracleId = "o_tymna",
+            name = "Tymna the Weaver",
+            manaCost = "{1}{W}{B}",
+            cmc = 3.0,
+            typeLine = "Legendary Creature — Human Cleric",
+            oracleText = "Lifelink\nPartner (You can have two commanders if both have partner.)",
+            power = "2",
+            toughness = "2",
+            imageUriNormal = null,
+            backImageUri = null,
+            allPartsJson = null
+        )
+        val thrasios = OracleCard(
+            oracleId = "o_thrasios",
+            name = "Thrasios, Triton Hero",
+            manaCost = "{G}{U}",
+            cmc = 2.0,
+            typeLine = "Legendary Creature — Merfolk Wizard",
+            oracleText = "{4}: Scry 1, then reveal the top card of your library.\nPartner",
+            power = "1",
+            toughness = "3",
+            imageUriNormal = null,
+            backImageUri = null,
+            allPartsJson = null
+        )
+        val island = OracleCard(
+            oracleId = "o_island",
+            name = "Island",
+            manaCost = "",
+            cmc = 0.0,
+            typeLine = "Basic Land — Island",
+            oracleText = "({T}: Add {U}.)",
+            power = null,
+            toughness = null,
+            imageUriNormal = null,
+            backImageUri = null,
+            allPartsJson = null
+        )
+        val bolt = OracleCard(
+            oracleId = "o_bolt",
+            name = "Lightning Bolt",
+            manaCost = "{R}",
+            cmc = 1.0,
+            typeLine = "Instant",
+            oracleText = "Lightning Bolt deals 3 damage to any target.",
+            power = null,
+            toughness = null,
+            imageUriNormal = null,
+            backImageUri = null,
+            allPartsJson = null
+        )
+        val swords = OracleCard(
+            oracleId = "o_swords",
+            name = "Swords to Plowshares",
+            manaCost = "{W}",
+            cmc = 1.0,
+            typeLine = "Instant",
+            oracleText = "Exile target creature.",
+            power = null,
+            toughness = null,
+            imageUriNormal = null,
+            backImageUri = null,
+            allPartsJson = null
+        )
+
+        // 1. Valid 100-card Partner deck (Tymna WB + Thrasios GU -> WUBG combined identity)
+        val legalPartnerEntries = listOf(
+            com.phaseshift.app.domain.deck.DeckEditorEntry(
+                name = tymna.name,
+                quantity = 1,
+                zone = com.phaseshift.app.domain.deck.DeckZone.COMMANDER,
+                card = tymna
+            ),
+            com.phaseshift.app.domain.deck.DeckEditorEntry(
+                name = thrasios.name,
+                quantity = 1,
+                zone = com.phaseshift.app.domain.deck.DeckZone.COMMANDER,
+                card = thrasios
+            ),
+            com.phaseshift.app.domain.deck.DeckEditorEntry(
+                name = swords.name,
+                quantity = 1,
+                zone = com.phaseshift.app.domain.deck.DeckZone.MAIN,
+                card = swords
+            ),
+            com.phaseshift.app.domain.deck.DeckEditorEntry(
+                name = island.name,
+                quantity = 97,
+                zone = com.phaseshift.app.domain.deck.DeckZone.MAIN,
+                card = island
+            )
+        )
+        val legalReport = com.phaseshift.app.domain.deck.PlayFormatValidator.validate(
+            entries = legalPartnerEntries,
+            format = com.phaseshift.app.domain.deck.PlayFormat.COMMANDER
+        )
+        assertTrue("Expected legal Partner Commander deck, got: ${legalReport.issues}", legalReport.isLegal)
+        assertEquals(0, legalReport.errorCount)
+
+        // 2. Adding Red Lightning Bolt + duplicate Swords violates color identity & singleton
+        val illegalPartnerEntries = listOf(
+            com.phaseshift.app.domain.deck.DeckEditorEntry(
+                name = tymna.name,
+                quantity = 1,
+                zone = com.phaseshift.app.domain.deck.DeckZone.COMMANDER,
+                card = tymna
+            ),
+            com.phaseshift.app.domain.deck.DeckEditorEntry(
+                name = thrasios.name,
+                quantity = 1,
+                zone = com.phaseshift.app.domain.deck.DeckZone.COMMANDER,
+                card = thrasios
+            ),
+            com.phaseshift.app.domain.deck.DeckEditorEntry(
+                name = swords.name,
+                quantity = 2,
+                zone = com.phaseshift.app.domain.deck.DeckZone.MAIN,
+                card = swords
+            ),
+            com.phaseshift.app.domain.deck.DeckEditorEntry(
+                name = bolt.name,
+                quantity = 1,
+                zone = com.phaseshift.app.domain.deck.DeckZone.MAIN,
+                card = bolt
+            ),
+            com.phaseshift.app.domain.deck.DeckEditorEntry(
+                name = island.name,
+                quantity = 95,
+                zone = com.phaseshift.app.domain.deck.DeckZone.MAIN,
+                card = island
+            )
+        )
+        val illegalReport = com.phaseshift.app.domain.deck.PlayFormatValidator.validate(
+            entries = illegalPartnerEntries,
+            format = com.phaseshift.app.domain.deck.PlayFormat.COMMANDER
+        )
+        assertFalse(illegalReport.isLegal)
+        assertTrue(illegalReport.issues.any { it.title.contains("Singleton", ignoreCase = true) })
+        assertTrue(illegalReport.issues.any { it.title.contains("color identity", ignoreCase = true) })
+
+        // 3. Standard 60-card Constructed validates 4-copy cap & 15-card sideboard cap
+        val badStandardEntries = listOf(
+            com.phaseshift.app.domain.deck.DeckEditorEntry(
+                name = bolt.name,
+                quantity = 5,
+                zone = com.phaseshift.app.domain.deck.DeckZone.MAIN,
+                card = bolt
+            ),
+            com.phaseshift.app.domain.deck.DeckEditorEntry(
+                name = island.name,
+                quantity = 55,
+                zone = com.phaseshift.app.domain.deck.DeckZone.MAIN,
+                card = island
+            ),
+            com.phaseshift.app.domain.deck.DeckEditorEntry(
+                name = swords.name,
+                quantity = 16,
+                zone = com.phaseshift.app.domain.deck.DeckZone.SIDEBOARD,
+                card = swords
+            )
+        )
+        val standardReport = com.phaseshift.app.domain.deck.PlayFormatValidator.validate(
+            entries = badStandardEntries,
+            format = com.phaseshift.app.domain.deck.PlayFormat.STANDARD
+        )
+        assertFalse(standardReport.isLegal)
+        assertTrue(standardReport.issues.any { it.title.contains("4-copy", ignoreCase = true) })
+        assertTrue(standardReport.issues.any { it.title.contains("Sideboard", ignoreCase = true) })
+    }
+
+    @Test
+    fun partnerCommanders_trackIndependentCastTaxAndPerCommanderDamage() {
+        val alice = PlayerState(playerId = "p1", name = "Alice", life = 40)
+        val bob = PlayerState(playerId = "p2", name = "Bob", life = 40)
+        val tymna = CardInstance(
+            instanceId = "cmd_tymna",
+            oracleId = "o_tymna",
+            name = "Tymna the Weaver",
+            typeLine = "Legendary Creature — Human Cleric",
+            power = "2",
+            toughness = "2",
+            ownerId = "p1",
+            controllerId = "p1",
+            zone = GameZone.COMMAND,
+            isCommander = true
+        )
+        val thrasios = CardInstance(
+            instanceId = "cmd_thrasios",
+            oracleId = "o_thrasios",
+            name = "Thrasios, Triton Hero",
+            typeLine = "Legendary Creature — Merfolk Wizard",
+            power = "1",
+            toughness = "3",
+            ownerId = "p1",
+            controllerId = "p1",
+            zone = GameZone.COMMAND,
+            isCommander = true
+        )
+
+        var state = MatchState(
+            matchId = "partner_test",
+            players = listOf(alice, bob),
+            activePlayerId = "p1",
+            cards = listOf(tymna, thrasios)
+        )
+
+        // Casting Tymna from Command Zone increments Tymna's tax only
+        state = GameReducer.reduce(
+            state,
+            GameAction.MoveCard(instanceId = "cmd_tymna", targetZone = GameZone.STACK)
+        )
+        val aliceAfterTymna = state.playerById("p1")!!
+        assertEquals(1, aliceAfterTymna.castCountForCommander("Tymna the Weaver", isSingleCommander = false))
+        assertEquals(0, aliceAfterTymna.castCountForCommander("Thrasios, Triton Hero", isSingleCommander = false))
+
+        // Manual per-commander cast tax adjustment for Thrasios
+        state = GameReducer.reduce(
+            state,
+            GameAction.UpdatePlayerCounters(
+                playerId = "p1",
+                commanderCastDelta = 2,
+                commanderCastKey = "Thrasios, Triton Hero"
+            )
+        )
+        val aliceAfterManual = state.playerById("p1")!!
+        assertEquals(1, aliceAfterManual.castCountForCommander("Tymna the Weaver", isSingleCommander = false))
+        assertEquals(2, aliceAfterManual.castCountForCommander("Thrasios, Triton Hero", isSingleCommander = false))
+        assertEquals(3, aliceAfterManual.commanderCastCount)
+
+        // Per-commander damage dealt to Bob by Tymna vs Thrasios tracked independently
+        state = GameReducer.reduce(
+            state,
+            GameAction.UpdateCommanderDamage(
+                playerId = "p2",
+                commanderName = "p1::Tymna the Weaver",
+                delta = 6
+            )
+        )
+        state = GameReducer.reduce(
+            state,
+            GameAction.UpdateCommanderDamage(
+                playerId = "p2",
+                commanderName = "p1::Thrasios, Triton Hero",
+                delta = 2
+            )
+        )
+        val bobAfter = state.playerById("p2")!!
+        assertEquals(6, bobAfter.commanderDamageReceived["p1::Tymna the Weaver"])
+        assertEquals(2, bobAfter.commanderDamageReceived["p1::Thrasios, Triton Hero"])
+        assertEquals(32, bobAfter.life)
+        assertTrue(state.actionLog.last().message.contains("Thrasios, Triton Hero"))
+    }
+
+    @Test
+    fun appAndTabletopThemes_roundTripStoredNamesAndResolvePalettes() {
+        for (menuTheme in com.phaseshift.app.ui.theme.AppThemeId.entries) {
+            assertEquals(
+                menuTheme,
+                com.phaseshift.app.ui.theme.AppThemeId.fromStoredName(menuTheme.name)
+            )
+            // Verify FOLLOW_MENU resolves a valid TabletopPalette for every menu theme
+            val followPalette = com.phaseshift.app.ui.theme.resolveTabletopPalette(
+                tabletopThemeId = com.phaseshift.app.ui.theme.TabletopThemeId.FOLLOW_MENU,
+                menuThemeId = menuTheme,
+                menuColorScheme = com.phaseshift.app.ui.theme.ArenaDarkColorScheme
+            )
+            assertEquals(com.phaseshift.app.ui.theme.TabletopThemeId.FOLLOW_MENU, followPalette.themeId)
+        }
+        for (tabletopTheme in com.phaseshift.app.ui.theme.TabletopThemeId.entries) {
+            assertEquals(
+                tabletopTheme,
+                com.phaseshift.app.ui.theme.TabletopThemeId.fromStoredName(tabletopTheme.name)
+            )
+            val palette = com.phaseshift.app.ui.theme.resolveTabletopPalette(
+                tabletopThemeId = tabletopTheme,
+                menuThemeId = com.phaseshift.app.ui.theme.AppThemeId.ARENA_GOLD,
+                menuColorScheme = com.phaseshift.app.ui.theme.ArenaDarkColorScheme
+            )
+            assertEquals(tabletopTheme, palette.themeId)
+        }
+        assertEquals(
+            com.phaseshift.app.ui.theme.AppThemeId.ARENA_GOLD,
+            com.phaseshift.app.ui.theme.AppThemeId.fromStoredName("unknown_theme")
+        )
+        assertEquals(
+            com.phaseshift.app.ui.theme.TabletopThemeId.FOLLOW_MENU,
+            com.phaseshift.app.ui.theme.TabletopThemeId.fromStoredName("unknown_playmat")
+        )
+
+        // Custom dark vs light menu color derivation auto-detects dark/light contrast
+        val customDark = com.phaseshift.app.ui.theme.CustomThemePaletteConfig(
+            menuPrimaryHex = 0xFFC084FCL,
+            menuSecondaryHex = 0xFF38BDF8L,
+            menuBackgroundHex = 0xFF0E101AL
+        )
+        val (_, isDarkCustom) = com.phaseshift.app.ui.theme.buildCustomMenuColorScheme(customDark)
+        assertTrue(isDarkCustom)
+
+        val customLight = com.phaseshift.app.ui.theme.CustomThemePaletteConfig(
+            menuPrimaryHex = 0xFFB45309L,
+            menuSecondaryHex = 0xFF0284C7L,
+            menuBackgroundHex = 0xFFF5F1E8L
+        )
+        val (_, isLightAsDark) = com.phaseshift.app.ui.theme.buildCustomMenuColorScheme(customLight)
+        assertFalse(isLightAsDark)
+
+        // Custom tabletop palette builds cleanly with CUSTOM_COLOR id
+        val customPlaymat = com.phaseshift.app.ui.theme.buildCustomTabletopPalette(customDark)
+        assertEquals(com.phaseshift.app.ui.theme.TabletopThemeId.CUSTOM_COLOR, customPlaymat.themeId)
+
+        // Commander Art backdrop with custom HUD/accent colors preserves COMMANDER_ART and disables procedural pattern
+        val commanderWithCustomColors = customDark.copy(
+            tabletopBgHex = 0xFF14182CL,
+            tabletopAccentHex = 0xFFFF8C42L,
+            tabletopSecondaryHex = 0xFF22D3EEL,
+            useCustomColorsOnImagePlaymat = true
+        )
+        val cmdrPalette = com.phaseshift.app.ui.theme.resolveTabletopPalette(
+            tabletopThemeId = com.phaseshift.app.ui.theme.TabletopThemeId.COMMANDER_ART,
+            menuThemeId = com.phaseshift.app.ui.theme.AppThemeId.ARENA_GOLD,
+            menuColorScheme = com.phaseshift.app.ui.theme.ArenaDarkColorScheme,
+            customColors = commanderWithCustomColors
+        )
+        assertEquals(com.phaseshift.app.ui.theme.TabletopThemeId.COMMANDER_ART, cmdrPalette.themeId)
+        assertEquals(com.phaseshift.app.ui.theme.PlaymatPattern.NONE, cmdrPalette.pattern)
+        assertEquals(
+            androidx.compose.ui.graphics.Color(0xFFFF8C42L),
+            cmdrPalette.accentPrimary
+        )
+
+        // Scryfall art_crop derivation converts /normal/ card URIs cleanly
+        assertEquals(
+            "https://cards.scryfall.io/art_crop/front/a/b/abc.jpg",
+            com.phaseshift.app.ui.theme.deriveScryfallArtCropUri(
+                "https://cards.scryfall.io/normal/front/a/b/abc.jpg"
+            )
+        )
+    }
+
+    @Test
+    fun enhancedThemeSystems_presetsAutoPalettePatternOverrideSleevesAndDeckProfiles() {
+        // 1. All 10 Ravnica Guilds + 10 Shards/Wedges exist with unique IDs
+        assertEquals(10, com.phaseshift.app.ui.theme.MtgGuildPresets.size)
+        assertEquals(10, com.phaseshift.app.ui.theme.MtgShardWedgePresets.size)
+        val allPresets = com.phaseshift.app.ui.theme.MtgGuildPresets + com.phaseshift.app.ui.theme.MtgShardWedgePresets
+        assertEquals(20, allPresets.map { it.id }.toSet().size)
+
+        // 2. Auto-Palette pixel extractor derives a vibrant primary, distinct secondary, and dark HUD tint
+        val pixels = IntArray(400) { idx ->
+            when {
+                idx < 180 -> 0xFFE63946.toInt() // Vibrant crimson
+                idx < 300 -> 0xFF00B4D8.toInt() // Vibrant cyan
+                else -> 0xFF1A1423.toInt()      // Dark shadow
+            }
+        }
+        val extracted = com.phaseshift.app.ui.theme.extractPaletteFromPixels(pixels)
+        assertTrue(extracted.primaryHex != extracted.secondaryHex)
+        val (_, isExtractedDark) = com.phaseshift.app.ui.theme.buildCustomMenuColorScheme(
+            com.phaseshift.app.ui.theme.CustomThemePaletteConfig(
+                menuPrimaryHex = extracted.primaryHex,
+                menuSecondaryHex = extracted.secondaryHex,
+                menuBackgroundHex = extracted.backgroundHex
+            )
+        )
+        assertTrue(isExtractedDark)
+
+        // 3. Independent PlaymatPattern override (12 patterns) & intensity slider propagation
+        assertEquals(12, com.phaseshift.app.ui.theme.PlaymatPattern.entries.size)
+        val patternOverrideConfig = com.phaseshift.app.ui.theme.CustomThemePaletteConfig(
+            playmatPatternOverride = com.phaseshift.app.ui.theme.PlaymatPattern.RUNIC_CIRCLE.name,
+            playmatPatternIntensity = 1.65f
+        )
+        val velvetWithRunes = com.phaseshift.app.ui.theme.resolveTabletopPalette(
+            tabletopThemeId = com.phaseshift.app.ui.theme.TabletopThemeId.VELVET_FELT,
+            menuThemeId = com.phaseshift.app.ui.theme.AppThemeId.ARENA_GOLD,
+            menuColorScheme = com.phaseshift.app.ui.theme.ArenaDarkColorScheme,
+            customColors = patternOverrideConfig
+        )
+        assertEquals(com.phaseshift.app.ui.theme.PlaymatPattern.RUNIC_CIRCLE, velvetWithRunes.pattern)
+        assertEquals(1.65f, velvetWithRunes.patternIntensity, 0.001f)
+        assertNull(com.phaseshift.app.ui.theme.PlaymatPattern.fromNullableStoredName(null))
+        assertEquals(
+            com.phaseshift.app.ui.theme.PlaymatPattern.HEX_MESH,
+            com.phaseshift.app.ui.theme.PlaymatPattern.fromNullableStoredName("HEX_MESH")
+        )
+
+        // 4. Card sleeves (Classic MTG Back, 10 Ravnica Guilds, & 10 Solid Textured sleeves) round-trip cleanly
+        assertTrue(com.phaseshift.app.ui.theme.CardSleeveId.entries.size >= 30)
+        assertTrue(
+            com.phaseshift.app.ui.theme.CardSleeveId.CLASSIC_MTG_BACK in
+                com.phaseshift.app.ui.theme.CardSleeveId.entries
+        )
+        assertEquals(
+            10,
+            com.phaseshift.app.ui.theme.CardSleeveId.entries.count {
+                it.category == com.phaseshift.app.ui.theme.SleeveCategory.GUILD_CRESTS
+            }
+        )
+        assertTrue(
+            com.phaseshift.app.ui.theme.CardSleeveId.entries.count {
+                it.category == com.phaseshift.app.ui.theme.SleeveCategory.SOLID_TEXTURED
+            } >= 10
+        )
+        for (sleeve in com.phaseshift.app.ui.theme.CardSleeveId.entries) {
+            assertEquals(sleeve, com.phaseshift.app.ui.theme.CardSleeveId.fromStoredName(sleeve.name))
+        }
+        assertEquals(
+            com.phaseshift.app.ui.theme.CardSleeveId.CLASSIC_ARCANE,
+            com.phaseshift.app.ui.theme.CardSleeveId.fromStoredName("unknown_sleeve")
+        )
+
+        // 5. SavedCustomThemeSlot JSON round-trip
+        val izzetPreset = com.phaseshift.app.ui.theme.MtgGuildPresets.first { it.id == "izzet" }
+        val customSlot = com.phaseshift.app.ui.theme.SavedCustomThemeSlot(
+            id = "slot_izzet",
+            name = "Izzet Storm",
+            config = com.phaseshift.app.ui.theme.CustomThemePaletteConfig(
+                tabletopAccentHex = izzetPreset.primaryHex,
+                tabletopSecondaryHex = izzetPreset.secondaryHex,
+                tabletopBgHex = izzetPreset.backgroundHex,
+                playmatPatternOverride = com.phaseshift.app.ui.theme.PlaymatPattern.SUBTLE_GRID.name
+            )
+        )
+        val encodedSlots = com.phaseshift.app.data.persistence.MatchPersistenceRepository.defaultJson.encodeToString(
+            kotlinx.serialization.builtins.ListSerializer(com.phaseshift.app.ui.theme.SavedCustomThemeSlot.serializer()),
+            listOf(customSlot)
+        )
+        val decodedSlots = com.phaseshift.app.data.persistence.MatchPersistenceRepository.defaultJson.decodeFromString(
+            kotlinx.serialization.builtins.ListSerializer(com.phaseshift.app.ui.theme.SavedCustomThemeSlot.serializer()),
+            encodedSlots
+        )
+        assertEquals(1, decodedSlots.size)
+        assertEquals("Izzet Storm", decodedSlots.first().name)
+        assertEquals(izzetPreset.primaryHex, decodedSlots.first().config.tabletopAccentHex)
+
+        // 6. Per-deck theme profile resolves overrides cleanly and falls back to global when unset
+        val globalSettings = com.phaseshift.app.ui.AppSettings(
+            appThemeId = com.phaseshift.app.ui.theme.AppThemeId.ARENA_GOLD.name,
+            tabletopThemeId = com.phaseshift.app.ui.theme.TabletopThemeId.VELVET_FELT.name,
+            cardSleeveId = com.phaseshift.app.ui.theme.CardSleeveId.CLASSIC_ARCANE.name,
+            savedCustomThemes = listOf(customSlot)
+        )
+        val plainDeck = com.phaseshift.app.data.persistence.SavedDeck(
+            deckId = "d_plain",
+            name = "Plain Deck",
+            rawContent = "1 Island"
+        )
+        assertFalse(plainDeck.hasCustomThemeProfile)
+        val fallbackTheme = com.phaseshift.app.ui.resolveEffectiveThemeState(globalSettings, plainDeck)
+        assertEquals(com.phaseshift.app.ui.theme.TabletopThemeId.VELVET_FELT, fallbackTheme.tabletopThemeId)
+        assertEquals(com.phaseshift.app.ui.theme.CardSleeveId.CLASSIC_ARCANE, fallbackTheme.cardSleeveId)
+        assertNull(fallbackTheme.activeDeckProfileName)
+
+        val themedDeck = plainDeck.copy(
+            deckId = "d_izzet",
+            name = "Niv-Mizzet Storm",
+            preferredTabletopThemeId = com.phaseshift.app.ui.theme.TabletopThemeId.CUSTOM_COLOR.name,
+            preferredPlaymatPattern = com.phaseshift.app.ui.theme.PlaymatPattern.NYX_STARS.name,
+            preferredCardSleeveId = com.phaseshift.app.ui.theme.CardSleeveId.AMETHYST_NYX.name,
+            preferredCustomThemeSlotId = "slot_izzet"
+        )
+        assertTrue(themedDeck.hasCustomThemeProfile)
+        val deckEffective = com.phaseshift.app.ui.resolveEffectiveThemeState(globalSettings, themedDeck)
+        assertEquals("Niv-Mizzet Storm", deckEffective.activeDeckProfileName)
+        assertEquals(com.phaseshift.app.ui.theme.TabletopThemeId.CUSTOM_COLOR, deckEffective.tabletopThemeId)
+        assertEquals(com.phaseshift.app.ui.theme.CardSleeveId.AMETHYST_NYX, deckEffective.cardSleeveId)
+        assertEquals(izzetPreset.primaryHex, deckEffective.customColors.tabletopAccentHex)
+        assertEquals(
+            com.phaseshift.app.ui.theme.PlaymatPattern.NYX_STARS.name,
+            deckEffective.customColors.playmatPatternOverride
+        )
+    }
+
     private class FakeCardDao(initialCards: List<OracleCard>) : CardDao {
         private val cards = initialCards.toMutableList()
         private val countFlow = MutableStateFlow(cards.size)

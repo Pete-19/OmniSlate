@@ -36,10 +36,20 @@ data class SavedDeck(
     val artifactEnchantmentCount: Int = 0,
     val landCount: Int = 0,
     val coverCardName: String? = null,
-    val coverCardImageUri: String? = null
+    val coverCardImageUri: String? = null,
+    val preferredTabletopThemeId: String? = null,
+    val preferredPlaymatPattern: String? = null,
+    val preferredCardSleeveId: String? = null,
+    val preferredCustomThemeSlotId: String? = null
 ) {
     val effectiveCoverImageUri: String?
         get() = coverCardImageUri ?: commanderImageUri
+
+    val hasCustomThemeProfile: Boolean
+        get() = !preferredTabletopThemeId.isNullOrBlank() ||
+            !preferredPlaymatPattern.isNullOrBlank() ||
+            !preferredCardSleeveId.isNullOrBlank() ||
+            !preferredCustomThemeSlotId.isNullOrBlank()
 }
 
 class MatchPersistenceRepository(

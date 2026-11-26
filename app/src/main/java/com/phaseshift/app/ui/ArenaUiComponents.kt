@@ -59,6 +59,7 @@ import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.path
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.text.Placeholder
 import androidx.compose.ui.text.PlaceholderVerticalAlign
 import androidx.compose.ui.text.TextStyle
@@ -67,6 +68,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
 import android.content.Context
 import android.os.Build
 import android.os.VibrationEffect
@@ -1872,6 +1874,96 @@ fun manaPipColors(part: String): Pair<Color, Color> {
         "Q" -> Color(0xFF1E293B) to Color(0xFFF8FAFC)
         "E" -> Color(0xFF1E3A5F) to Color(0xFF38BDF8)
         else -> Color(0xFFCAC5C0) to Color(0xFF1C1917)
+    }
+}
+
+/**
+ * Responsive card title + mana cost header that displays the name on the left and mana cost
+ * on the right on a single line whenever both fit comfortably, and automatically stacks the
+ * mana cost onto a second row below the name when either is too long (e.g., Progenitus
+ * `{W}{W}{U}{U}{B}{B}{R}{R}{G}{G}`), preventing the card name from ever being crushed or cut off.
+ */
+@Composable
+fun CardNameAndManaHeader(
+    name: @Composable () -> Unit,
+    mana: @Composable () -> Unit,
+    modifier: Modifier = Modifier,
+    horizontalGap: Dp = 8.dp,
+    verticalGap: Dp = 3.dp,
+    minNameWidth: Dp = 96.dp,
+    alignManaEnd: Boolean = true
+) {
+    Layout(
+        content = {
+            Box { name() }
+            Box { mana() }
+        },
+        modifier = modifier
+    ) { measurables, constraints ->
+        val nameMeasurable = measurables[0]
+        val manaMeasurable = measurables[1]
+        val maxW = constraints.maxWidth
+        val gapPx = horizontalGap.roundToPx()
+        val vGapPx = verticalGap.roundToPx()
+
+        val childBaseConstraints = constraints.copy(minWidth = 0, minHeight = 0)
+        val manaPlaceable = manaMeasurable.measure(childBaseConstraints)
+
+        if (manaPlaceable.width == 0) {
+            val namePlaceable = nameMeasurable.measure(childBaseConstraints)
+            val width = if (maxW == Constraints.Infinity) namePlaceable.width else maxW
+            return@Layout layout(width.coerceAtLeast(constraints.minWidth), namePlaceable.height) {
+                namePlaceable.placeRelative(0, 0)
+            }
+        }
+
+        if (maxW == Constraints.Infinity) {
+            val namePlaceable = nameMeasurable.measure(childBaseConstraints)
+            val totalW = namePlaceable.width + gapPx + manaPlaceable.width
+            val rowH = maxOf(namePlaceable.height, manaPlaceable.height)
+            return@Layout layout(totalW, rowH) {
+                namePlaceable.placeRelative(0, (rowH - namePlaceable.height) / 2)
+                manaPlaceable.placeRelative(namePlaceable.width + gapPx, (rowH - manaPlaceable.height) / 2)
+            }
+        }
+
+        val availableForName = (maxW - manaPlaceable.width - gapPx).coerceAtLeast(0)
+        val nameNaturalW = nameMeasurable.maxIntrinsicWidth(constraints.maxHeight)
+        val manaNaturalW = manaMeasurable.maxIntrinsicWidth(constraints.maxHeight)
+        val manaWrapped = manaNaturalW > maxW
+        val minSideBySideNamePx = minOf(maxW, maxOf(minNameWidth.roundToPx(), (maxW * 0.45f).toInt()))
+        val fitsNaturally = !manaWrapped && nameNaturalW <= availableForName
+        val fitsComfortably = !manaWrapped &&
+            availableForName >= minSideBySideNamePx &&
+            manaPlaceable.width <= (maxW * 0.55f).toInt()
+        val singleRow = fitsNaturally || fitsComfortably
+
+        if (singleRow) {
+            val namePlaceable = nameMeasurable.measure(
+                childBaseConstraints.copy(maxWidth = availableForName)
+            )
+            val rowH = maxOf(namePlaceable.height, manaPlaceable.height)
+            val layoutW = maxW.coerceAtLeast(constraints.minWidth)
+            layout(layoutW, rowH) {
+                namePlaceable.placeRelative(0, (rowH - namePlaceable.height) / 2)
+                val manaX = if (alignManaEnd) {
+                    (layoutW - manaPlaceable.width).coerceAtLeast(namePlaceable.width + gapPx)
+                } else {
+                    namePlaceable.width + gapPx
+                }
+                manaPlaceable.placeRelative(manaX, (rowH - manaPlaceable.height) / 2)
+            }
+        } else {
+            val namePlaceable = nameMeasurable.measure(
+                childBaseConstraints.copy(maxWidth = maxW)
+            )
+            val totalH = namePlaceable.height + vGapPx + manaPlaceable.height
+            val layoutW = maxW.coerceAtLeast(constraints.minWidth)
+            layout(layoutW, totalH) {
+                namePlaceable.placeRelative(0, 0)
+                manaPlaceable.placeRelative(0, namePlaceable.height + vGapPx)
+            }
+        }
     }
 }
 

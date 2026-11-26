@@ -362,7 +362,14 @@ object GameReducer {
             is GameAction.UpdateCommanderDamage -> {
                 val playerAfter = after.playerById(action.playerId) ?: return null
                 val totalCmd = playerAfter.commanderDamageReceived[action.commanderName] ?: 0
-                val sourceDisplay = after.playerById(action.commanderName)?.name ?: action.commanderName
+                val sourceDisplay = if (action.commanderName.contains("::")) {
+                    val seatId = action.commanderName.substringBefore("::")
+                    val cmdName = action.commanderName.substringAfter("::")
+                    val seatName = after.playerById(seatId)?.name
+                    if (seatName != null) "$cmdName ($seatName)" else cmdName
+                } else {
+                    after.playerById(action.commanderName)?.name ?: action.commanderName
+                }
                 val sign = if (action.delta > 0) "+${action.delta}" else "${action.delta}"
                 LogSpec(
                     playerAfter.name,
@@ -394,7 +401,15 @@ object GameReducer {
                     }
                     action.energyDelta != 0 -> "Energy → ${playerAfter.energyCounters}"
                     action.experienceDelta != 0 -> "Experience → ${playerAfter.experienceCounters}"
-                    action.commanderCastDelta != 0 -> "Commander Tax → +${playerAfter.commanderTax}"
+                    action.commanderCastDelta != 0 -> {
+                        val key = action.commanderCastKey
+                        if (!key.isNullOrBlank()) {
+                            val casts = playerAfter.commanderCastCounts[key] ?: 0
+                            "$key Tax → +${casts * 2}"
+                        } else {
+                            "Commander Tax → +${playerAfter.commanderTax}"
+                        }
+                    }
                     action.stormDelta != 0 -> "Storm count → ${playerAfter.stormCount}"
                     else -> return null
                 }
@@ -638,6 +653,7 @@ object GameReducer {
                 manaPoolLocked = false,
                 stormCount = 0,
                 commanderCastCount = 0,
+                commanderCastCounts = emptyMap(),
                 revealTopOfLibrary = false,
                 seatColorIndex = if (allDefaultColors) idx % 4 else p.seatColorIndex
             )
@@ -845,7 +861,12 @@ object GameReducer {
             state.players.map { player ->
                 var p = player
                 if (castingCommander && p.playerId == targetCard.ownerId) {
-                    p = p.copy(commanderCastCount = p.commanderCastCount + 1)
+                    val updatedCastMap = p.commanderCastCounts.toMutableMap()
+                    updatedCastMap[targetCard.name] = (updatedCastMap[targetCard.name] ?: 0) + 1
+                    p = p.copy(
+                        commanderCastCount = p.commanderCastCount + 1,
+                        commanderCastCounts = updatedCastMap
+                    )
                 }
                 if (castingToStack && p.playerId == casterId) {
                     p = p.copy(stormCount = p.stormCount + 1)
@@ -1268,10 +1289,26 @@ object GameReducer {
     ): MatchState {
         val updatedPlayers = state.players.map { player ->
             if (player.playerId == action.playerId) {
+                val nextCastCounts = if (action.commanderCastDelta != 0 && !action.commanderCastKey.isNullOrBlank()) {
+                    val map = player.commanderCastCounts.toMutableMap()
+                    val base = map[action.commanderCastKey] ?: 0
+                    val updated = (base + action.commanderCastDelta).coerceAtLeast(0)
+                    if (updated == 0) map.remove(action.commanderCastKey) else map[action.commanderCastKey] = updated
+                    map
+                } else {
+                    player.commanderCastCounts
+                }
+                val nextCastCount = when {
+                    action.commanderCastDelta != 0 && !action.commanderCastKey.isNullOrBlank() ->
+                        nextCastCounts.values.sum()
+                    else ->
+                        (player.commanderCastCount + action.commanderCastDelta).coerceAtLeast(0)
+                }
                 player.copy(
                     energyCounters = (player.energyCounters + action.energyDelta).coerceAtLeast(0),
                     experienceCounters = (player.experienceCounters + action.experienceDelta).coerceAtLeast(0),
-                    commanderCastCount = (player.commanderCastCount + action.commanderCastDelta).coerceAtLeast(0),
+                    commanderCastCount = nextCastCount,
+                    commanderCastCounts = nextCastCounts,
                     stormCount = (player.stormCount + action.stormDelta).coerceAtLeast(0),
                     revealTopOfLibrary = if (action.toggleRevealTopOfLibrary) {
                         !player.revealTopOfLibrary

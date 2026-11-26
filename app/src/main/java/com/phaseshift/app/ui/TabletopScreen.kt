@@ -4,7 +4,11 @@ import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.pm.ActivityInfo
+import android.net.Uri
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.ui.draw.blur
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
@@ -66,6 +70,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.BiasAlignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
@@ -108,6 +113,7 @@ import com.phaseshift.app.game.model.TargetingArrow
 import com.phaseshift.app.game.model.TurnPhase
 import com.phaseshift.app.game.model.formatMatchTimer
 import kotlinx.coroutines.delay
+import com.phaseshift.app.ui.theme.AppThemeId
 import com.phaseshift.app.ui.theme.ArenaBgDark
 import com.phaseshift.app.ui.theme.ArenaCrimson
 import com.phaseshift.app.ui.theme.ArenaCrimsonContainer
@@ -124,6 +130,18 @@ import com.phaseshift.app.ui.theme.ArenaSurfaceContainerDark
 import com.phaseshift.app.ui.theme.ArenaSurfaceDark
 import com.phaseshift.app.ui.theme.ArenaSurfaceHighDark
 import com.phaseshift.app.ui.theme.ArenaSurfaceLowDark
+import com.phaseshift.app.ui.theme.ArenaCardBackView
+import com.phaseshift.app.ui.theme.CardSleeveId
+import com.phaseshift.app.ui.theme.CustomThemeEditorTarget
+import com.phaseshift.app.ui.theme.CustomThemePaletteConfig
+import com.phaseshift.app.ui.theme.LocalCardSleeveId
+import com.phaseshift.app.ui.theme.LocalTabletopPalette
+import com.phaseshift.app.ui.theme.PlaymatPattern
+import com.phaseshift.app.ui.theme.PlaymatPatternCanvas
+import com.phaseshift.app.ui.theme.SavedCustomThemeSlot
+import com.phaseshift.app.ui.theme.TabletopThemeId
+import com.phaseshift.app.ui.theme.deriveScryfallArtCropUri
+import java.io.File
 import java.util.UUID
 import kotlin.math.atan2
 import kotlin.math.cos
@@ -320,6 +338,25 @@ fun TabletopScreen(
     onOpenMultiplayerLobby: () -> Unit = {},
     keepScreenOn: Boolean = true,
     showActionTicker: Boolean = true,
+    appThemeId: AppThemeId = AppThemeId.ARENA_GOLD,
+    tabletopThemeId: TabletopThemeId = TabletopThemeId.FOLLOW_MENU,
+    customThemeColors: CustomThemePaletteConfig = CustomThemePaletteConfig(),
+    customPlaymatPath: String? = null,
+    playmatDimAlpha: Float = 0.62f,
+    cardSleeveId: CardSleeveId = CardSleeveId.CLASSIC_ARCANE,
+    savedCustomThemes: List<SavedCustomThemeSlot> = emptyList(),
+    activeDeckThemeNotice: String? = null,
+    onSelectMenuTheme: (AppThemeId) -> Unit = {},
+    onSelectTabletopTheme: (TabletopThemeId) -> Unit = {},
+    onSelectPlaymatPattern: (PlaymatPattern?) -> Unit = {},
+    onPlaymatPatternIntensityChange: (Float) -> Unit = {},
+    onSelectCardSleeve: (CardSleeveId) -> Unit = {},
+    onUpdateCustomThemeColors: (CustomThemeEditorTarget, CustomThemePaletteConfig) -> Unit = { _, _ -> },
+    onSaveCustomThemeSlot: (String, CustomThemePaletteConfig) -> Unit = { _, _ -> },
+    onDeleteCustomThemeSlot: (String) -> Unit = {},
+    onImportCustomPlaymatUri: (Uri, (String) -> Unit) -> Unit = { _, _ -> },
+    onClearCustomPlaymat: ((String) -> Unit) -> Unit = {},
+    onPlaymatDimAlphaChange: (Float) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -455,6 +492,17 @@ fun TabletopScreen(
     var readCardTarget by remember { mutableStateOf<CardInstance?>(null) }
     var inspectedLogCardPreview by remember { mutableStateOf<CardInstance?>(null) }
     var activeMatchToolsTab by remember { mutableStateOf<MatchToolsTab?>(null) }
+    var showThemePickerModal by remember { mutableStateOf(false) }
+    var playmatStatusMessage by remember { mutableStateOf<String?>(null) }
+    val customPlaymatLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetContent()
+    ) { imageUri ->
+        if (imageUri != null) {
+            onImportCustomPlaymatUri(imageUri) { msg ->
+                playmatStatusMessage = msg
+            }
+        }
+    }
     var pendingConfirm by remember { mutableStateOf<PendingConfirmation?>(null) }
     var dismissedConcedeSignature by remember { mutableStateOf<String?>(null) }
 
@@ -658,6 +706,29 @@ fun TabletopScreen(
     }
 
     val isSelectionModeActive = pendingTargetSourceCard != null || pendingAttachSourceCard != null
+    val tabletopPalette = LocalTabletopPalette.current
+
+    val commanderBackdropUri = remember(matchState.cards, localPlayer.playerId) {
+        matchState.cards.firstOrNull {
+            !it.isToken &&
+                it.ownerId == localPlayer.playerId &&
+                (it.isCommander || it.zone == GameZone.COMMAND) &&
+                !it.imageUri.isNullOrBlank()
+        }?.imageUri ?: matchState.cards.firstOrNull {
+            !it.isToken &&
+                it.ownerId == localPlayer.playerId &&
+                !it.imageUri.isNullOrBlank()
+        }?.imageUri
+    }
+    val customPlaymatFile = remember(customPlaymatPath, tabletopThemeId) {
+        if (tabletopThemeId == TabletopThemeId.CUSTOM_IMAGE && !customPlaymatPath.isNullOrBlank()) {
+            File(customPlaymatPath).takeIf { it.exists() }
+        } else {
+            null
+        }
+    }
+    val hasActiveImageBackdrop = (tabletopThemeId == TabletopThemeId.COMMANDER_ART && !commanderBackdropUri.isNullOrBlank()) ||
+        (tabletopThemeId == TabletopThemeId.CUSTOM_IMAGE && customPlaymatFile != null)
 
     Box(
         modifier = modifier
@@ -665,20 +736,82 @@ fun TabletopScreen(
             .background(
                 Brush.verticalGradient(
                     colors = listOf(
-                        ArenaBgDark,
-                        Color(0xFF0F1624),
-                        ArenaBgDark
+                        tabletopPalette.bgTop,
+                        tabletopPalette.bgMiddle,
+                        tabletopPalette.bgBottom
                     )
                 )
             )
-            .displayCutoutPadding()
-            .safeDrawingPadding()
             .onGloballyPositioned { coords ->
                 rootBoxCoordinates = coords
             }
     ) {
+        // Full-bleed Playmat Texture or Commander Art / Custom Photo Backdrop
+        if (tabletopThemeId == TabletopThemeId.COMMANDER_ART && !commanderBackdropUri.isNullOrBlank()) {
+            val scryfallArtCropUri = remember(commanderBackdropUri) {
+                deriveScryfallArtCropUri(commanderBackdropUri)
+            }
+            var artCropFailed by remember(commanderBackdropUri) { mutableStateOf(false) }
+            val usePureArtCrop = scryfallArtCropUri != null && !artCropFailed
+
+            if (usePureArtCrop) {
+                AsyncImage(
+                    model = scryfallArtCropUri,
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    alignment = BiasAlignment(0f, -0.35f),
+                    onError = { artCropFailed = true },
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .blur(2.dp)
+                )
+            } else {
+                // Offline / non-Scryfall fallback: zoom directly into the MTG card's upper artwork window
+                AsyncImage(
+                    model = commanderBackdropUri,
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    alignment = BiasAlignment(0f, -0.68f),
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer {
+                            scaleX = 1.38f
+                            scaleY = 1.38f
+                        }
+                        .blur(2.dp)
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = playmatDimAlpha.coerceIn(0.25f, 0.88f)))
+            )
+        } else if (tabletopThemeId == TabletopThemeId.CUSTOM_IMAGE && customPlaymatFile != null) {
+            AsyncImage(
+                model = customPlaymatFile,
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = playmatDimAlpha.coerceIn(0.25f, 0.88f)))
+            )
+        }
+        // Procedural texture overlay (draws when preset has a pattern OR user picked an explicit override)
+        PlaymatPatternCanvas(
+            palette = tabletopPalette,
+            modifier = Modifier.fillMaxSize()
+        )
+
         // 3-Column Cockatrice Landscape Tabletop: Phase Rail | Dual Playmat + Hand | Command Hub
-        Row(modifier = Modifier.fillMaxSize()) {
+        Row(
+            modifier = Modifier
+                .fillMaxSize()
+                .displayCutoutPadding()
+                .safeDrawingPadding()
+        ) {
             // 1. Left Cockatrice Interactive Phase Rail
             val canAdvancePhases = !isMultiplayer || matchState.activePlayerId == localPlayer.playerId
             val activeTurnSeat = matchState.playerById(matchState.activePlayerId)
@@ -942,21 +1075,28 @@ fun TabletopScreen(
                         }
                         Surface(
                             shape = RoundedCornerShape(12.dp),
-                            color = Color(0xFF101827).copy(alpha = 0.85f),
+                            color = tabletopPalette.playmatSurface.copy(
+                                alpha = if (hasActiveImageBackdrop) 0.48f else 0.78f
+                            ),
                             border = BorderStroke(
                                 width = if (opponentIsActive) 1.5.dp else 1.dp,
-                                color = if (opponentIsActive) opponentAccent.copy(alpha = 0.6f) else ArenaOutlineVariantDark
+                                color = if (opponentIsActive) opponentAccent.copy(alpha = 0.65f) else tabletopPalette.outlineVariant
                             ),
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .weight(0.45f)
                         ) {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .padding(horizontal = 4.dp, vertical = 3.dp),
-                                verticalArrangement = Arrangement.spacedBy(3.dp)
-                            ) {
+                            Box(modifier = Modifier.fillMaxSize()) {
+                                PlaymatPatternCanvas(
+                                    palette = tabletopPalette,
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .padding(horizontal = 4.dp, vertical = 3.dp),
+                                    verticalArrangement = Arrangement.spacedBy(3.dp)
+                                ) {
                                 PlaymatBattlefieldLane(
                                     laneTitle = "LANDS & SUPPORT",
                                     cards = opponentBattlefield.filter { it.row == BattlefieldRow.BACKLINE },
@@ -1067,6 +1207,7 @@ fun TabletopScreen(
                                         .weight(1f)
                                 )
                             }
+                            }
                         }
                     }
 
@@ -1090,21 +1231,28 @@ fun TabletopScreen(
                     val localIsActive = matchState.activePlayerId == localPlayer.playerId
                     Surface(
                         shape = RoundedCornerShape(12.dp),
-                        color = Color(0xFF111B2D).copy(alpha = 0.90f),
+                        color = tabletopPalette.playmatSurface.copy(
+                            alpha = if (hasActiveImageBackdrop) 0.50f else 0.80f
+                        ),
                         border = BorderStroke(
                             width = if (localIsActive) 1.5.dp else 1.dp,
-                            color = if (localIsActive) ArenaGold.copy(alpha = 0.50f) else ArenaOutlineVariantDark
+                            color = if (localIsActive) tabletopPalette.accentPrimary.copy(alpha = 0.55f) else tabletopPalette.outlineVariant
                         ),
                         modifier = Modifier
                             .fillMaxWidth()
                             .weight(0.55f)
                     ) {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .padding(horizontal = 4.dp, vertical = 3.dp),
-                            verticalArrangement = Arrangement.spacedBy(3.dp)
-                        ) {
+                        Box(modifier = Modifier.fillMaxSize()) {
+                            PlaymatPatternCanvas(
+                                palette = tabletopPalette,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(horizontal = 4.dp, vertical = 3.dp),
+                                verticalArrangement = Arrangement.spacedBy(3.dp)
+                            ) {
                             PlaymatBattlefieldLane(
                                 laneTitle = "FRONTLINE",
                                 cards = localBattlefield.filter { it.row == BattlefieldRow.FRONTLINE },
@@ -1192,6 +1340,7 @@ fun TabletopScreen(
                                     .fillMaxWidth()
                                     .weight(1f)
                             )
+                            }
                         }
                     }
                 }
@@ -1315,6 +1464,7 @@ fun TabletopScreen(
                 onOpenTokenCreator = { showTokenCreatorForPlayerId = localPlayer.playerId },
                 onOpenDiceRoller = { activeMatchToolsTab = MatchToolsTab.DICE },
                 onOpenActionLog = { activeMatchToolsTab = MatchToolsTab.LOG },
+                onOpenThemePicker = { showThemePickerModal = true },
                 onSetStartingPlayer = { startingPlayerId ->
                     onDispatchAction(GameAction.SetActiveStartingPlayer(startingPlayerId))
                 },
@@ -2256,27 +2406,51 @@ fun TabletopScreen(
     showCountersModalForPlayerId?.let { pid ->
         val refreshed = matchState.playerById(pid) ?: localPlayer
         val readOnlyCounters = isMultiplayer && refreshed.playerId != localPlayer.playerId
-        val commanderSeats = remember(matchState.players, localPlayer.playerId) {
-            matchState.players.map { seat ->
-                val display = if (seat.playerId == localPlayer.playerId) {
+        val commandersByOwnerId = remember(matchState.cards) {
+            matchState.cards
+                .filter { !it.isToken && (it.isCommander || it.zone == GameZone.COMMAND) }
+                .groupBy { it.ownerId }
+                .mapValues { (_, list) -> list.map { it.name }.distinct() }
+        }
+        val playerCommanders = commandersByOwnerId[refreshed.playerId].orEmpty()
+        val commanderDamageSources = remember(matchState.players, commandersByOwnerId, localPlayer.playerId) {
+            matchState.players.flatMap { seat ->
+                val seatDisplay = if (seat.playerId == localPlayer.playerId) {
                     "${seat.name} (You)"
                 } else {
                     seat.name
                 }
-                seat.playerId to display
+                val accent = seatAccentColor(seat.seatColorIndex)
+                val seatCommanders = commandersByOwnerId[seat.playerId].orEmpty()
+                if (seatCommanders.size >= 2) {
+                    // Partner / Background: track each commander's 21 damage independently
+                    seatCommanders.map { cmdName ->
+                        CommanderDamageSourceEntry(
+                            damageKey = "${seat.playerId}::$cmdName",
+                            displayLabel = cmdName,
+                            subtitle = "From $seatDisplay (Partner Commander)",
+                            accent = accent,
+                            legacyKey = null
+                        )
+                    }
+                } else {
+                    val singleCmd = seatCommanders.firstOrNull()
+                    listOf(
+                        CommanderDamageSourceEntry(
+                            damageKey = seat.playerId,
+                            displayLabel = if (singleCmd != null) "$seatDisplay — $singleCmd" else seatDisplay,
+                            subtitle = "Combat damage from ${seatDisplay}'s commander",
+                            accent = accent,
+                            legacyKey = seat.name
+                        )
+                    )
+                }
             }
-        }
-        val legacyNameBySeatId = remember(matchState.players) {
-            matchState.players.associate { it.playerId to it.name }
-        }
-        val seatColorBySeatId = remember(matchState.players) {
-            matchState.players.associate { it.playerId to seatAccentColor(it.seatColorIndex) }
         }
         PlayerCountersAndCommanderModal(
             player = refreshed,
-            commanderSeats = commanderSeats,
-            legacyNameBySeatId = legacyNameBySeatId,
-            seatColorBySeatId = seatColorBySeatId,
+            playerCommanders = playerCommanders,
+            commanderDamageSources = commanderDamageSources,
             readOnly = readOnlyCounters,
             onPoisonDelta = { delta ->
                 onDispatchAction(GameAction.UpdateLife(playerId = refreshed.playerId, delta = 0, poisonDelta = delta))
@@ -2287,8 +2461,14 @@ fun TabletopScreen(
             onExperienceDelta = { delta ->
                 onDispatchAction(GameAction.UpdatePlayerCounters(playerId = refreshed.playerId, experienceDelta = delta))
             },
-            onCommanderCastDelta = { delta ->
-                onDispatchAction(GameAction.UpdatePlayerCounters(playerId = refreshed.playerId, commanderCastDelta = delta))
+            onCommanderCastDelta = { cmdKey, delta ->
+                onDispatchAction(
+                    GameAction.UpdatePlayerCounters(
+                        playerId = refreshed.playerId,
+                        commanderCastDelta = delta,
+                        commanderCastKey = cmdKey
+                    )
+                )
             },
             onStormDelta = { delta ->
                 onDispatchAction(GameAction.UpdatePlayerCounters(playerId = refreshed.playerId, stormDelta = delta))
@@ -2371,6 +2551,35 @@ fun TabletopScreen(
                 reopenSpreadHandOnInspectorDismiss = false
                 showSpreadHandModal = false
             }
+        )
+    }
+
+    if (showThemePickerModal) {
+        TabletopThemePickerModal(
+            selectedMenuTheme = appThemeId,
+            selectedTabletopTheme = tabletopThemeId,
+            customThemeColors = customThemeColors,
+            selectedCardSleeve = cardSleeveId,
+            savedCustomThemes = savedCustomThemes,
+            activeDeckThemeNotice = activeDeckThemeNotice,
+            customPlaymatPath = customPlaymatPath,
+            playmatDimAlpha = playmatDimAlpha,
+            playmatStatusMessage = playmatStatusMessage,
+            commanderBackdropUri = commanderBackdropUri,
+            onSelectMenuTheme = onSelectMenuTheme,
+            onSelectTabletopTheme = onSelectTabletopTheme,
+            onSelectPlaymatPattern = onSelectPlaymatPattern,
+            onPlaymatPatternIntensityChange = onPlaymatPatternIntensityChange,
+            onSelectCardSleeve = onSelectCardSleeve,
+            onUpdateCustomThemeColors = onUpdateCustomThemeColors,
+            onSaveCustomThemeSlot = onSaveCustomThemeSlot,
+            onDeleteCustomThemeSlot = onDeleteCustomThemeSlot,
+            onPickCustomPlaymatPhoto = { customPlaymatLauncher.launch("image/*") },
+            onClearCustomPlaymatPhoto = {
+                onClearCustomPlaymat { msg -> playmatStatusMessage = msg }
+            },
+            onPlaymatDimAlphaChange = onPlaymatDimAlphaChange,
+            onDismiss = { showThemePickerModal = false }
         )
     }
 
@@ -2571,9 +2780,10 @@ private fun CockatricePhaseRail(
     onSendPriorityAlert: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
+    val tabletopPalette = LocalTabletopPalette.current
     Surface(
-        color = ArenaSurfaceDark.copy(alpha = 0.94f),
-        border = BorderStroke(1.dp, ArenaOutlineVariantDark),
+        color = tabletopPalette.hudSurface.copy(alpha = 0.93f),
+        border = BorderStroke(1.dp, tabletopPalette.outlineVariant),
         modifier = modifier
             .width(48.dp)
             .fillMaxHeight()
@@ -2587,11 +2797,11 @@ private fun CockatricePhaseRail(
         ) {
             // Turn Counter + Live Game Timer Badge (Tap to open Action Log)
             val turnBorder = activePlayerSeatColor?.copy(alpha = 0.8f)
-                ?: if (isLocalPlayerTurn) ArenaGold.copy(alpha = 0.7f) else ArenaOutlineDark
+                ?: if (isLocalPlayerTurn) tabletopPalette.accentPrimary.copy(alpha = 0.7f) else tabletopPalette.outline
             Surface(
                 onClick = onOpenActionLog,
                 shape = RoundedCornerShape(7.dp),
-                color = if (isLocalPlayerTurn) ArenaGoldContainer else ArenaSurfaceContainerDark,
+                color = if (isLocalPlayerTurn) tabletopPalette.accentPrimaryContainer else tabletopPalette.hudSurfaceContainer,
                 border = BorderStroke(1.dp, turnBorder),
                 modifier = Modifier.fillMaxWidth()
             ) {
@@ -3103,13 +3313,15 @@ private fun PlaymatBattlefieldLane(
     onEndArrowDrag: (String, Offset) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val tabletopPalette = LocalTabletopPalette.current
+    val laneAlpha = if (tabletopPalette.themeId.usesImageBackdrop) 0.22f else 0.34f
     Box(
         modifier = modifier
             .clip(RoundedCornerShape(8.dp))
-            .background(ArenaSurfaceLowDark.copy(alpha = 0.55f))
+            .background(tabletopPalette.hudSurfaceLow.copy(alpha = laneAlpha))
             .border(
                 width = 0.8.dp,
-                color = if (isSelectionHighlight) ArenaCyan.copy(alpha = 0.35f) else ArenaOutlineVariantDark.copy(alpha = 0.7f),
+                color = if (isSelectionHighlight) tabletopPalette.accentSecondary.copy(alpha = 0.45f) else tabletopPalette.outlineVariant.copy(alpha = 0.7f),
                 shape = RoundedCornerShape(8.dp)
             )
             .padding(horizontal = 8.dp, vertical = 2.dp)
@@ -3417,7 +3629,15 @@ private fun BattlefieldCardTile(
             )
     ) {
         val activeUri = card.activeImageUri
-        if (activeUri != null) {
+        if (card.isFaceDown) {
+            ArenaCardBackView(
+                sleeveId = LocalCardSleeveId.current,
+                label = "MORPH",
+                subLabel = "Face-Down",
+                cornerRadius = 5.dp,
+                modifier = Modifier.fillMaxSize()
+            )
+        } else if (activeUri != null) {
             AsyncImage(
                 model = activeUri,
                 contentDescription = card.name,
@@ -3430,18 +3650,14 @@ private fun BattlefieldCardTile(
                     .fillMaxSize()
                     .background(
                         Brush.verticalGradient(
-                            colors = if (card.isFaceDown) {
-                                listOf(Color(0xFF281D3A), Color(0xFF131926))
-                            } else {
-                                listOf(ArenaSurfaceHighDark, ArenaSurfaceDark)
-                            }
+                            colors = listOf(ArenaSurfaceHighDark, ArenaSurfaceDark)
                         )
                     )
                     .padding(3.dp),
                 verticalArrangement = Arrangement.SpaceBetween
             ) {
                 Text(
-                    text = if (card.isFaceDown) "MORPH" else card.name,
+                    text = card.name,
                     fontSize = 7.5.sp,
                     lineHeight = 8.5.sp,
                     color = Color.White,
@@ -3450,7 +3666,7 @@ private fun BattlefieldCardTile(
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    text = if (card.isFaceDown) "Face-Down" else card.typeLine,
+                    text = card.typeLine,
                     fontSize = 6.5.sp,
                     color = ArenaOnSurfaceVariantDark,
                     maxLines = 1,
@@ -4038,6 +4254,7 @@ private fun RightCommandHub(
     onOpenTokenCreator: () -> Unit,
     onOpenDiceRoller: () -> Unit,
     onOpenActionLog: () -> Unit,
+    onOpenThemePicker: () -> Unit,
     onSetStartingPlayer: (String) -> Unit,
     onReturnToRoom: () -> Unit,
     onRestartMatch: () -> Unit,
@@ -4068,10 +4285,11 @@ private fun RightCommandHub(
     var showTopMenu by remember { mutableStateOf(false) }
     var showLibraryMenu by remember { mutableStateOf(false) }
     val undoEnabled = canUndo && !isMultiplayer && !isGuestPeer
+    val tabletopPalette = LocalTabletopPalette.current
 
     Surface(
-        color = ArenaSurfaceDark.copy(alpha = 0.94f),
-        border = BorderStroke(1.dp, ArenaOutlineVariantDark),
+        color = tabletopPalette.hudSurface.copy(alpha = 0.93f),
+        border = BorderStroke(1.dp, tabletopPalette.outlineVariant),
         modifier = modifier
             .width(150.dp)
             .fillMaxHeight()
@@ -4090,20 +4308,20 @@ private fun RightCommandHub(
             ) {
                 HubIconButton(
                     icon = ArenaIcons.Undo,
-                    tint = if (undoEnabled) ArenaCyan else ArenaOutlineDark,
+                    tint = if (undoEnabled) tabletopPalette.accentSecondary else tabletopPalette.outline,
                     enabled = undoEnabled,
                     onClick = onUndo,
                     modifier = Modifier.weight(1f)
                 )
                 HubIconButton(
                     icon = ArenaIcons.Sparkles,
-                    tint = ArenaGold,
+                    tint = tabletopPalette.accentPrimary,
                     onClick = onOpenTokenCreator,
                     modifier = Modifier.weight(1f)
                 )
                 HubIconButton(
                     icon = ArenaIcons.Dice,
-                    tint = ArenaEmerald,
+                    tint = tabletopPalette.accentTertiary,
                     onClick = onOpenDiceRoller,
                     modifier = Modifier.weight(1f)
                 )
@@ -4118,6 +4336,13 @@ private fun RightCommandHub(
                         expanded = showTopMenu,
                         onDismissRequest = { showTopMenu = false }
                     ) {
+                        DropdownMenuItem(
+                            text = { Text("Playmat & Theme...") },
+                            onClick = {
+                                showTopMenu = false
+                                onOpenThemePicker()
+                            }
+                        )
                         DropdownMenuItem(
                             text = { Text("Action Log ($actionLogCount)") },
                             onClick = {
@@ -4498,18 +4723,31 @@ private fun RightCommandHub(
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Column {
-                                    Text(
-                                        text = "LIBRARY",
-                                        fontSize = 8.5.sp,
-                                        fontWeight = FontWeight.ExtraBold,
-                                        color = ArenaCyan
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    ArenaCardBackView(
+                                        sleeveId = LocalCardSleeveId.current,
+                                        cornerRadius = 3.dp,
+                                        modifier = Modifier
+                                            .width(17.dp)
+                                            .aspectRatio(0.714f)
                                     )
-                                    Text(
-                                        text = "2×Tap: Draw • Tap: Menu",
-                                        fontSize = 7.sp,
-                                        color = Color(0xFFBAE6FD)
-                                    )
+                                    Column {
+                                        Text(
+                                            text = "LIBRARY",
+                                            fontSize = 8.5.sp,
+                                            fontWeight = FontWeight.ExtraBold,
+                                            color = ArenaCyan
+                                        )
+                                        Text(
+                                            text = "2×Tap: Draw • Tap: Menu",
+                                            fontSize = 7.sp,
+                                            color = Color(0xFFBAE6FD)
+                                        )
+                                    }
                                 }
                                 Text(
                                     text = libraryCount.toString(),
@@ -4814,22 +5052,24 @@ private fun StackOverlayDrawer(
                 )
             }
 
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Text(
-                    text = topCard.name,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = Color.White,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f)
-                )
-                ManaCostPipsRow(manaCost = topCard.manaCost, pipSize = 12.dp)
-            }
+            CardNameAndManaHeader(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalGap = 6.dp,
+                minNameWidth = 72.dp,
+                name = {
+                    Text(
+                        text = topCard.name,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = Color.White,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                },
+                mana = {
+                    ManaCostPipsRow(manaCost = topCard.manaCost, pipSize = 12.dp)
+                }
+            )
 
             if (canControlTop) {
                 Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {

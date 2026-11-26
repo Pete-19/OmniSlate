@@ -284,8 +284,8 @@ fun MultiplayerLobbyScreen(
                         .background(
                             Brush.verticalGradient(
                                 colors = listOf(
-                                    Color(0xFF17253B),
-                                    Color(0xFF11192A)
+                                    MaterialTheme.colorScheme.surfaceContainerHigh,
+                                    MaterialTheme.colorScheme.surfaceContainerLow
                                 )
                             )
                         )

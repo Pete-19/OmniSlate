@@ -40,6 +40,7 @@ import com.phaseshift.app.domain.deck.DeckParser
 import com.phaseshift.app.domain.deck.DeckSerializer
 import com.phaseshift.app.domain.deck.DeckZone
 import com.phaseshift.app.domain.deck.OracleSqlQueryBuilder
+import com.phaseshift.app.domain.deck.PlayFormat
 import com.phaseshift.app.game.model.BattlefieldRow
 import com.phaseshift.app.game.model.CardInstance
 import com.phaseshift.app.game.model.GameAction
@@ -48,6 +49,15 @@ import com.phaseshift.app.game.model.GameZone
 import com.phaseshift.app.game.model.LinkedCardPartDto
 import com.phaseshift.app.game.model.MatchState
 import com.phaseshift.app.game.model.PlayerState
+import com.phaseshift.app.ui.theme.AppThemeId
+import com.phaseshift.app.ui.theme.CardSleeveId
+import com.phaseshift.app.ui.theme.CustomThemeEditorTarget
+import com.phaseshift.app.ui.theme.CustomThemePaletteConfig
+import com.phaseshift.app.ui.theme.PlaymatPattern
+import com.phaseshift.app.ui.theme.SavedCustomThemeSlot
+import com.phaseshift.app.ui.theme.TabletopThemeId
+import kotlinx.serialization.builtins.ListSerializer
+import java.io.File
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.okhttp.OkHttp
 import io.ktor.client.request.get
@@ -92,11 +102,106 @@ data class CoverCardOption(
 data class AppSettings(
     val defaultStartingLife: Int = 40,
     val defaultSoloPodSize: Int = 2,
+    val defaultDeckFormat: String = PlayFormat.COMMANDER.name,
     val keepScreenOnTabletop: Boolean = true,
     val hapticFeedbackEnabled: Boolean = true,
     val tapFlashEnabled: Boolean = true,
-    val showActionTickerOnTabletop: Boolean = true
+    val showActionTickerOnTabletop: Boolean = true,
+    val appThemeId: String = AppThemeId.ARENA_GOLD.name,
+    val tabletopThemeId: String = TabletopThemeId.FOLLOW_MENU.name,
+    val customPlaymatPath: String? = null,
+    val playmatDimAlpha: Float = 0.62f,
+    val customMenuPrimaryHex: Long = 0xFFF5B041L,
+    val customMenuSecondaryHex: Long = 0xFF38BDF8L,
+    val customMenuBackgroundHex: Long = 0xFF0B0F17L,
+    val customTabletopBgHex: Long = 0xFF102A22L,
+    val customTabletopAccentHex: Long = 0xFFF5B041L,
+    val customTabletopSecondaryHex: Long = 0xFF38BDF8L,
+    val useCustomColorsOnImagePlaymat: Boolean = false,
+    val playmatPatternOverride: String? = null,
+    val playmatPatternIntensity: Float = 1.0f,
+    val cardSleeveId: String = CardSleeveId.CLASSIC_ARCANE.name,
+    val savedCustomThemes: List<SavedCustomThemeSlot> = emptyList()
+) {
+    fun toCustomThemePaletteConfig(): CustomThemePaletteConfig = CustomThemePaletteConfig(
+        menuPrimaryHex = customMenuPrimaryHex,
+        menuSecondaryHex = customMenuSecondaryHex,
+        menuBackgroundHex = customMenuBackgroundHex,
+        tabletopBgHex = customTabletopBgHex,
+        tabletopAccentHex = customTabletopAccentHex,
+        tabletopSecondaryHex = customTabletopSecondaryHex,
+        useCustomColorsOnImagePlaymat = useCustomColorsOnImagePlaymat,
+        playmatPatternOverride = playmatPatternOverride,
+        playmatPatternIntensity = playmatPatternIntensity
+    )
+}
+
+data class EffectiveThemeState(
+    val menuThemeId: AppThemeId,
+    val tabletopThemeId: TabletopThemeId,
+    val cardSleeveId: CardSleeveId,
+    val customColors: CustomThemePaletteConfig,
+    val activeDeckProfileName: String? = null
 )
+
+fun resolveEffectiveThemeState(
+    appSettings: AppSettings,
+    activeDeck: SavedDeck?
+): EffectiveThemeState {
+    val menuTheme = AppThemeId.fromStoredName(appSettings.appThemeId)
+    val baseConfig = appSettings.toCustomThemePaletteConfig()
+    if (activeDeck == null || !activeDeck.hasCustomThemeProfile) {
+        return EffectiveThemeState(
+            menuThemeId = menuTheme,
+            tabletopThemeId = TabletopThemeId.fromStoredName(appSettings.tabletopThemeId),
+            cardSleeveId = CardSleeveId.fromStoredName(appSettings.cardSleeveId),
+            customColors = baseConfig,
+            activeDeckProfileName = null
+        )
+    }
+
+    val matchedSlot = activeDeck.preferredCustomThemeSlotId?.let { slotId ->
+        appSettings.savedCustomThemes.firstOrNull { it.id == slotId }
+    }
+    val resolvedTabletop = activeDeck.preferredTabletopThemeId
+        ?.takeIf { it.isNotBlank() }
+        ?.let { TabletopThemeId.fromStoredName(it) }
+        ?: if (matchedSlot != null) {
+            TabletopThemeId.CUSTOM_COLOR
+        } else {
+            TabletopThemeId.fromStoredName(appSettings.tabletopThemeId)
+        }
+    val resolvedSleeve = CardSleeveId.fromNullableStoredName(activeDeck.preferredCardSleeveId)
+        ?: CardSleeveId.fromStoredName(appSettings.cardSleeveId)
+    val resolvedPattern = activeDeck.preferredPlaymatPattern
+        ?.takeIf { it.isNotBlank() }
+        ?: matchedSlot?.config?.playmatPatternOverride
+        ?: baseConfig.playmatPatternOverride
+
+    val resolvedColors = if (matchedSlot != null) {
+        baseConfig.copy(
+            tabletopBgHex = matchedSlot.config.tabletopBgHex,
+            tabletopAccentHex = matchedSlot.config.tabletopAccentHex,
+            tabletopSecondaryHex = matchedSlot.config.tabletopSecondaryHex,
+            useCustomColorsOnImagePlaymat = if (resolvedTabletop.usesImageBackdrop) {
+                true
+            } else {
+                matchedSlot.config.useCustomColorsOnImagePlaymat
+            },
+            playmatPatternOverride = resolvedPattern
+        )
+    } else {
+        baseConfig.copy(playmatPatternOverride = resolvedPattern)
+    }
+
+    return EffectiveThemeState(
+        menuThemeId = menuTheme,
+        tabletopThemeId = resolvedTabletop,
+        cardSleeveId = resolvedSleeve,
+        customColors = resolvedColors,
+        activeDeckProfileName = activeDeck.name
+    )
+}
 
 @OptIn(FlowPreview::class)
 class MainViewModel(application: Application) : AndroidViewModel(application) {
@@ -117,30 +222,282 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         android.content.Context.MODE_PRIVATE
     )
 
+    private fun decodeSavedThemeSlots(rawJson: String?): List<SavedCustomThemeSlot> {
+        if (rawJson.isNullOrBlank()) return emptyList()
+        return runCatching {
+            MatchPersistenceRepository.defaultJson.decodeFromString(
+                ListSerializer(SavedCustomThemeSlot.serializer()),
+                rawJson
+            )
+        }.getOrDefault(emptyList())
+    }
+
     private val _appSettings = MutableStateFlow(
         AppSettings(
             defaultStartingLife = appPrefs.getInt("default_starting_life", 40).let { if (it == 20) 20 else 40 },
             defaultSoloPodSize = appPrefs.getInt("default_solo_pod_size", 2).coerceIn(2, 4),
+            defaultDeckFormat = PlayFormat.fromStoredName(
+                appPrefs.getString("default_deck_format", PlayFormat.COMMANDER.name)
+            ).name,
             keepScreenOnTabletop = appPrefs.getBoolean("keep_screen_on_tabletop", true),
             hapticFeedbackEnabled = appPrefs.getBoolean("haptic_feedback_enabled", true),
             tapFlashEnabled = appPrefs.getBoolean("tap_flash_enabled", true),
-            showActionTickerOnTabletop = appPrefs.getBoolean("show_action_ticker", true)
+            showActionTickerOnTabletop = appPrefs.getBoolean("show_action_ticker", true),
+            appThemeId = AppThemeId.fromStoredName(
+                appPrefs.getString("app_theme_id", AppThemeId.ARENA_GOLD.name)
+            ).name,
+            tabletopThemeId = TabletopThemeId.fromStoredName(
+                appPrefs.getString("tabletop_theme_id", TabletopThemeId.FOLLOW_MENU.name)
+            ).name,
+            customPlaymatPath = appPrefs.getString("custom_playmat_path", null)
+                ?.takeIf { path -> File(path).exists() },
+            playmatDimAlpha = appPrefs.getFloat("playmat_dim_alpha", 0.62f).coerceIn(0.25f, 0.88f),
+            customMenuPrimaryHex = appPrefs.getLong("custom_menu_primary_hex", 0xFFF5B041L),
+            customMenuSecondaryHex = appPrefs.getLong("custom_menu_secondary_hex", 0xFF38BDF8L),
+            customMenuBackgroundHex = appPrefs.getLong("custom_menu_bg_hex", 0xFF0B0F17L),
+            customTabletopBgHex = appPrefs.getLong("custom_tabletop_bg_hex", 0xFF102A22L),
+            customTabletopAccentHex = appPrefs.getLong("custom_tabletop_accent_hex", 0xFFF5B041L),
+            customTabletopSecondaryHex = appPrefs.getLong("custom_tabletop_secondary_hex", 0xFF38BDF8L),
+            useCustomColorsOnImagePlaymat = appPrefs.getBoolean("custom_colors_on_image_playmat", false),
+            playmatPatternOverride = PlaymatPattern.fromNullableStoredName(
+                appPrefs.getString("playmat_pattern_override", null)
+            )?.name,
+            playmatPatternIntensity = appPrefs.getFloat("playmat_pattern_intensity", 1.0f).coerceIn(0.25f, 2.0f),
+            cardSleeveId = CardSleeveId.fromStoredName(
+                appPrefs.getString("card_sleeve_id", CardSleeveId.CLASSIC_ARCANE.name)
+            ).name,
+            savedCustomThemes = decodeSavedThemeSlots(
+                appPrefs.getString("saved_custom_theme_slots", null)
+            )
         )
     )
     val appSettings: StateFlow<AppSettings> = _appSettings.asStateFlow()
 
     fun updateAppSettings(transform: (AppSettings) -> AppSettings) {
-        val updated = transform(_appSettings.value)
+        val updated = transform(_appSettings.value).let { s ->
+            s.copy(
+                playmatDimAlpha = s.playmatDimAlpha.coerceIn(0.25f, 0.88f),
+                savedCustomThemes = s.savedCustomThemes.take(8)
+            )
+        }
         _appSettings.value = updated
+        val serializedSlots = runCatching {
+            MatchPersistenceRepository.defaultJson.encodeToString(
+                ListSerializer(SavedCustomThemeSlot.serializer()),
+                updated.savedCustomThemes
+            )
+        }.getOrNull()
         appPrefs.edit()
             .putInt("default_starting_life", updated.defaultStartingLife)
             .putInt("default_solo_pod_size", updated.defaultSoloPodSize)
+            .putString("default_deck_format", updated.defaultDeckFormat)
             .putBoolean("keep_screen_on_tabletop", updated.keepScreenOnTabletop)
             .putBoolean("haptic_feedback_enabled", updated.hapticFeedbackEnabled)
             .putBoolean("tap_flash_enabled", updated.tapFlashEnabled)
             .putBoolean("show_action_ticker", updated.showActionTickerOnTabletop)
+            .putString("app_theme_id", updated.appThemeId)
+            .putString("tabletop_theme_id", updated.tabletopThemeId)
+            .putString("custom_playmat_path", updated.customPlaymatPath)
+            .putFloat("playmat_dim_alpha", updated.playmatDimAlpha)
+            .putLong("custom_menu_primary_hex", updated.customMenuPrimaryHex)
+            .putLong("custom_menu_secondary_hex", updated.customMenuSecondaryHex)
+            .putLong("custom_menu_bg_hex", updated.customMenuBackgroundHex)
+            .putLong("custom_tabletop_bg_hex", updated.customTabletopBgHex)
+            .putLong("custom_tabletop_accent_hex", updated.customTabletopAccentHex)
+            .putLong("custom_tabletop_secondary_hex", updated.customTabletopSecondaryHex)
+            .putBoolean("custom_colors_on_image_playmat", updated.useCustomColorsOnImagePlaymat)
+            .putString("playmat_pattern_override", updated.playmatPatternOverride)
+            .putFloat("playmat_pattern_intensity", updated.playmatPatternIntensity.coerceIn(0.25f, 2.0f))
+            .putString("card_sleeve_id", updated.cardSleeveId)
+            .putString("saved_custom_theme_slots", serializedSlots)
             .apply()
         _lobbyStartingLife.value = updated.defaultStartingLife
+    }
+
+    fun applyCustomThemeColors(
+        target: CustomThemeEditorTarget,
+        config: CustomThemePaletteConfig
+    ) {
+        updateAppSettings { current ->
+            current.copy(
+                appThemeId = if (target == CustomThemeEditorTarget.MENU) {
+                    AppThemeId.CUSTOM.name
+                } else {
+                    current.appThemeId
+                },
+                tabletopThemeId = when (target) {
+                    CustomThemeEditorTarget.PLAYMAT -> TabletopThemeId.CUSTOM_COLOR.name
+                    CustomThemeEditorTarget.COMMANDER_BACKDROP -> TabletopThemeId.COMMANDER_ART.name
+                    CustomThemeEditorTarget.MENU -> current.tabletopThemeId
+                },
+                customMenuPrimaryHex = config.menuPrimaryHex,
+                customMenuSecondaryHex = config.menuSecondaryHex,
+                customMenuBackgroundHex = config.menuBackgroundHex,
+                customTabletopBgHex = config.tabletopBgHex,
+                customTabletopAccentHex = config.tabletopAccentHex,
+                customTabletopSecondaryHex = config.tabletopSecondaryHex,
+                useCustomColorsOnImagePlaymat = config.useCustomColorsOnImagePlaymat,
+                playmatPatternOverride = config.playmatPatternOverride,
+                playmatPatternIntensity = config.playmatPatternIntensity.coerceIn(0.25f, 2.0f)
+            )
+        }
+    }
+
+    fun saveCustomThemeSlot(name: String, config: CustomThemePaletteConfig) {
+        val cleanName = name.trim().take(24)
+        if (cleanName.isEmpty()) return
+        updateAppSettings { current ->
+            val existingIdx = current.savedCustomThemes.indexOfFirst {
+                it.name.equals(cleanName, ignoreCase = true)
+            }
+            val updatedList = current.savedCustomThemes.toMutableList()
+            if (existingIdx >= 0) {
+                updatedList[existingIdx] = updatedList[existingIdx].copy(
+                    name = cleanName,
+                    config = config
+                )
+            } else {
+                updatedList.add(
+                    SavedCustomThemeSlot(
+                        id = UUID.randomUUID().toString().take(8),
+                        name = cleanName,
+                        config = config
+                    )
+                )
+            }
+            current.copy(savedCustomThemes = updatedList.take(8))
+        }
+    }
+
+    fun deleteCustomThemeSlot(slotId: String) {
+        updateAppSettings { current ->
+            current.copy(
+                savedCustomThemes = current.savedCustomThemes.filterNot { it.id == slotId }
+            )
+        }
+    }
+
+    fun selectTabletopThemeFromMatch(theme: TabletopThemeId) {
+        val activeDeck = currentActiveSavedDeck()
+        if (activeDeck != null && activeDeck.hasCustomThemeProfile && activeDeck.preferredTabletopThemeId != null) {
+            updateSavedDeckThemeProfile(
+                deckId = activeDeck.deckId,
+                preferredTabletopThemeId = theme.name,
+                preferredPlaymatPattern = activeDeck.preferredPlaymatPattern,
+                preferredCardSleeveId = activeDeck.preferredCardSleeveId,
+                preferredCustomThemeSlotId = activeDeck.preferredCustomThemeSlotId
+            )
+        } else {
+            updateAppSettings { it.copy(tabletopThemeId = theme.name) }
+        }
+    }
+
+    fun selectPlaymatPatternFromMatch(pattern: PlaymatPattern?) {
+        val activeDeck = currentActiveSavedDeck()
+        if (activeDeck != null && activeDeck.hasCustomThemeProfile && activeDeck.preferredPlaymatPattern != null) {
+            updateSavedDeckThemeProfile(
+                deckId = activeDeck.deckId,
+                preferredTabletopThemeId = activeDeck.preferredTabletopThemeId,
+                preferredPlaymatPattern = pattern?.name,
+                preferredCardSleeveId = activeDeck.preferredCardSleeveId,
+                preferredCustomThemeSlotId = activeDeck.preferredCustomThemeSlotId
+            )
+        } else {
+            updateAppSettings { it.copy(playmatPatternOverride = pattern?.name) }
+        }
+    }
+
+    fun selectCardSleeveFromMatch(sleeve: CardSleeveId) {
+        val activeDeck = currentActiveSavedDeck()
+        if (activeDeck != null && activeDeck.hasCustomThemeProfile && activeDeck.preferredCardSleeveId != null) {
+            updateSavedDeckThemeProfile(
+                deckId = activeDeck.deckId,
+                preferredTabletopThemeId = activeDeck.preferredTabletopThemeId,
+                preferredPlaymatPattern = activeDeck.preferredPlaymatPattern,
+                preferredCardSleeveId = sleeve.name,
+                preferredCustomThemeSlotId = activeDeck.preferredCustomThemeSlotId
+            )
+        } else {
+            updateAppSettings { it.copy(cardSleeveId = sleeve.name) }
+        }
+    }
+
+    fun applyCustomThemeColorsFromMatch(
+        target: CustomThemeEditorTarget,
+        config: CustomThemePaletteConfig
+    ) {
+        applyCustomThemeColors(target, config)
+        val activeDeck = currentActiveSavedDeck()
+        if (activeDeck != null && activeDeck.hasCustomThemeProfile && target != CustomThemeEditorTarget.MENU) {
+            val newThemeName = if (target == CustomThemeEditorTarget.PLAYMAT) {
+                TabletopThemeId.CUSTOM_COLOR.name
+            } else {
+                TabletopThemeId.COMMANDER_ART.name
+            }
+            updateSavedDeckThemeProfile(
+                deckId = activeDeck.deckId,
+                preferredTabletopThemeId = if (activeDeck.preferredTabletopThemeId != null) newThemeName else null,
+                preferredPlaymatPattern = if (activeDeck.preferredPlaymatPattern != null) config.playmatPatternOverride else null,
+                preferredCardSleeveId = activeDeck.preferredCardSleeveId,
+                preferredCustomThemeSlotId = null
+            )
+        }
+    }
+
+    private fun currentActiveSavedDeck(): SavedDeck? {
+        val activeName = _deckNameInput.value.trim()
+        if (activeName.isEmpty()) return null
+        return _savedDecks.value.firstOrNull { it.name.equals(activeName, ignoreCase = true) }
+    }
+
+    fun importCustomPlaymatFromUri(uri: Uri, onDone: (String) -> Unit = {}) {
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val app = getApplication<Application>()
+                    val playmatDir = File(app.filesDir, "playmats").apply { mkdirs() }
+                    playmatDir.listFiles()?.forEach { it.delete() }
+                    val destFile = File(playmatDir, "custom_playmat_${System.currentTimeMillis()}.img")
+                    app.contentResolver.openInputStream(uri)?.use { input ->
+                        destFile.outputStream().use { output ->
+                            input.copyTo(output)
+                        }
+                    } ?: error("Unable to open selected image.")
+                    destFile.absolutePath
+                }
+            }
+            result.onSuccess { savedPath ->
+                updateAppSettings {
+                    it.copy(
+                        tabletopThemeId = TabletopThemeId.CUSTOM_IMAGE.name,
+                        customPlaymatPath = savedPath
+                    )
+                }
+                onDone("Custom playmat applied.")
+            }.onFailure { err ->
+                onDone("Could not import image: ${err.message ?: "unknown error"}")
+            }
+        }
+    }
+
+    fun clearCustomPlaymat(onDone: (String) -> Unit = {}) {
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                val playmatDir = File(getApplication<Application>().filesDir, "playmats")
+                playmatDir.listFiles()?.forEach { it.delete() }
+            }
+            updateAppSettings {
+                it.copy(
+                    customPlaymatPath = null,
+                    tabletopThemeId = if (it.tabletopThemeId == TabletopThemeId.CUSTOM_IMAGE.name) {
+                        TabletopThemeId.FOLLOW_MENU.name
+                    } else {
+                        it.tabletopThemeId
+                    }
+                )
+            }
+            onDone("Custom playmat cleared.")
+        }
     }
 
     fun clearCardImageCache(onDone: (String) -> Unit) {
@@ -610,6 +967,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _deckEditorName = MutableStateFlow("New Custom Deck")
     val deckEditorName: StateFlow<String> = _deckEditorName.asStateFlow()
 
+    private val _deckEditorFormat = MutableStateFlow(
+        PlayFormat.fromStoredName(_appSettings.value.defaultDeckFormat)
+    )
+    val deckEditorFormat: StateFlow<PlayFormat> = _deckEditorFormat.asStateFlow()
+
     private val _deckEditorEntries = MutableStateFlow<List<DeckEditorEntry>>(emptyList())
     val deckEditorEntries: StateFlow<List<DeckEditorEntry>> = _deckEditorEntries.asStateFlow()
 
@@ -821,21 +1183,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _deckEditorName.value = newName
     }
 
+    fun onDeckEditorFormatChange(format: PlayFormat) {
+        _deckEditorFormat.value = format
+    }
+
     fun clearDeckEditorStatus() {
         _deckEditorStatus.value = null
     }
 
     fun startNewBlankDeckInEditor(name: String = "New Custom Deck") {
         _deckEditorName.value = name
+        _deckEditorFormat.value = PlayFormat.fromStoredName(_appSettings.value.defaultDeckFormat)
         _deckEditorEntries.value = emptyList()
-        _deckEditorStatus.value = "Started blank deck \"$name\""
+        _deckEditorStatus.value = "Started blank deck \"$name\" (${_deckEditorFormat.value.shortLabel})"
     }
 
     fun loadSavedDeckIntoEditor(deck: SavedDeck) {
         viewModelScope.launch {
             val parsed = deckParser.parse(deck.rawContent)
+            val entries = DeckSerializer.fromParseResult(parsed)
             _deckEditorName.value = deck.name
-            _deckEditorEntries.value = DeckSerializer.fromParseResult(parsed)
+            _deckEditorEntries.value = entries
+            _deckEditorFormat.value = PlayFormat.resolve(
+                formatLabel = deck.formatLabel,
+                entries = entries,
+                defaultFallback = PlayFormat.fromStoredName(_appSettings.value.defaultDeckFormat)
+            )
             _deckEditorStatus.value = "Loaded \"${deck.name}\" into Deck Builder"
         }
     }
@@ -1080,6 +1453,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun saveAndEquipEditorDeck() {
         val entries = _deckEditorEntries.value.filter { it.quantity > 0 }
         val cleanName = _deckEditorName.value.trim().ifEmpty { "Custom Deck" }
+        val chosenFormat = _deckEditorFormat.value
         if (entries.isEmpty()) {
             _deckEditorStatus.value = "Add at least 1 card before saving."
             return
@@ -1089,10 +1463,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             applyAndPersistImportedDeck(
                 rawContent = serialized,
                 fallbackDeckName = cleanName,
-                sourceLabel = "Deck Builder"
+                sourceLabel = "Deck Builder",
+                explicitFormatOverride = chosenFormat
             )
             _deckEditorStatus.value =
-                "Saved & equipped \"$cleanName\" (${entries.sumOf { it.quantity }} cards)"
+                "Saved & equipped \"$cleanName\" (${entries.sumOf { it.quantity }} cards • ${chosenFormat.shortLabel})"
         }
     }
 
@@ -1229,7 +1604,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private suspend fun applyAndPersistImportedDeck(
         rawContent: String,
         fallbackDeckName: String,
-        sourceLabel: String
+        sourceLabel: String,
+        explicitFormatOverride: PlayFormat? = null
     ) {
         _deckInput.value = rawContent
         val parsed = deckParser.parse(rawContent)
@@ -1244,11 +1620,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val finalDeckName = parsed.deckName?.takeIf { it.isNotBlank() } ?: fallbackDeckName
         _deckNameInput.value = finalDeckName
 
-        val explicitCommander = parsed.commanderCards.firstOrNull()?.card?.name
-            ?: parsed.unrecognizedCards.firstOrNull { it.zone == DeckZone.COMMANDER }?.name
-        val chosenCommander = explicitCommander ?: parsed.resolvedCards.firstOrNull {
-            it.card.typeLine.contains("Legendary", ignoreCase = true)
-        }?.card?.name
+        val explicitCommanders = (
+            parsed.commanderCards.map { it.card.name } +
+                parsed.unrecognizedCards.filter { it.zone == DeckZone.COMMANDER }.map { it.name }
+            ).distinctBy { it.lowercase() }
+        val chosenCommander = when {
+            explicitCommanders.isNotEmpty() -> explicitCommanders.joinToString(" & ")
+            else -> parsed.resolvedCards.firstOrNull {
+                it.card.typeLine.contains("Legendary", ignoreCase = true)
+            }?.card?.name
+        }
         _selectedCommanderName.value = chosenCommander
 
         if (_selectedCard.value == null) {
@@ -1261,9 +1642,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             ?: UUID.randomUUID().toString().take(8)
 
         val editorList = DeckSerializer.fromParseResult(parsed)
+        val resolvedPlayFormat = explicitFormatOverride ?: PlayFormat.resolve(
+            formatLabel = existingDeck?.formatLabel ?: parsed.detectedFormat.displayName,
+            entries = editorList,
+            defaultFallback = PlayFormat.fromStoredName(_appSettings.value.defaultDeckFormat)
+        )
         val summary = PublicDeckSummary.fromEditorEntries(
             deckName = finalDeckName,
-            formatLabel = parsed.detectedFormat.displayName,
+            formatLabel = resolvedPlayFormat.shortLabel,
             entries = editorList
         )
         val spotlightUri = summary.commanderImageUri
@@ -1277,7 +1663,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             name = finalDeckName,
             commanderName = chosenCommander,
             rawContent = rawContent,
-            formatLabel = parsed.detectedFormat.displayName,
+            formatLabel = resolvedPlayFormat.shortLabel,
             cardCount = totalCount,
             commanderImageUri = spotlightUri,
             colorIdentity = summary.colorIdentity,
@@ -1289,7 +1675,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             artifactEnchantmentCount = summary.artifactEnchantmentCount,
             landCount = summary.landCount,
             coverCardName = existingDeck?.coverCardName ?: embeddedCoverName,
-            coverCardImageUri = existingDeck?.coverCardImageUri ?: embeddedCoverUri
+            coverCardImageUri = existingDeck?.coverCardImageUri ?: embeddedCoverUri,
+            preferredTabletopThemeId = existingDeck?.preferredTabletopThemeId,
+            preferredPlaymatPattern = existingDeck?.preferredPlaymatPattern,
+            preferredCardSleeveId = existingDeck?.preferredCardSleeveId,
+            preferredCustomThemeSlotId = existingDeck?.preferredCustomThemeSlotId
         )
         persistenceRepository.saveDeck(savedDeck)
         persistenceRepository.saveLastUsedDeckId(savedDeck.deckId)
@@ -1298,11 +1688,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             userDeckBackupManager.backupDeck(savedDeck)
         }
         _deckEditorName.value = finalDeckName
+        _deckEditorFormat.value = resolvedPlayFormat
         _deckEditorEntries.value = editorList
         _sessionSideboardEntries.value = editorList
         _hasSessionSideboardSwaps.value = false
         _deckImportStatus.value =
-            "Loaded \"$finalDeckName\" ($totalCount cards • ${parsed.detectedFormat.displayName})"
+            "Loaded \"$finalDeckName\" ($totalCount cards • ${resolvedPlayFormat.shortLabel})"
         refreshLocalDeckSummaryAndSyncRoom(deckChanged = true)
     }
 
@@ -1468,6 +1859,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun updateSavedDeckThemeProfile(
+        deckId: String,
+        preferredTabletopThemeId: String?,
+        preferredPlaymatPattern: String?,
+        preferredCardSleeveId: String?,
+        preferredCustomThemeSlotId: String?
+    ) {
+        viewModelScope.launch {
+            val existing = _savedDecks.value.firstOrNull { it.deckId == deckId } ?: return@launch
+            val updated = existing.copy(
+                preferredTabletopThemeId = preferredTabletopThemeId?.trim()?.takeIf { it.isNotEmpty() },
+                preferredPlaymatPattern = preferredPlaymatPattern?.trim()?.takeIf { it.isNotEmpty() },
+                preferredCardSleeveId = preferredCardSleeveId?.trim()?.takeIf { it.isNotEmpty() },
+                preferredCustomThemeSlotId = preferredCustomThemeSlotId?.trim()?.takeIf { it.isNotEmpty() },
+                lastUpdatedTimestamp = System.currentTimeMillis()
+            )
+            persistenceRepository.saveDeck(updated)
+            _savedDecks.value = persistenceRepository.listSavedDecks()
+            userDeckBackupManager.backupDeck(updated)
+        }
+    }
+
     fun clearDeckBackupStatus() {
         _deckBackupStatus.value = null
     }
@@ -1536,16 +1949,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val finalDeckName = parsed.deckName?.takeIf { it.isNotBlank() } ?: fallbackName
             if (existingByName.containsKey(finalDeckName.lowercase())) continue
 
-            val explicitCommander = parsed.commanderCards.firstOrNull()?.card?.name
-                ?: parsed.unrecognizedCards.firstOrNull { it.zone == DeckZone.COMMANDER }?.name
-            val chosenCommander = explicitCommander ?: parsed.resolvedCards.firstOrNull {
-                it.card.typeLine.contains("Legendary", ignoreCase = true)
-            }?.card?.name
+            val explicitCommanders = (
+                parsed.commanderCards.map { it.card.name } +
+                    parsed.unrecognizedCards.filter { it.zone == DeckZone.COMMANDER }.map { it.name }
+                ).distinct()
+            val chosenCommander = when {
+                explicitCommanders.isNotEmpty() -> explicitCommanders.joinToString(" & ")
+                else -> parsed.resolvedCards.firstOrNull {
+                    it.card.typeLine.contains("Legendary", ignoreCase = true)
+                }?.card?.name
+            }
 
             val editorList = DeckSerializer.fromParseResult(parsed)
+            val resolvedPlayFormat = PlayFormat.resolve(
+                formatLabel = parsed.detectedFormat.displayName,
+                entries = editorList,
+                defaultFallback = PlayFormat.fromStoredName(_appSettings.value.defaultDeckFormat)
+            )
             val summary = PublicDeckSummary.fromEditorEntries(
                 deckName = finalDeckName,
-                formatLabel = parsed.detectedFormat.displayName,
+                formatLabel = resolvedPlayFormat.displayName,
                 entries = editorList
             )
             val spotlightUri = summary.commanderImageUri
@@ -1556,7 +1979,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 name = finalDeckName,
                 commanderName = chosenCommander,
                 rawContent = file.content,
-                formatLabel = parsed.detectedFormat.displayName,
+                formatLabel = resolvedPlayFormat.displayName,
                 cardCount = totalCount,
                 commanderImageUri = spotlightUri,
                 colorIdentity = summary.colorIdentity,
@@ -1667,16 +2090,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _deckEditorEntries.value = editorList
             _sessionSideboardEntries.value = editorList
             _hasSessionSideboardSwaps.value = false
-            val explicitCommander = result.commanderCards.firstOrNull()?.card?.name
-                ?: result.unrecognizedCards.firstOrNull { it.zone == DeckZone.COMMANDER }?.name
-            if (explicitCommander != null) {
-                _selectedCommanderName.value = explicitCommander
+            val explicitCommanders = (
+                result.commanderCards.map { it.card.name } +
+                    result.unrecognizedCards.filter { it.zone == DeckZone.COMMANDER }.map { it.name }
+                ).distinctBy { it.lowercase() }
+            if (explicitCommanders.isNotEmpty()) {
+                _selectedCommanderName.value = explicitCommanders.joinToString(" & ")
             } else if (_selectedCommanderName.value == null) {
                 val legendaryCandidate = result.resolvedCards.firstOrNull {
                     it.card.typeLine.contains("Legendary", ignoreCase = true)
                 }?.card?.name
                 _selectedCommanderName.value = legendaryCandidate
             }
+            val matchingSaved = _savedDecks.value.firstOrNull {
+                it.name.equals(resolvedName, ignoreCase = true)
+            }
+            _deckEditorFormat.value = PlayFormat.resolve(
+                formatLabel = matchingSaved?.formatLabel,
+                entries = editorList,
+                defaultFallback = PlayFormat.fromStoredName(_appSettings.value.defaultDeckFormat)
+            )
             if (_selectedCard.value == null) {
                 _selectedCard.value = result.resolvedCards.firstOrNull()?.card
             }
@@ -2336,19 +2769,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         val cardInstances = mutableListOf<CardInstance>()
-        var commanderPlaced = false
+        val hasExplicitCommanders = sessionEntries.any { it.zone == DeckZone.COMMANDER }
+        val chosenCommanderTargets = parseCommanderNamesList(chosenCommanderName)
+        val placedCommanderNames = mutableSetOf<String>()
         for (entry in sessionEntries) {
             repeat(entry.quantity) {
-                val isCommanderInstance = !commanderPlaced && (
-                    entry.zone == DeckZone.COMMANDER ||
-                        (chosenCommanderName != null &&
-                            entry.name.equals(chosenCommanderName, ignoreCase = true))
-                    )
+                val lowerName = entry.name.trim().lowercase()
+                val isCommanderInstance = when {
+                    entry.zone == DeckZone.COMMANDER -> true
+                    !hasExplicitCommanders &&
+                        lowerName in chosenCommanderTargets &&
+                        placedCommanderNames.add(lowerName) -> true
+                    else -> false
+                }
                 val initialZone = when {
-                    isCommanderInstance -> {
-                        commanderPlaced = true
-                        GameZone.COMMAND
-                    }
+                    isCommanderInstance -> GameZone.COMMAND
                     entry.zone == DeckZone.SIDEBOARD -> GameZone.SIDEBOARD
                     else -> GameZone.LIBRARY
                 }
@@ -2363,7 +2798,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
                 if (resolvedCard != null) {
-                    cardInstances.add(resolvedCard.toCardInstance(ownerId = ownerId, zone = initialZone))
+                    cardInstances.add(
+                        resolvedCard.toCardInstance(
+                            ownerId = ownerId,
+                            zone = initialZone,
+                            isCommander = isCommanderInstance
+                        )
+                    )
                 } else {
                     val guessedType = guessTypeLineForName(entry.name)
                     cardInstances.add(
@@ -2379,7 +2820,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             ownerId = ownerId,
                             controllerId = ownerId,
                             zone = initialZone,
-                            row = BattlefieldRow.defaultRowForTypeLine(guessedType)
+                            row = BattlefieldRow.defaultRowForTypeLine(guessedType),
+                            isCommander = isCommanderInstance
                         )
                     )
                 }
@@ -2979,24 +3421,35 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun parseCommanderNamesList(raw: String?): Set<String> {
+        if (raw.isNullOrBlank()) return emptySet()
+        return raw.split(" & ")
+            .map { it.trim().lowercase() }
+            .filter { it.isNotEmpty() }
+            .toSet()
+    }
+
     private suspend fun buildPlayerCardPoolFromParseResult(
         parsed: DeckParseResult,
         ownerId: String,
         chosenCommanderName: String?
     ): List<CardInstance> {
         val cardInstances = mutableListOf<CardInstance>()
-        var commanderPlaced = false
+        val hasExplicitCommanders = parsed.commanderCards.isNotEmpty() ||
+            parsed.unrecognizedCards.any { it.zone == DeckZone.COMMANDER }
+        val chosenCommanderTargets = parseCommanderNamesList(chosenCommanderName)
+        val placedCommanderNames = mutableSetOf<String>()
 
         for (entry in parsed.resolvedCards) {
             repeat(entry.quantity) {
-                val isCommanderInstance = !commanderPlaced && (
+                val lowerName = entry.card.name.trim().lowercase()
+                val isCommanderInstance = lowerName !in placedCommanderNames && (
                     entry.zone == DeckZone.COMMANDER ||
-                        (chosenCommanderName != null &&
-                            entry.card.name.equals(chosenCommanderName, ignoreCase = true))
+                        (!hasExplicitCommanders && lowerName in chosenCommanderTargets)
                     )
                 val initialZone = when {
                     isCommanderInstance -> {
-                        commanderPlaced = true
+                        placedCommanderNames.add(lowerName)
                         GameZone.COMMAND
                     }
                     entry.zone == DeckZone.SIDEBOARD -> GameZone.SIDEBOARD
@@ -3005,7 +3458,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 cardInstances.add(
                     entry.card.toCardInstance(
                         ownerId = ownerId,
-                        zone = initialZone
+                        zone = initialZone,
+                        isCommander = isCommanderInstance
                     )
                 )
             }
@@ -3013,14 +3467,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         for (unrecognized in parsed.unrecognizedCards) {
             repeat(unrecognized.quantity) {
-                val isCommanderInstance = !commanderPlaced && (
+                val lowerName = unrecognized.name.trim().lowercase()
+                val isCommanderInstance = lowerName !in placedCommanderNames && (
                     unrecognized.zone == DeckZone.COMMANDER ||
-                        (chosenCommanderName != null &&
-                            unrecognized.name.equals(chosenCommanderName, ignoreCase = true))
+                        (!hasExplicitCommanders && lowerName in chosenCommanderTargets)
                     )
                 val initialZone = when {
                     isCommanderInstance -> {
-                        commanderPlaced = true
+                        placedCommanderNames.add(lowerName)
                         GameZone.COMMAND
                     }
                     unrecognized.zone == DeckZone.SIDEBOARD -> GameZone.SIDEBOARD
@@ -3041,6 +3495,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         ownerId = ownerId,
                         controllerId = ownerId,
                         zone = initialZone,
+                        isCommander = isCommanderInstance,
                         row = BattlefieldRow.defaultRowForTypeLine(guessedType)
                     )
                 )
@@ -3178,30 +3633,38 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
 
-        val localChosenCmd = _selectedCommanderName.value?.trim()
+        val localChosenCmdTargets = parseCommanderNamesList(_selectedCommanderName.value)
         val rebuiltCards = mutableListOf<CardInstance>()
         for (player in current.players) {
             val ownedNonTokens = current.cards.filter { it.ownerId == player.playerId && !it.isToken }
-            var placedCmd = ownedNonTokens.any { it.zone == GameZone.COMMAND }
+            val hasTaggedCommanders = ownedNonTokens.any { it.isCommander || it.zone == GameZone.COMMAND }
+            var placedFallbackCmd = hasTaggedCommanders
+            val placedLocalCmds = mutableSetOf<String>()
             for (card in ownedNonTokens) {
-                val targetZone = when {
-                    card.zone == GameZone.COMMAND -> GameZone.COMMAND
-                    card.zone == GameZone.SIDEBOARD -> GameZone.SIDEBOARD
-                    !placedCmd && player.playerId == LOCAL_PLAYER_ID &&
-                        localChosenCmd != null && card.name.equals(localChosenCmd, ignoreCase = true) -> {
-                        placedCmd = true
-                        GameZone.COMMAND
+                val lowerName = card.name.trim().lowercase()
+                val isCmd = when {
+                    card.isCommander || card.zone == GameZone.COMMAND -> true
+                    !hasTaggedCommanders && player.playerId == LOCAL_PLAYER_ID &&
+                        lowerName in localChosenCmdTargets && lowerName !in placedLocalCmds -> {
+                        placedLocalCmds.add(lowerName)
+                        placedFallbackCmd = true
+                        true
                     }
-                    !placedCmd && hasCommanders &&
+                    !placedFallbackCmd && hasCommanders &&
                         card.typeLine.contains("Legendary", ignoreCase = true) &&
                         (card.typeLine.contains("Creature", ignoreCase = true) ||
                             card.typeLine.contains("Planeswalker", ignoreCase = true)) -> {
-                        placedCmd = true
-                        GameZone.COMMAND
+                        placedFallbackCmd = true
+                        true
                     }
+                    else -> false
+                }
+                val targetZone = when {
+                    isCmd -> GameZone.COMMAND
+                    card.zone == GameZone.SIDEBOARD -> GameZone.SIDEBOARD
                     else -> GameZone.LIBRARY
                 }
-                rebuiltCards.add(card.copy(zone = targetZone))
+                rebuiltCards.add(card.copy(zone = targetZone, isCommander = isCmd))
             }
         }
 
@@ -3373,7 +3836,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         result
     }
 
-    private fun OracleCard.toCardInstance(ownerId: String, zone: GameZone): CardInstance {
+    private fun OracleCard.toCardInstance(
+        ownerId: String,
+        zone: GameZone,
+        isCommander: Boolean = zone == GameZone.COMMAND
+    ): CardInstance {
         return CardInstance(
             instanceId = UUID.randomUUID().toString(),
             oracleId = oracleId,
@@ -3389,6 +3856,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             ownerId = ownerId,
             controllerId = ownerId,
             zone = zone,
+            isCommander = isCommander,
             row = BattlefieldRow.defaultRowForTypeLine(typeLine)
         )
     }

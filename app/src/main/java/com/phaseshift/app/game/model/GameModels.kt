@@ -75,6 +75,7 @@ data class PlayerState(
     val energyCounters: Int = 0,
     val experienceCounters: Int = 0,
     val commanderCastCount: Int = 0,
+    val commanderCastCounts: Map<String, Int> = emptyMap(),
     val stormCount: Int = 0,
     val revealTopOfLibrary: Boolean = false,
     val friendCode: String? = null,
@@ -82,6 +83,11 @@ data class PlayerState(
 ) {
     val commanderTax: Int
         get() = commanderCastCount * 2
+
+    fun castCountForCommander(commanderKey: String, isSingleCommander: Boolean): Int {
+        return commanderCastCounts[commanderKey]
+            ?: if (isSingleCommander) commanderCastCount else 0
+    }
 
     val totalFloatingMana: Int
         get() = manaPool.values.sum()
@@ -107,6 +113,7 @@ data class CardInstance(
     val isFaceDown: Boolean = false,
     val isTransformed: Boolean = false,
     val isToken: Boolean = false,
+    val isCommander: Boolean = false,
     val counters: Map<String, Int> = emptyMap(),
     val row: BattlefieldRow = BattlefieldRow.defaultRowForTypeLine(typeLine),
     val xPercent: Float = 0.5f,
