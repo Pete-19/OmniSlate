@@ -1,6 +1,9 @@
 package com.phaseshift.app.ui
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -20,6 +23,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items as gridItems
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
@@ -28,37 +35,50 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.BiasAlignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.Shadow
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -66,8 +86,10 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil3.compose.AsyncImage
+import com.phaseshift.app.data.persistence.BackupFolderInfo
 import com.phaseshift.app.data.persistence.MatchSummary
 import com.phaseshift.app.data.persistence.SavedDeck
+import com.phaseshift.app.data.remote.SyncProgress
 import com.phaseshift.app.domain.deck.DeckParseResult
 import com.phaseshift.app.domain.deck.DeckZone
 import java.text.SimpleDateFormat
@@ -84,22 +106,52 @@ fun HomeScreen(
     val clipboardManager = LocalClipboardManager.current
 
     val cardCount by viewModel.cardCount.collectAsStateWithLifecycle()
+    val syncProgress by viewModel.syncProgress.collectAsStateWithLifecycle()
     val deckNameInput by viewModel.deckNameInput.collectAsStateWithLifecycle()
     val deckParseResult by viewModel.deckParseResult.collectAsStateWithLifecycle()
     val selectedCommanderName by viewModel.selectedCommanderName.collectAsStateWithLifecycle()
     val savedDecks by viewModel.savedDecks.collectAsStateWithLifecycle()
+    val backupFolderInfo by viewModel.backupFolderInfo.collectAsStateWithLifecycle()
+    val deckBackupStatus by viewModel.deckBackupStatus.collectAsStateWithLifecycle()
+    val isSyncingBackupFolder by viewModel.isSyncingBackupFolder.collectAsStateWithLifecycle()
     val selectedOpponentDeckId by viewModel.selectedOpponentDeckId.collectAsStateWithLifecycle()
     val savedMatches by viewModel.savedMatches.collectAsStateWithLifecycle()
     val localFriendCode by viewModel.localFriendCode.collectAsStateWithLifecycle()
+    val localPlayerDisplayName by viewModel.localPlayerDisplayName.collectAsStateWithLifecycle()
+    val appSettings by viewModel.appSettings.collectAsStateWithLifecycle()
     val incomingInvite by viewModel.incomingInvite.collectAsStateWithLifecycle()
 
-    var soloFormatIndex by rememberSaveable { mutableIntStateOf(0) } // 0 = 40 Life EDH, 1 = 20 Life 60-Card
-    var copiedFriendCode by remember { mutableStateOf(false) }
+    val backupFolderLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { treeUri ->
+        if (treeUri != null) {
+            viewModel.linkAndSyncBackupFolder(treeUri)
+        }
+    }
 
+    var soloFormatIndex by rememberSaveable {
+        mutableIntStateOf(if (appSettings.defaultStartingLife == 20) 1 else 0)
+    }
+    var soloPodSizeIndex by rememberSaveable {
+        mutableIntStateOf((appSettings.defaultSoloPodSize - 2).coerceIn(0, 2))
+    }
+
+    LaunchedEffect(appSettings.defaultStartingLife) {
+        soloFormatIndex = if (appSettings.defaultStartingLife == 20) 1 else 0
+    }
+    LaunchedEffect(appSettings.defaultSoloPodSize) {
+        soloPodSizeIndex = (appSettings.defaultSoloPodSize - 2).coerceIn(0, 2)
+    }
+
+    var showSettingsDialog by remember { mutableStateOf(false) }
     var showCommanderPickerDialog by remember { mutableStateOf(false) }
     var showDecklistPreviewDialog by remember { mutableStateOf(false) }
     var showSavedDecksPopup by remember { mutableStateOf(false) }
+    var deckBoxSortName by rememberSaveable { mutableStateOf(DeckBoxSortOption.RECENTLY_UPDATED.name) }
+    var deckBoxFilterName by rememberSaveable { mutableStateOf(DeckBoxFilterOption.ALL.name) }
     var deckPendingDeletion by remember { mutableStateOf<SavedDeck?>(null) }
+    var deckPendingRename by remember { mutableStateOf<SavedDeck?>(null) }
+    var deckPendingCoverChange by remember { mutableStateOf<SavedDeck?>(null) }
 
     val savedGoldfishMatch = remember(savedMatches) {
         savedMatches.firstOrNull { !it.isMultiplayerMatch }
@@ -148,36 +200,15 @@ fun HomeScreen(
                     }
                 },
                 actions = {
-                    Row(
-                        modifier = Modifier.padding(end = 12.dp),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                    IconButton(
+                        onClick = { showSettingsDialog = true },
+                        modifier = Modifier.padding(end = 6.dp)
                     ) {
-                        ArenaStatusPill(
-                            text = if (copiedFriendCode) "Copied!" else localFriendCode.ifEmpty { "..." },
-                            color = MaterialTheme.colorScheme.secondary,
-                            icon = ArenaIcons.Copy,
-                            monospace = true,
-                            onClick = {
-                                if (localFriendCode.isNotEmpty()) {
-                                    clipboardManager.setText(AnnotatedString(localFriendCode))
-                                    copiedFriendCode = true
-                                }
-                            }
-                        )
-                        ArenaStatusPill(
-                            text = if (cardCount > 0) {
-                                "${String.format(Locale.US, "%,d", cardCount)} DB"
-                            } else {
-                                "Sync DB"
-                            },
-                            color = if (cardCount > 0) {
-                                MaterialTheme.colorScheme.tertiary
-                            } else {
-                                MaterialTheme.colorScheme.primary
-                            },
-                            icon = ArenaIcons.Database,
-                            onClick = { viewModel.navigateTo(AppDestination.ORACLE_TOOLS) }
+                        Icon(
+                            imageVector = ArenaIcons.Settings,
+                            contentDescription = "Settings",
+                            tint = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.size(22.dp)
                         )
                     }
                 },
@@ -255,18 +286,28 @@ fun HomeScreen(
 
             // 1. Active Deck Spotlight & Launch Hero Card
             val parseResult = deckParseResult
+            val activeSavedDeck = remember(savedDecks, deckNameInput) {
+                savedDecks.firstOrNull { deckNameInput.equals(it.name, ignoreCase = true) }
+            }
             HeroPlayAndDeckCard(
                 deckNameInput = deckNameInput,
                 parseResult = parseResult,
                 selectedCommanderName = selectedCommanderName,
+                customCoverImageUri = activeSavedDeck?.coverCardImageUri,
                 savedDecksCount = savedDecks.size,
                 soloFormatIndex = soloFormatIndex,
                 onSelectSoloFormat = { soloFormatIndex = it },
+                soloPodSizeIndex = soloPodSizeIndex,
+                onSelectSoloPodSize = { soloPodSizeIndex = it },
                 opponentDeckName = savedDecks.firstOrNull { it.deckId == selectedOpponentDeckId }?.name,
                 savedGoldfishMatch = savedGoldfishMatch,
                 onStartSoloMatch = {
                     val startingLife = if (soloFormatIndex == 0) 40 else 20
-                    viewModel.startNewGoldfishMatch(startingLife = startingLife)
+                    val playerCount = soloPodSizeIndex + 2
+                    viewModel.startNewGoldfishMatch(
+                        startingLife = startingLife,
+                        playerCount = playerCount
+                    )
                 },
                 onResumeSoloMatch = {
                     savedGoldfishMatch?.let { viewModel.resumeMatch(it.matchId) }
@@ -278,20 +319,121 @@ fun HomeScreen(
                 onOpenSavedDecksPopup = { showSavedDecksPopup = true }
             )
 
-            // 2. Saved Decks Selector Card (Lists only Equipped / Opponent Decks inline + Popup for All Saved Decks)
-            val equippedSavedDecks = remember(savedDecks, deckNameInput, selectedOpponentDeckId) {
-                savedDecks.filter { saved ->
-                    deckNameInput.equals(saved.name, ignoreCase = true) ||
-                        selectedOpponentDeckId == saved.deckId
+            // 2. Saved Decks Arena Deck Box Grid (All Decks + Sort / Filter Dropdowns)
+            val deckBoxSort = remember(deckBoxSortName) {
+                DeckBoxSortOption.entries.firstOrNull { it.name == deckBoxSortName }
+                    ?: DeckBoxSortOption.RECENTLY_UPDATED
+            }
+            val deckBoxFilter = remember(deckBoxFilterName) {
+                DeckBoxFilterOption.entries.firstOrNull { it.name == deckBoxFilterName }
+                    ?: DeckBoxFilterOption.ALL
+            }
+            val visibleSavedDecks = remember(
+                savedDecks,
+                deckNameInput,
+                selectedOpponentDeckId,
+                deckBoxSort,
+                deckBoxFilter
+            ) {
+                val filtered = savedDecks.filter { saved ->
+                    when (deckBoxFilter) {
+                        DeckBoxFilterOption.ALL -> true
+                        DeckBoxFilterOption.EQUIPPED_ONLY -> {
+                            deckNameInput.equals(saved.name, ignoreCase = true) ||
+                                selectedOpponentDeckId == saved.deckId
+                        }
+                        DeckBoxFilterOption.COMMANDER -> {
+                            !saved.commanderName.isNullOrBlank() || saved.cardCount >= 99
+                        }
+                        DeckBoxFilterOption.NON_COMMANDER -> {
+                            saved.commanderName.isNullOrBlank() && saved.cardCount < 99
+                        }
+                        DeckBoxFilterOption.COLOR_W -> saved.colorIdentity.any { it.equals("W", ignoreCase = true) }
+                        DeckBoxFilterOption.COLOR_U -> saved.colorIdentity.any { it.equals("U", ignoreCase = true) }
+                        DeckBoxFilterOption.COLOR_B -> saved.colorIdentity.any { it.equals("B", ignoreCase = true) }
+                        DeckBoxFilterOption.COLOR_R -> saved.colorIdentity.any { it.equals("R", ignoreCase = true) }
+                        DeckBoxFilterOption.COLOR_G -> saved.colorIdentity.any { it.equals("G", ignoreCase = true) }
+                        DeckBoxFilterOption.COLOR_MULTICOLOR -> {
+                            saved.colorIdentity.distinctBy { it.uppercase() }.size >= 2
+                        }
+                        DeckBoxFilterOption.COLOR_COLORLESS -> {
+                            saved.colorIdentity.isEmpty() ||
+                                saved.colorIdentity.all { it.equals("C", ignoreCase = true) }
+                        }
+                    }
+                }
+                // Always pin the equipped player deck (and assigned opponent deck) on top regardless of sort order
+                val equippedFirstComparator = compareBy<SavedDeck> { saved ->
+                    when {
+                        deckNameInput.equals(saved.name, ignoreCase = true) -> 0
+                        selectedOpponentDeckId == saved.deckId -> 1
+                        else -> 2
+                    }
+                }
+                when (deckBoxSort) {
+                    DeckBoxSortOption.RECENTLY_UPDATED -> filtered.sortedWith(
+                        equippedFirstComparator
+                            .thenByDescending { it.lastUpdatedTimestamp }
+                            .thenBy { it.name.lowercase() }
+                    )
+                    DeckBoxSortOption.NAME_ASC -> filtered.sortedWith(
+                        equippedFirstComparator
+                            .thenBy { it.name.lowercase() }
+                    )
+                    DeckBoxSortOption.NAME_DESC -> filtered.sortedWith(
+                        equippedFirstComparator
+                            .thenByDescending { it.name.lowercase() }
+                    )
+                    DeckBoxSortOption.CARD_COUNT_DESC -> filtered.sortedWith(
+                        equippedFirstComparator
+                            .thenByDescending { it.cardCount }
+                            .thenBy { it.name.lowercase() }
+                    )
+                    DeckBoxSortOption.AVG_CMC_ASC -> filtered.sortedWith(
+                        equippedFirstComparator
+                            .thenBy { if (it.averageCmc > 0f) 0 else 1 }
+                            .thenBy { it.averageCmc }
+                            .thenBy { it.name.lowercase() }
+                    )
                 }
             }
+            var filterMenuExpanded by remember { mutableStateOf(false) }
+            var sortMenuExpanded by remember { mutableStateOf(false) }
 
             ArenaSectionCard {
                 ArenaSectionHeader(
                     title = "Saved Decks (${savedDecks.size})",
-                    subtitle = "Showing equipped & opponent decks • Use selector below to browse all",
+                    subtitle = if (deckBoxFilter == DeckBoxFilterOption.ALL) {
+                        "Showing all ${visibleSavedDecks.size} deck boxes • Tap a box to equip"
+                    } else {
+                        "Showing ${visibleSavedDecks.size} of ${savedDecks.size} • ${deckBoxFilter.label}"
+                    },
                     icon = ArenaIcons.Folder,
-                    accentColor = MaterialTheme.colorScheme.secondary
+                    accentColor = MaterialTheme.colorScheme.secondary,
+                    trailing = if (savedDecks.isNotEmpty()) {
+                        {
+                            OutlinedButton(
+                                onClick = { showSavedDecksPopup = true },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                modifier = Modifier.height(30.dp),
+                                shape = RoundedCornerShape(9.dp)
+                            ) {
+                                Icon(
+                                    imageVector = ArenaIcons.Search,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(13.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    text = "List",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                    } else {
+                        null
+                    }
                 )
 
                 if (savedDecks.isEmpty()) {
@@ -300,14 +442,300 @@ fun HomeScreen(
                         color = MaterialTheme.colorScheme.surfaceContainer,
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text(
-                            text = "No saved decks yet. Open the Deck Builder tab in Cards & DB to build or import a deck from a file, clipboard, or URL.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(14.dp)
-                        )
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Text(
+                                text = "No saved decks yet. Open the Deck Builder tab in Cards & DB to build or import a deck, or restore backups from ${backupFolderInfo.displayPath}.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            OutlinedButton(
+                                onClick = { backupFolderLauncher.launch(backupFolderInfo.treeUri) },
+                                enabled = !isSyncingBackupFolder,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(36.dp),
+                                shape = RoundedCornerShape(10.dp)
+                            ) {
+                                Icon(
+                                    imageVector = ArenaIcons.Folder,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = if (isSyncingBackupFolder) "Restoring..." else "Restore Decks from Folder",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                            if (!deckBackupStatus.isNullOrBlank()) {
+                                Text(
+                                    text = deckBackupStatus.orEmpty(),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.secondary
+                                )
+                            }
+                        }
                     }
                 } else {
+                    // Filter & Sort Dropdown Bar
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        // Filter Dropdown
+                        val isFilterActive = deckBoxFilter != DeckBoxFilterOption.ALL
+                        Box(modifier = Modifier.weight(1f)) {
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (isFilterActive) {
+                                    MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f)
+                                } else {
+                                    MaterialTheme.colorScheme.surfaceContainer
+                                },
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (isFilterActive) {
+                                        MaterialTheme.colorScheme.secondary.copy(alpha = 0.7f)
+                                    } else {
+                                        MaterialTheme.colorScheme.outlineVariant
+                                    }
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(34.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable { filterMenuExpanded = true }
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .padding(horizontal = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    if (deckBoxFilter.colorSymbol != null) {
+                                        ManaSymbolPip(symbol = deckBoxFilter.colorSymbol, size = 15.dp)
+                                    } else {
+                                        Icon(
+                                            imageVector = ArenaIcons.Filter,
+                                            contentDescription = null,
+                                            tint = if (isFilterActive) {
+                                                MaterialTheme.colorScheme.secondary
+                                            } else {
+                                                MaterialTheme.colorScheme.onSurfaceVariant
+                                            },
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                    }
+                                    Text(
+                                        text = deckBoxFilter.label,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = if (isFilterActive) {
+                                            MaterialTheme.colorScheme.onSecondaryContainer
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurface
+                                        },
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Icon(
+                                        imageVector = ArenaIcons.ChevronDown,
+                                        contentDescription = "Filter decks",
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                }
+                            }
+
+                            DropdownMenu(
+                                expanded = filterMenuExpanded,
+                                onDismissRequest = { filterMenuExpanded = false }
+                            ) {
+                                listOf(
+                                    DeckBoxFilterOption.ALL,
+                                    DeckBoxFilterOption.EQUIPPED_ONLY,
+                                    DeckBoxFilterOption.COMMANDER,
+                                    DeckBoxFilterOption.NON_COMMANDER
+                                ).forEach { option ->
+                                    val selected = option == deckBoxFilter
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                text = option.label,
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                                                color = if (selected) {
+                                                    MaterialTheme.colorScheme.primary
+                                                } else {
+                                                    MaterialTheme.colorScheme.onSurface
+                                                }
+                                            )
+                                        },
+                                        trailingIcon = if (selected) {
+                                            {
+                                                Icon(
+                                                    imageVector = ArenaIcons.Check,
+                                                    contentDescription = null,
+                                                    tint = MaterialTheme.colorScheme.primary,
+                                                    modifier = Modifier.size(16.dp)
+                                                )
+                                            }
+                                        } else {
+                                            null
+                                        },
+                                        onClick = {
+                                            deckBoxFilterName = option.name
+                                            filterMenuExpanded = false
+                                        }
+                                    )
+                                }
+                                HorizontalDivider()
+                                listOf(
+                                    DeckBoxFilterOption.COLOR_W,
+                                    DeckBoxFilterOption.COLOR_U,
+                                    DeckBoxFilterOption.COLOR_B,
+                                    DeckBoxFilterOption.COLOR_R,
+                                    DeckBoxFilterOption.COLOR_G,
+                                    DeckBoxFilterOption.COLOR_MULTICOLOR,
+                                    DeckBoxFilterOption.COLOR_COLORLESS
+                                ).forEach { option ->
+                                    val selected = option == deckBoxFilter
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                text = option.label,
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                                                color = if (selected) {
+                                                    MaterialTheme.colorScheme.primary
+                                                } else {
+                                                    MaterialTheme.colorScheme.onSurface
+                                                }
+                                            )
+                                        },
+                                        leadingIcon = if (option.colorSymbol != null) {
+                                            { ManaSymbolPip(symbol = option.colorSymbol, size = 18.dp) }
+                                        } else {
+                                            {
+                                                Icon(
+                                                    imageVector = ArenaIcons.Sparkles,
+                                                    contentDescription = null,
+                                                    tint = MaterialTheme.colorScheme.primary,
+                                                    modifier = Modifier.size(16.dp)
+                                                )
+                                            }
+                                        },
+                                        trailingIcon = if (selected) {
+                                            {
+                                                Icon(
+                                                    imageVector = ArenaIcons.Check,
+                                                    contentDescription = null,
+                                                    tint = MaterialTheme.colorScheme.primary,
+                                                    modifier = Modifier.size(16.dp)
+                                                )
+                                            }
+                                        } else {
+                                            null
+                                        },
+                                        onClick = {
+                                            deckBoxFilterName = option.name
+                                            filterMenuExpanded = false
+                                        }
+                                    )
+                                }
+                            }
+                        }
+
+                        // Sort Dropdown
+                        Box(modifier = Modifier.weight(1f)) {
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = MaterialTheme.colorScheme.surfaceContainer,
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(34.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable { sortMenuExpanded = true }
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .padding(horizontal = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                ) {
+                                    Text(
+                                        text = "Sort:",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    Text(
+                                        text = deckBoxSort.label,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Icon(
+                                        imageVector = ArenaIcons.ChevronDown,
+                                        contentDescription = "Sort decks",
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                }
+                            }
+
+                            DropdownMenu(
+                                expanded = sortMenuExpanded,
+                                onDismissRequest = { sortMenuExpanded = false }
+                            ) {
+                                DeckBoxSortOption.entries.forEach { option ->
+                                    val selected = option == deckBoxSort
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                text = option.label,
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                                                color = if (selected) {
+                                                    MaterialTheme.colorScheme.primary
+                                                } else {
+                                                    MaterialTheme.colorScheme.onSurface
+                                                }
+                                            )
+                                        },
+                                        trailingIcon = if (selected) {
+                                            {
+                                                Icon(
+                                                    imageVector = ArenaIcons.Check,
+                                                    contentDescription = null,
+                                                    tint = MaterialTheme.colorScheme.primary,
+                                                    modifier = Modifier.size(16.dp)
+                                                )
+                                            }
+                                        } else {
+                                            null
+                                        },
+                                        onClick = {
+                                            deckBoxSortName = option.name
+                                            sortMenuExpanded = false
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
+
                     if (selectedOpponentDeckId != null) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -317,7 +745,7 @@ fun HomeScreen(
                             TextButton(
                                 onClick = { viewModel.selectOpponentDeckId(null) },
                                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                                modifier = Modifier.height(28.dp)
+                                modifier = Modifier.height(26.dp)
                             ) {
                                 Text(
                                     text = "Reset Opponent Deck",
@@ -327,58 +755,73 @@ fun HomeScreen(
                         }
                     }
 
-                    if (equippedSavedDecks.isEmpty()) {
+                    if (visibleSavedDecks.isEmpty()) {
                         Surface(
                             shape = RoundedCornerShape(12.dp),
                             color = MaterialTheme.colorScheme.surfaceContainer,
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            Text(
-                                text = "No saved deck is currently equipped for you or your opponent. Use the deck selector below to equip one.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.padding(14.dp)
-                            )
-                        }
-                    } else {
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            equippedSavedDecks.forEach { saved ->
-                                val isActivePlayerDeck = deckNameInput.equals(saved.name, ignoreCase = true)
-                                SavedDeckRow(
-                                    deck = saved,
-                                    isActivePlayerDeck = isActivePlayerDeck,
-                                    isSelectedAsOpponent = selectedOpponentDeckId == saved.deckId,
-                                    onLoadForPlayer = { viewModel.loadSavedDeck(saved) },
-                                    onEditDeck = { viewModel.openDeckBuilderWithSavedDeck(saved) },
-                                    onToggleOpponentDeck = {
-                                        viewModel.selectOpponentDeckId(
-                                            if (selectedOpponentDeckId == saved.deckId) null else saved.deckId
-                                        )
-                                    },
-                                    onDelete = { deckPendingDeletion = saved }
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(14.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = "No saved decks match \"${deckBoxFilter.label}\".",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    textAlign = TextAlign.Center
                                 )
+                                OutlinedButton(
+                                    onClick = { deckBoxFilterName = DeckBoxFilterOption.ALL.name },
+                                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
+                                    modifier = Modifier.height(32.dp),
+                                    shape = RoundedCornerShape(9.dp)
+                                ) {
+                                    Text(
+                                        text = "Show All Decks",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
                             }
                         }
-                    }
-
-                    OutlinedButton(
-                        onClick = { showSavedDecksPopup = true },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(38.dp),
-                        shape = RoundedCornerShape(12.dp)
-                    ) {
-                        Icon(
-                            imageVector = ArenaIcons.Folder,
-                            contentDescription = null,
-                            modifier = Modifier.size(15.dp)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            text = "Browse All Saved Decks (${savedDecks.size})",
-                            style = MaterialTheme.typography.labelLarge,
-                            fontWeight = FontWeight.Bold
-                        )
+                    } else {
+                        // Arena-Style 2-Column Deck Box Grid (All matching saved decks)
+                        val rows = visibleSavedDecks.chunked(2)
+                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            rows.forEach { rowDecks ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    rowDecks.forEach { saved ->
+                                        val isActivePlayerDeck = deckNameInput.equals(saved.name, ignoreCase = true)
+                                        ArenaDeckBoxCard(
+                                            deck = saved,
+                                            isActivePlayerDeck = isActivePlayerDeck,
+                                            isSelectedAsOpponent = selectedOpponentDeckId == saved.deckId,
+                                            onLoadForPlayer = { viewModel.loadSavedDeck(saved) },
+                                            onEditDeck = { viewModel.openDeckBuilderWithSavedDeck(saved) },
+                                            onToggleOpponentDeck = {
+                                                viewModel.selectOpponentDeckId(
+                                                    if (selectedOpponentDeckId == saved.deckId) null else saved.deckId
+                                                )
+                                            },
+                                            onRename = { deckPendingRename = saved },
+                                            onChangeCoverCard = { deckPendingCoverChange = saved },
+                                            onDelete = { deckPendingDeletion = saved },
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                    }
+                                    if (rowDecks.size == 1) {
+                                        Spacer(modifier = Modifier.weight(1f))
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -410,6 +853,36 @@ fun HomeScreen(
         )
     }
 
+    if (showSettingsDialog) {
+        AppSettingsDialog(
+            appSettings = appSettings,
+            onUpdateSettings = viewModel::updateAppSettings,
+            displayName = localPlayerDisplayName,
+            onDisplayNameChange = viewModel::onLocalPlayerDisplayNameChange,
+            friendCode = localFriendCode,
+            onCopyFriendCode = {
+                if (localFriendCode.isNotEmpty()) {
+                    clipboardManager.setText(AnnotatedString(localFriendCode))
+                }
+            },
+            cardCount = cardCount,
+            syncProgress = syncProgress,
+            onStartOracleSync = viewModel::startOracleSync,
+            onOpenOracleTools = {
+                showSettingsDialog = false
+                viewModel.navigateTo(AppDestination.ORACLE_TOOLS)
+            },
+            backupFolderInfo = backupFolderInfo,
+            backupStatusMessage = deckBackupStatus,
+            isSyncingBackup = isSyncingBackupFolder,
+            onPickBackupFolder = { backupFolderLauncher.launch(backupFolderInfo.treeUri) },
+            onRestoreFromLinkedFolder = viewModel::restoreDecksFromLinkedFolder,
+            onClearBackupStatus = viewModel::clearDeckBackupStatus,
+            onClearImageCache = viewModel::clearCardImageCache,
+            onDismiss = { showSettingsDialog = false }
+        )
+    }
+
     if (showSavedDecksPopup) {
         SavedDecksPopupModal(
             savedDecks = savedDecks,
@@ -428,12 +901,39 @@ fun HomeScreen(
                 )
             },
             onResetOpponentDeck = { viewModel.selectOpponentDeckId(null) },
+            onRenameDeck = { saved -> deckPendingRename = saved },
+            onChangeCoverCard = { saved -> deckPendingCoverChange = saved },
             onDeleteDeck = { saved -> deckPendingDeletion = saved },
-            onBuildOrImportNew = {
-                showSavedDecksPopup = false
-                viewModel.openDeckBuilderWithActiveDeck()
-            },
             onDismiss = { showSavedDecksPopup = false }
+        )
+    }
+
+    val pendingRenameDeck = deckPendingRename
+    if (pendingRenameDeck != null) {
+        RenameSavedDeckDialog(
+            deck = pendingRenameDeck,
+            existingDeckNames = savedDecks
+                .filter { it.deckId != pendingRenameDeck.deckId }
+                .map { it.name },
+            onConfirmRename = { newName ->
+                viewModel.renameSavedDeck(pendingRenameDeck.deckId, newName)
+                deckPendingRename = null
+            },
+            onDismiss = { deckPendingRename = null }
+        )
+    }
+
+    val pendingCoverDeck = deckPendingCoverChange
+    if (pendingCoverDeck != null) {
+        ChangeDeckCoverCardDialog(
+            deck = pendingCoverDeck,
+            onLoadDeckCards = viewModel::loadCoverCardOptionsForDeck,
+            onSearchDbCards = viewModel::searchCoverCardOptionsInDb,
+            onSelectCoverCard = { cardName, imageUri ->
+                viewModel.updateSavedDeckCoverCard(pendingCoverDeck.deckId, cardName, imageUri)
+                deckPendingCoverChange = null
+            },
+            onDismiss = { deckPendingCoverChange = null }
         )
     }
 
@@ -490,9 +990,12 @@ private fun HeroPlayAndDeckCard(
     deckNameInput: String,
     parseResult: DeckParseResult?,
     selectedCommanderName: String?,
+    customCoverImageUri: String?,
     savedDecksCount: Int,
     soloFormatIndex: Int,
     onSelectSoloFormat: (Int) -> Unit,
+    soloPodSizeIndex: Int,
+    onSelectSoloPodSize: (Int) -> Unit,
     opponentDeckName: String?,
     savedGoldfishMatch: MatchSummary?,
     onStartSoloMatch: () -> Unit,
@@ -644,6 +1147,7 @@ private fun HeroPlayAndDeckCard(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     // Card Art Thumbnail
+                    val spotlightArtUri = customCoverImageUri ?: spotlightCard?.imageUriNormal
                     Box(
                         modifier = Modifier
                             .width(66.dp)
@@ -653,10 +1157,10 @@ private fun HeroPlayAndDeckCard(
                             .clickable { onViewDecklist() },
                         contentAlignment = Alignment.Center
                     ) {
-                        if (spotlightCard?.imageUriNormal != null) {
+                        if (spotlightArtUri != null) {
                             AsyncImage(
-                                model = spotlightCard.imageUriNormal,
-                                contentDescription = spotlightCard.name,
+                                model = spotlightArtUri,
+                                contentDescription = spotlightCard?.name ?: activeDeckTitle,
                                 contentScale = ContentScale.Crop,
                                 modifier = Modifier.fillMaxSize()
                             )
@@ -824,14 +1328,27 @@ private fun HeroPlayAndDeckCard(
                 onSelect = onSelectSoloFormat
             )
 
-            if (opponentDeckName != null) {
-                Text(
-                    text = "Solo Goldfish Opponent Deck: $opponentDeckName",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.secondary,
-                    fontWeight = FontWeight.SemiBold
-                )
-            }
+            // Solo Goldfish Pod Size Selector (1v1, 3P Pod, 4P Pod)
+            ArenaSegmentedSelector(
+                options = listOf("1v1 (2P)", "3P Pod", "4P Pod"),
+                selectedIndex = soloPodSizeIndex,
+                onSelect = onSelectSoloPodSize
+            )
+
+            Text(
+                text = if (opponentDeckName != null) {
+                    "Solo Opponent Deck: $opponentDeckName"
+                } else {
+                    "Solo Opponent Deck: Random (from saved decks)"
+                },
+                style = MaterialTheme.typography.labelSmall,
+                color = if (opponentDeckName != null) {
+                    MaterialTheme.colorScheme.secondary
+                } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                },
+                fontWeight = if (opponentDeckName != null) FontWeight.SemiBold else FontWeight.Normal
+            )
 
             // Primary Launch Actions: Test Deck + Resume Saved Goldfish Test
             Row(
@@ -983,6 +1500,438 @@ private fun DecklistSummaryModal(
 }
 
 @Composable
+private fun SavedDeckOptionsGearButton(
+    onRename: () -> Unit,
+    onChangeCoverCard: () -> Unit,
+    onDelete: () -> Unit,
+    buttonSize: androidx.compose.ui.unit.Dp = 30.dp,
+    iconSize: androidx.compose.ui.unit.Dp = 16.dp
+) {
+    var menuExpanded by remember { mutableStateOf(false) }
+
+    Box {
+        IconButton(
+            onClick = { menuExpanded = true },
+            modifier = Modifier.size(buttonSize)
+        ) {
+            Icon(
+                imageVector = ArenaIcons.Settings,
+                contentDescription = "Deck options",
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(iconSize)
+            )
+        }
+
+        DropdownMenu(
+            expanded = menuExpanded,
+            onDismissRequest = { menuExpanded = false }
+        ) {
+            DropdownMenuItem(
+                text = { Text("Rename Deck", style = MaterialTheme.typography.bodyMedium) },
+                leadingIcon = {
+                    Icon(
+                        imageVector = ArenaIcons.Edit,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                },
+                onClick = {
+                    menuExpanded = false
+                    onRename()
+                }
+            )
+            DropdownMenuItem(
+                text = { Text("Change Cover Card", style = MaterialTheme.typography.bodyMedium) },
+                leadingIcon = {
+                    Icon(
+                        imageVector = ArenaIcons.Image,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                },
+                onClick = {
+                    menuExpanded = false
+                    onChangeCoverCard()
+                }
+            )
+            HorizontalDivider()
+            DropdownMenuItem(
+                text = {
+                    Text(
+                        text = "Delete Deck",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                },
+                leadingIcon = {
+                    Icon(
+                        imageVector = ArenaIcons.Trash,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.size(16.dp)
+                    )
+                },
+                onClick = {
+                    menuExpanded = false
+                    onDelete()
+                }
+            )
+        }
+    }
+}
+
+@Composable
+private fun ArenaDeckBoxCard(
+    deck: SavedDeck,
+    isActivePlayerDeck: Boolean,
+    isSelectedAsOpponent: Boolean,
+    onLoadForPlayer: () -> Unit,
+    onEditDeck: () -> Unit,
+    onToggleOpponentDeck: () -> Unit,
+    onRename: () -> Unit,
+    onChangeCoverCard: () -> Unit,
+    onDelete: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val accentBorder = when {
+        isActivePlayerDeck -> MaterialTheme.colorScheme.primary
+        isSelectedAsOpponent -> MaterialTheme.colorScheme.secondary
+        else -> MaterialTheme.colorScheme.outlineVariant
+    }
+    val lidTopColor = when {
+        isActivePlayerDeck -> Color(0xFF2B3446)
+        isSelectedAsOpponent -> Color(0xFF1A3142)
+        else -> Color(0xFF1F2736)
+    }
+    val lidBottomColor = Color(0xFF121826)
+
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = Color(0xFF0E1420),
+        border = BorderStroke(
+            width = if (isActivePlayerDeck || isSelectedAsOpponent) 1.6.dp else 1.dp,
+            color = accentBorder.copy(alpha = if (isActivePlayerDeck || isSelectedAsOpponent) 0.85f else 0.7f)
+        ),
+        shadowElevation = if (isActivePlayerDeck) 8.dp else 4.dp,
+        modifier = modifier
+            .clip(RoundedCornerShape(14.dp))
+            .clickable { onLoadForPlayer() }
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            // 1. Sculpted MTG Arena Deck Box Top Lid with Centered Thumb-Notch Cutout
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(16.dp)
+                    .background(
+                        Brush.verticalGradient(
+                            colors = listOf(lidTopColor, lidBottomColor)
+                        )
+                    )
+            ) {
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    val w = size.width
+                    val h = size.height
+                    // Subtle metallic highlight along lid top
+                    drawLine(
+                        color = accentBorder.copy(alpha = 0.45f),
+                        start = Offset(0f, 1.dp.toPx()),
+                        end = Offset(w, 1.dp.toPx()),
+                        strokeWidth = 1.dp.toPx()
+                    )
+                    // Lid seam line with Arena-style center trapezoidal/curved thumb notch
+                    val notchHalfW = 18.dp.toPx()
+                    val notchDepth = 7.dp.toPx()
+                    val cx = w * 0.5f
+                    val seamPath = Path().apply {
+                        moveTo(0f, h - 1f)
+                        lineTo(cx - notchHalfW, h - 1f)
+                        lineTo(cx - notchHalfW * 0.65f, h - notchDepth)
+                        lineTo(cx + notchHalfW * 0.65f, h - notchDepth)
+                        lineTo(cx + notchHalfW, h - 1f)
+                        lineTo(w, h - 1f)
+                    }
+                    drawPath(
+                        path = seamPath,
+                        color = Color.Black.copy(alpha = 0.75f),
+                        style = androidx.compose.ui.graphics.drawscope.Stroke(width = 1.8.dp.toPx())
+                    )
+                    // Dark recess inside notch
+                    val notchFill = Path().apply {
+                        moveTo(cx - notchHalfW, h)
+                        lineTo(cx - notchHalfW * 0.65f, h - notchDepth)
+                        lineTo(cx + notchHalfW * 0.65f, h - notchDepth)
+                        lineTo(cx + notchHalfW, h)
+                        close()
+                    }
+                    drawPath(path = notchFill, color = Color(0xFF070B12))
+                }
+            }
+
+            // 2. Deck Box Front Face: Zoomed Card Artwork Window + Floating Nameplate
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(1.08f)
+                    .clip(RoundedCornerShape(0.dp))
+                    .background(
+                        Brush.verticalGradient(
+                            colors = listOf(Color(0xFF1A2334), Color(0xFF0B101A))
+                        )
+                    )
+            ) {
+                val coverUri = deck.effectiveCoverImageUri
+                if (!coverUri.isNullOrBlank()) {
+                    // Zoom directly into MTG card illustration window (~12%..54% vertical, 17%..83% horizontal)
+                    AsyncImage(
+                        model = coverUri,
+                        contentDescription = deck.coverCardName ?: deck.commanderName ?: deck.name,
+                        contentScale = ContentScale.Crop,
+                        alignment = BiasAlignment(0f, -0.92f),
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer {
+                                scaleX = 1.52f
+                                scaleY = 1.52f
+                            }
+                    )
+                } else {
+                    Icon(
+                        imageVector = ArenaIcons.Cards,
+                        contentDescription = null,
+                        tint = Color.White.copy(alpha = 0.14f),
+                        modifier = Modifier
+                            .size(54.dp)
+                            .align(Alignment.Center)
+                    )
+                }
+
+                // Top lid drop-shadow for 3D box depth
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(26.dp)
+                        .align(Alignment.TopCenter)
+                        .background(
+                            Brush.verticalGradient(
+                                colors = listOf(
+                                    Color.Black.copy(alpha = 0.68f),
+                                    Color.Transparent
+                                )
+                            )
+                        )
+                )
+
+                // Deep bottom scrim for razor-sharp nameplate readability
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .fillMaxHeight(0.62f)
+                        .align(Alignment.BottomCenter)
+                        .background(
+                            Brush.verticalGradient(
+                                colors = listOf(
+                                    Color.Transparent,
+                                    Color(0xAA080D17),
+                                    Color(0xF0080D17)
+                                )
+                            )
+                        )
+                )
+
+                // Top-Left Active Status Pill(s)
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    if (isActivePlayerDeck) {
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = MaterialTheme.colorScheme.primary.copy(alpha = 0.92f)
+                        ) {
+                            Text(
+                                text = "EQUIPPED",
+                                fontSize = 8.5.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                color = MaterialTheme.colorScheme.onPrimary,
+                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
+                    if (isSelectedAsOpponent) {
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = MaterialTheme.colorScheme.secondary.copy(alpha = 0.92f)
+                        ) {
+                            Text(
+                                text = "OPP",
+                                fontSize = 8.5.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                color = MaterialTheme.colorScheme.onSecondary,
+                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
+                }
+
+                // Top-Right Options Gear (Rename, Change Cover Card, Delete)
+                Surface(
+                    shape = CircleShape,
+                    color = Color(0xAA0B101B),
+                    border = BorderStroke(0.75.dp, Color.White.copy(alpha = 0.22f)),
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(6.dp)
+                ) {
+                    SavedDeckOptionsGearButton(
+                        onRename = onRename,
+                        onChangeCoverCard = onChangeCoverCard,
+                        onDelete = onDelete,
+                        buttonSize = 26.dp,
+                        iconSize = 14.dp
+                    )
+                }
+
+                // Bottom Centered Arena Nameplate: Mana Pips + Deck Name + Card Count
+                Column(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .padding(horizontal = 8.dp, vertical = 7.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(3.dp)
+                ) {
+                    if (deck.colorIdentity.isNotEmpty()) {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(3.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            deck.colorIdentity.forEach { sym ->
+                                ManaSymbolPip(symbol = sym, size = 15.dp)
+                            }
+                        }
+                    }
+
+                    Text(
+                        text = deck.name,
+                        style = MaterialTheme.typography.titleSmall.copy(
+                            shadow = Shadow(
+                                color = Color.Black.copy(alpha = 0.9f),
+                                offset = Offset(0f, 1.5f),
+                                blurRadius = 4f
+                            )
+                        ),
+                        fontWeight = FontWeight.ExtraBold,
+                        color = Color.White,
+                        textAlign = TextAlign.Center,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+
+                    Text(
+                        text = "${deck.cardCount} cards • ${deck.formatLabel}",
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = Color(0xFFCBD5E1),
+                        textAlign = TextAlign.Center,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+
+            // 3. Compact Action Tray at Base of Deck Box
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(Color(0xFF101726))
+                    .padding(horizontal = 6.dp, vertical = 5.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                if (!isActivePlayerDeck) {
+                    FilledTonalButton(
+                        onClick = onLoadForPlayer,
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(26.dp),
+                        shape = RoundedCornerShape(7.dp)
+                    ) {
+                        Text("Equip", fontSize = 10.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                    }
+                }
+                OutlinedButton(
+                    onClick = onEditDeck,
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(26.dp),
+                    shape = RoundedCornerShape(7.dp)
+                ) {
+                    Text("Edit", fontSize = 10.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                }
+                OutlinedButton(
+                    onClick = onToggleOpponentDeck,
+                    border = BorderStroke(
+                        1.dp,
+                        if (isSelectedAsOpponent) {
+                            MaterialTheme.colorScheme.secondary
+                        } else {
+                            MaterialTheme.colorScheme.outline
+                        }
+                    ),
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(26.dp),
+                    shape = RoundedCornerShape(7.dp)
+                ) {
+                    Text(
+                        text = if (isSelectedAsOpponent) "✓ Opp" else "Opp",
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (isSelectedAsOpponent) {
+                            MaterialTheme.colorScheme.secondary
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                        maxLines = 1
+                    )
+                }
+            }
+        }
+    }
+}
+
+private enum class DeckBoxSortOption(val label: String) {
+    RECENTLY_UPDATED("Recently Updated"),
+    NAME_ASC("Name (A–Z)"),
+    NAME_DESC("Name (Z–A)"),
+    CARD_COUNT_DESC("Most Cards"),
+    AVG_CMC_ASC("Lowest Avg Mana")
+}
+
+private enum class DeckBoxFilterOption(
+    val label: String,
+    val colorSymbol: String? = null
+) {
+    ALL("All Decks"),
+    EQUIPPED_ONLY("Equipped / Opp"),
+    COMMANDER("Commander (EDH)"),
+    NON_COMMANDER("60-Card / Other"),
+    COLOR_W("White", "W"),
+    COLOR_U("Blue", "U"),
+    COLOR_B("Black", "B"),
+    COLOR_R("Red", "R"),
+    COLOR_G("Green", "G"),
+    COLOR_MULTICOLOR("Multicolor (2+)"),
+    COLOR_COLORLESS("Colorless", "C")
+}
+
+@Composable
 internal fun SavedDeckCompactRow(
     deck: SavedDeck,
     isActivePlayerDeck: Boolean,
@@ -993,6 +1942,8 @@ internal fun SavedDeckCompactRow(
     onLoadForPlayer: () -> Unit,
     onEditDeck: () -> Unit,
     onToggleOpponentDeck: () -> Unit = {},
+    onRename: () -> Unit = {},
+    onChangeCoverCard: () -> Unit = {},
     onDelete: () -> Unit
 ) {
     Surface(
@@ -1015,29 +1966,34 @@ internal fun SavedDeckCompactRow(
             .clip(RoundedCornerShape(10.dp))
             .clickable { onLoadForPlayer() }
     ) {
-        Row(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 10.dp, vertical = 8.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
+                .padding(horizontal = 12.dp, vertical = 9.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(3.dp)
+            // Top Row: Full-width readable deck name + mana color pips
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
             ) {
+                Text(
+                    text = deck.name,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 8.dp)
+                )
+
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
                 ) {
-                    Text(
-                        text = deck.name,
-                        style = MaterialTheme.typography.bodyMedium,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false)
-                    )
                     if (deck.colorIdentity.isNotEmpty()) {
                         Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
                             deck.colorIdentity.forEach { sym ->
@@ -1058,74 +2014,79 @@ internal fun SavedDeckCompactRow(
                         )
                     }
                 }
+            }
+
+            // Bottom Row: Compact metadata on left + quick action buttons on right
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
                 Text(
                     text = "${deck.cardCount} cards • ${deck.formatLabel}" +
                         (deck.commanderName?.let { " • $it" } ?: ""),
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 8.dp)
                 )
-            }
 
-            Spacer(modifier = Modifier.width(8.dp))
-
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                if (!isActivePlayerDeck) {
-                    FilledTonalButton(
-                        onClick = onLoadForPlayer,
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-                        modifier = Modifier.height(28.dp)
-                    ) {
-                        Text(primaryActionLabel, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
-                    }
-                }
-                if (showEditButton) {
-                    OutlinedButton(
-                        onClick = onEditDeck,
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                        modifier = Modifier.height(28.dp)
-                    ) {
-                        Text("Edit", style = MaterialTheme.typography.labelSmall)
-                    }
-                }
-                if (showOpponentToggle) {
-                    OutlinedButton(
-                        onClick = onToggleOpponentDeck,
-                        border = BorderStroke(
-                            1.dp,
-                            if (isSelectedAsOpponent) {
-                                MaterialTheme.colorScheme.secondary
-                            } else {
-                                MaterialTheme.colorScheme.outline
-                            }
-                        ),
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                        modifier = Modifier.height(28.dp)
-                    ) {
-                        Text(
-                            text = if (isSelectedAsOpponent) "✓ Opp" else "Opp",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = if (isSelectedAsOpponent) {
-                                MaterialTheme.colorScheme.secondary
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
-                            }
-                        )
-                    }
-                }
-                IconButton(
-                    onClick = onDelete,
-                    modifier = Modifier.size(28.dp)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    Icon(
-                        imageVector = ArenaIcons.Trash,
-                        contentDescription = "Delete deck",
-                        tint = MaterialTheme.colorScheme.error.copy(alpha = 0.85f),
-                        modifier = Modifier.size(14.dp)
+                    if (!isActivePlayerDeck) {
+                        FilledTonalButton(
+                            onClick = onLoadForPlayer,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                            modifier = Modifier.height(28.dp)
+                        ) {
+                            Text(primaryActionLabel, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                    if (showEditButton) {
+                        OutlinedButton(
+                            onClick = onEditDeck,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                            modifier = Modifier.height(28.dp)
+                        ) {
+                            Text("Edit", style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
+                    if (showOpponentToggle) {
+                        OutlinedButton(
+                            onClick = onToggleOpponentDeck,
+                            border = BorderStroke(
+                                1.dp,
+                                if (isSelectedAsOpponent) {
+                                    MaterialTheme.colorScheme.secondary
+                                } else {
+                                    MaterialTheme.colorScheme.outline
+                                }
+                            ),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                            modifier = Modifier.height(28.dp)
+                        ) {
+                            Text(
+                                text = if (isSelectedAsOpponent) "✓ Opp" else "Opp",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (isSelectedAsOpponent) {
+                                    MaterialTheme.colorScheme.secondary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                }
+                            )
+                        }
+                    }
+                    SavedDeckOptionsGearButton(
+                        onRename = onRename,
+                        onChangeCoverCard = onChangeCoverCard,
+                        onDelete = onDelete,
+                        buttonSize = 28.dp,
+                        iconSize = 15.dp
                     )
                 }
             }
@@ -1144,6 +2105,8 @@ internal fun SavedDeckRow(
     onLoadForPlayer: () -> Unit,
     onEditDeck: () -> Unit,
     onToggleOpponentDeck: () -> Unit = {},
+    onRename: () -> Unit = {},
+    onChangeCoverCard: () -> Unit = {},
     onDelete: () -> Unit
 ) {
     Surface(
@@ -1179,10 +2142,11 @@ internal fun SavedDeckRow(
                     .background(MaterialTheme.colorScheme.surfaceContainerHighest),
                 contentAlignment = Alignment.Center
             ) {
-                if (deck.commanderImageUri != null) {
+                val coverArtUri = deck.effectiveCoverImageUri
+                if (coverArtUri != null) {
                     AsyncImage(
-                        model = deck.commanderImageUri,
-                        contentDescription = deck.commanderName ?: deck.name,
+                        model = coverArtUri,
+                        contentDescription = deck.coverCardName ?: deck.commanderName ?: deck.name,
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize()
                     )
@@ -1241,17 +2205,13 @@ internal fun SavedDeckRow(
                             overflow = TextOverflow.Ellipsis
                         )
                     }
-                    IconButton(
-                        onClick = onDelete,
-                        modifier = Modifier.size(30.dp)
-                    ) {
-                        Icon(
-                            imageVector = ArenaIcons.Trash,
-                            contentDescription = "Delete deck",
-                            tint = MaterialTheme.colorScheme.error.copy(alpha = 0.85f),
-                            modifier = Modifier.size(15.dp)
-                        )
-                    }
+                    SavedDeckOptionsGearButton(
+                        onRename = onRename,
+                        onChangeCoverCard = onChangeCoverCard,
+                        onDelete = onDelete,
+                        buttonSize = 30.dp,
+                        iconSize = 16.dp
+                    )
                 }
 
                 if (deck.colorIdentity.isNotEmpty() || deck.averageCmc > 0f) {
@@ -1343,6 +2303,8 @@ internal fun SavedDeckLargeCard(
     onLoadForPlayer: () -> Unit,
     onEditDeck: () -> Unit,
     onToggleOpponentDeck: () -> Unit = {},
+    onRename: () -> Unit = {},
+    onChangeCoverCard: () -> Unit = {},
     onDelete: () -> Unit
 ) {
     Surface(
@@ -1382,10 +2344,11 @@ internal fun SavedDeckLargeCard(
                         .background(MaterialTheme.colorScheme.surfaceContainerHighest),
                     contentAlignment = Alignment.Center
                 ) {
-                    if (deck.commanderImageUri != null) {
+                    val coverArtUri = deck.effectiveCoverImageUri
+                    if (coverArtUri != null) {
                         AsyncImage(
-                            model = deck.commanderImageUri,
-                            contentDescription = deck.commanderName ?: deck.name,
+                            model = coverArtUri,
+                            contentDescription = deck.coverCardName ?: deck.commanderName ?: deck.name,
                             contentScale = ContentScale.Crop,
                             modifier = Modifier.fillMaxSize()
                         )
@@ -1447,17 +2410,13 @@ internal fun SavedDeckLargeCard(
                             }
                         }
 
-                        IconButton(
-                            onClick = onDelete,
-                            modifier = Modifier.size(32.dp)
-                        ) {
-                            Icon(
-                                imageVector = ArenaIcons.Trash,
-                                contentDescription = "Delete deck",
-                                tint = MaterialTheme.colorScheme.error.copy(alpha = 0.85f),
-                                modifier = Modifier.size(16.dp)
-                            )
-                        }
+                        SavedDeckOptionsGearButton(
+                            onRename = onRename,
+                            onChangeCoverCard = onChangeCoverCard,
+                            onDelete = onDelete,
+                            buttonSize = 32.dp,
+                            iconSize = 17.dp
+                        )
                     }
 
                     if (!deck.commanderName.isNullOrBlank()) {
@@ -1615,22 +2574,30 @@ internal fun SavedDecksPopupModal(
     onEditDeck: (SavedDeck) -> Unit,
     onToggleOpponentDeck: (SavedDeck) -> Unit = {},
     onResetOpponentDeck: () -> Unit = {},
+    onRenameDeck: (SavedDeck) -> Unit = {},
+    onChangeCoverCard: (SavedDeck) -> Unit = {},
     onDeleteDeck: (SavedDeck) -> Unit,
-    onBuildOrImportNew: () -> Unit,
     onDismiss: () -> Unit
 ) {
     var searchQuery by remember { mutableStateOf("") }
     var viewModeIndex by rememberSaveable { mutableIntStateOf(1) } // 0 = Compact, 1 = Detailed, 2 = Large
 
-    val filteredDecks = remember(savedDecks, searchQuery) {
+    val filteredDecks = remember(savedDecks, searchQuery, activeDeckName, selectedOpponentDeckId, showOpponentControls) {
         val trimmed = searchQuery.trim()
-        if (trimmed.isEmpty()) {
+        val matched = if (trimmed.isEmpty()) {
             savedDecks
         } else {
             savedDecks.filter { deck ->
                 deck.name.contains(trimmed, ignoreCase = true) ||
                     (deck.commanderName?.contains(trimmed, ignoreCase = true) == true) ||
                     deck.formatLabel.contains(trimmed, ignoreCase = true)
+            }
+        }
+        matched.sortedBy { deck ->
+            when {
+                activeDeckName.equals(deck.name, ignoreCase = true) -> 0
+                showOpponentControls && selectedOpponentDeckId == deck.deckId -> 1
+                else -> 2
             }
         }
     }
@@ -1678,30 +2645,12 @@ internal fun SavedDecksPopupModal(
                         )
                     }
 
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                    Button(
+                        onClick = onDismiss,
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
+                        modifier = Modifier.height(34.dp)
                     ) {
-                        FilledTonalButton(
-                            onClick = onBuildOrImportNew,
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-                            modifier = Modifier.height(34.dp)
-                        ) {
-                            Icon(
-                                imageVector = ArenaIcons.Edit,
-                                contentDescription = null,
-                                modifier = Modifier.size(13.dp)
-                            )
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text("New / Import", style = MaterialTheme.typography.labelSmall)
-                        }
-                        Button(
-                            onClick = onDismiss,
-                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
-                            modifier = Modifier.height(34.dp)
-                        ) {
-                            Text("Done", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
-                        }
+                        Text("Done", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
                     }
                 }
 
@@ -1811,6 +2760,8 @@ internal fun SavedDecksPopupModal(
                                         onLoadForPlayer = { onLoadForPlayer(saved) },
                                         onEditDeck = { onEditDeck(saved) },
                                         onToggleOpponentDeck = { onToggleOpponentDeck(saved) },
+                                        onRename = { onRenameDeck(saved) },
+                                        onChangeCoverCard = { onChangeCoverCard(saved) },
                                         onDelete = { onDeleteDeck(saved) }
                                     )
                                 }
@@ -1825,6 +2776,8 @@ internal fun SavedDecksPopupModal(
                                         onLoadForPlayer = { onLoadForPlayer(saved) },
                                         onEditDeck = { onEditDeck(saved) },
                                         onToggleOpponentDeck = { onToggleOpponentDeck(saved) },
+                                        onRename = { onRenameDeck(saved) },
+                                        onChangeCoverCard = { onChangeCoverCard(saved) },
                                         onDelete = { onDeleteDeck(saved) }
                                     )
                                 }
@@ -1839,8 +2792,350 @@ internal fun SavedDecksPopupModal(
                                         onLoadForPlayer = { onLoadForPlayer(saved) },
                                         onEditDeck = { onEditDeck(saved) },
                                         onToggleOpponentDeck = { onToggleOpponentDeck(saved) },
+                                        onRename = { onRenameDeck(saved) },
+                                        onChangeCoverCard = { onChangeCoverCard(saved) },
                                         onDelete = { onDeleteDeck(saved) }
                                     )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun RenameSavedDeckDialog(
+    deck: SavedDeck,
+    existingDeckNames: List<String>,
+    onConfirmRename: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var nameInput by remember(deck.deckId, deck.name) { mutableStateOf(deck.name) }
+    val trimmed = nameInput.trim()
+    val isDuplicate = trimmed.isNotEmpty() && existingDeckNames.any { it.equals(trimmed, ignoreCase = true) }
+    val canSave = trimmed.isNotEmpty() && trimmed != deck.name && !isDuplicate
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(
+                text = "Rename Deck",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = nameInput,
+                    onValueChange = { nameInput = it },
+                    label = { Text("Deck Name") },
+                    singleLine = true,
+                    isError = isDuplicate,
+                    supportingText = if (isDuplicate) {
+                        { Text("Another saved deck already uses this name.") }
+                    } else {
+                        null
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onConfirmRename(trimmed) },
+                enabled = canSave
+            ) {
+                Text("Save Name", fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel")
+            }
+        }
+    )
+}
+
+@Composable
+internal fun ChangeDeckCoverCardDialog(
+    deck: SavedDeck,
+    onLoadDeckCards: suspend (SavedDeck) -> List<CoverCardOption>,
+    onSearchDbCards: suspend (String) -> List<CoverCardOption>,
+    onSelectCoverCard: (cardName: String?, imageUri: String?) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var sourceTabIndex by rememberSaveable(deck.deckId) { mutableIntStateOf(0) } // 0 = In Deck, 1 = All Cards DB
+    var searchQuery by remember(deck.deckId) { mutableStateOf("") }
+    var deckOptions by remember(deck.deckId) { mutableStateOf<List<CoverCardOption>>(emptyList()) }
+    var dbOptions by remember(deck.deckId) { mutableStateOf<List<CoverCardOption>>(emptyList()) }
+    var isLoadingDeck by remember(deck.deckId) { mutableStateOf(true) }
+    var isSearchingDb by remember(deck.deckId) { mutableStateOf(false) }
+
+    LaunchedEffect(deck.deckId, deck.rawContent) {
+        isLoadingDeck = true
+        deckOptions = onLoadDeckCards(deck)
+        isLoadingDeck = false
+    }
+
+    LaunchedEffect(sourceTabIndex, searchQuery) {
+        if (sourceTabIndex != 1) return@LaunchedEffect
+        val trimmed = searchQuery.trim()
+        if (trimmed.isEmpty()) {
+            dbOptions = emptyList()
+            isSearchingDb = false
+            return@LaunchedEffect
+        }
+        isSearchingDb = true
+        delay(200)
+        dbOptions = onSearchDbCards(trimmed)
+        isSearchingDb = false
+    }
+
+    val displayedOptions = remember(sourceTabIndex, searchQuery, deckOptions, dbOptions) {
+        if (sourceTabIndex == 0) {
+            val q = searchQuery.trim()
+            if (q.isEmpty()) deckOptions
+            else deckOptions.filter {
+                it.name.contains(q, ignoreCase = true) || it.subtitle.contains(q, ignoreCase = true)
+            }
+        } else {
+            dbOptions
+        }
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Surface(
+            shape = RoundedCornerShape(24.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+            modifier = Modifier
+                .fillMaxWidth(0.95f)
+                .fillMaxHeight(0.86f)
+                .padding(vertical = 8.dp)
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Change Cover Card",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.ExtraBold
+                        )
+                        Text(
+                            text = deck.coverCardName?.let { "${deck.name} • Current: $it" }
+                                ?: "${deck.name} • Using default cover",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        if (deck.coverCardImageUri != null) {
+                            OutlinedButton(
+                                onClick = { onSelectCoverCard(null, null) },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                modifier = Modifier.height(32.dp)
+                            ) {
+                                Text("Reset", style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
+                        Button(
+                            onClick = onDismiss,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                            modifier = Modifier.height(32.dp)
+                        ) {
+                            Text("Close", style = MaterialTheme.typography.labelMedium)
+                        }
+                    }
+                }
+
+                ArenaSegmentedSelector(
+                    options = listOf("In This Deck (${deckOptions.size})", "Search All Cards"),
+                    selectedIndex = sourceTabIndex,
+                    onSelect = { sourceTabIndex = it }
+                )
+
+                OutlinedTextField(
+                    value = searchQuery,
+                    onValueChange = { searchQuery = it },
+                    placeholder = {
+                        Text(
+                            text = if (sourceTabIndex == 0) {
+                                "Filter cards in this deck..."
+                            } else {
+                                "Type a card name to search Oracle DB..."
+                            },
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = ArenaIcons.Search,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    },
+                    trailingIcon = {
+                        if (searchQuery.isNotEmpty()) {
+                            IconButton(
+                                onClick = { searchQuery = "" },
+                                modifier = Modifier.size(28.dp)
+                            ) {
+                                Icon(
+                                    imageVector = ArenaIcons.Close,
+                                    contentDescription = "Clear",
+                                    modifier = Modifier.size(15.dp)
+                                )
+                            }
+                        }
+                    },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                val isLoading = (sourceTabIndex == 0 && isLoadingDeck) || (sourceTabIndex == 1 && isSearchingDb)
+                when {
+                    isLoading -> {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .weight(1f),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            CircularProgressIndicator(modifier = Modifier.size(28.dp))
+                        }
+                    }
+                    displayedOptions.isEmpty() -> {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .weight(1f),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = when {
+                                    sourceTabIndex == 1 && searchQuery.isBlank() ->
+                                        "Search for any card in the Oracle DB to use its art as this deck's cover."
+                                    searchQuery.isNotBlank() ->
+                                        "No cards with artwork found matching \"$searchQuery\"."
+                                    else ->
+                                        "No cards with artwork found in this deck. Try searching All Cards."
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    else -> {
+                        val coverGridState = rememberLazyGridState()
+                        LazyVerticalGrid(
+                            columns = GridCells.Fixed(3),
+                            state = coverGridState,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .weight(1f)
+                                .arenaLazyGridVerticalScrollbar(state = coverGridState, columns = 3),
+                            contentPadding = PaddingValues(end = 8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            gridItems(displayedOptions, key = { "${it.name}|${it.imageUri}" }) { option ->
+                                val isCurrentCover = deck.effectiveCoverImageUri == option.imageUri ||
+                                    (deck.coverCardName != null && deck.coverCardName.equals(option.name, ignoreCase = true))
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = if (isCurrentCover) {
+                                        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+                                    } else {
+                                        MaterialTheme.colorScheme.surfaceContainer
+                                    },
+                                    border = BorderStroke(
+                                        width = if (isCurrentCover) 2.dp else 1.dp,
+                                        color = if (isCurrentCover) {
+                                            MaterialTheme.colorScheme.primary
+                                        } else {
+                                            MaterialTheme.colorScheme.outlineVariant
+                                        }
+                                    ),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .clickable {
+                                            onSelectCoverCard(option.name, option.imageUri)
+                                        }
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(5.dp),
+                                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .aspectRatio(0.714f)
+                                                .clip(RoundedCornerShape(7.dp))
+                                                .background(MaterialTheme.colorScheme.surfaceContainerHighest)
+                                        ) {
+                                            AsyncImage(
+                                                model = option.imageUri,
+                                                contentDescription = option.name,
+                                                contentScale = ContentScale.Crop,
+                                                modifier = Modifier.fillMaxSize()
+                                            )
+                                            if (isCurrentCover) {
+                                                Surface(
+                                                    shape = CircleShape,
+                                                    color = MaterialTheme.colorScheme.primary,
+                                                    modifier = Modifier
+                                                        .align(Alignment.TopEnd)
+                                                        .padding(4.dp)
+                                                        .size(20.dp)
+                                                ) {
+                                                    Box(contentAlignment = Alignment.Center) {
+                                                        Icon(
+                                                            imageVector = ArenaIcons.Check,
+                                                            contentDescription = "Selected",
+                                                            tint = MaterialTheme.colorScheme.onPrimary,
+                                                            modifier = Modifier.size(12.dp)
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        Text(
+                                            text = option.name,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.Bold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            color = MaterialTheme.colorScheme.onSurface
+                                        )
+                                        Text(
+                                            text = option.subtitle,
+                                            fontSize = 9.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -2084,3 +3379,548 @@ internal fun CommanderPickerDialog(
         }
     )
 }
+
+@Composable
+private fun AppSettingsDialog(
+    appSettings: AppSettings,
+    onUpdateSettings: ((AppSettings) -> AppSettings) -> Unit,
+    displayName: String,
+    onDisplayNameChange: (String) -> Unit,
+    friendCode: String,
+    onCopyFriendCode: () -> Unit,
+    cardCount: Int,
+    syncProgress: SyncProgress,
+    onStartOracleSync: () -> Unit,
+    onOpenOracleTools: () -> Unit,
+    backupFolderInfo: BackupFolderInfo,
+    backupStatusMessage: String?,
+    isSyncingBackup: Boolean,
+    onPickBackupFolder: () -> Unit,
+    onRestoreFromLinkedFolder: () -> Unit,
+    onClearBackupStatus: () -> Unit,
+    onClearImageCache: ((String) -> Unit) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var copiedFriendCode by remember { mutableStateOf(false) }
+    var cacheStatusMessage by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(copiedFriendCode) {
+        if (copiedFriendCode) {
+            delay(1_800L)
+            copiedFriendCode = false
+        }
+    }
+
+    val isSyncingOracle = syncProgress is SyncProgress.FetchingMetadata ||
+        syncProgress is SyncProgress.Streaming ||
+        syncProgress is SyncProgress.RebuildingSearchIndex
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Surface(
+            shape = RoundedCornerShape(18.dp),
+            color = MaterialTheme.colorScheme.surface,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+            shadowElevation = 18.dp,
+            modifier = Modifier
+                .fillMaxWidth(0.94f)
+                .fillMaxHeight(0.88f)
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                // Header
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(
+                            imageVector = ArenaIcons.Settings,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(22.dp)
+                        )
+                        Column {
+                            Text(
+                                text = "Settings",
+                                style = MaterialTheme.typography.titleLarge,
+                                fontWeight = FontWeight.ExtraBold
+                            )
+                            Text(
+                                text = "Deck sync, player profile, database & tabletop preferences",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    Button(
+                        onClick = onDismiss,
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
+                        modifier = Modifier.height(34.dp)
+                    ) {
+                        Text("Done", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
+                    }
+                }
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                        .verticalScrollWithIndicator(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    // 1. Deck Sync & Backup Folder
+                    ArenaSectionCard {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = ArenaIcons.Folder,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.secondary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Deck Backup & Sync Folder",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Text(
+                                    text = if (backupFolderInfo.isCustomLinkedFolder) {
+                                        "Synced User Folder"
+                                    } else {
+                                        "Automatic User-Space Backup Folder"
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainer,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = backupFolderInfo.displayPath,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                            )
+                        }
+
+                        Text(
+                            text = "Every saved deck is mirrored to this folder as .cod/.txt files so decks survive uninstalls and different builds.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            if (backupFolderInfo.isCustomLinkedFolder) {
+                                FilledTonalButton(
+                                    onClick = onRestoreFromLinkedFolder,
+                                    enabled = !isSyncingBackup,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(38.dp)
+                                ) {
+                                    Text(
+                                        text = if (isSyncingBackup) "Syncing..." else "Sync / Restore Now",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            }
+                            OutlinedButton(
+                                onClick = onPickBackupFolder,
+                                enabled = !isSyncingBackup,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(38.dp)
+                            ) {
+                                Text(
+                                    text = if (backupFolderInfo.isCustomLinkedFolder) {
+                                        "Change Folder"
+                                    } else {
+                                        "Link / Restore Folder"
+                                    },
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+
+                        if (!backupStatusMessage.isNullOrBlank()) {
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = MaterialTheme.colorScheme.secondaryContainer,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = backupStatusMessage,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    IconButton(
+                                        onClick = onClearBackupStatus,
+                                        modifier = Modifier.size(22.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = ArenaIcons.Close,
+                                            contentDescription = "Dismiss",
+                                            tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                            modifier = Modifier.size(13.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // 2. Player Profile & Friend Code
+                    ArenaSectionCard {
+                        Text(
+                            text = "Player Profile & Multiplayer Identity",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold
+                        )
+
+                        OutlinedTextField(
+                            value = displayName,
+                            onValueChange = onDisplayNameChange,
+                            label = { Text("Display Name") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Your Friend Code",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Text(
+                                    text = "Share this code so friends can add and invite you",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            ArenaStatusPill(
+                                text = if (copiedFriendCode) "Copied!" else friendCode.ifEmpty { "..." },
+                                color = MaterialTheme.colorScheme.secondary,
+                                icon = ArenaIcons.Copy,
+                                monospace = true,
+                                onClick = {
+                                    if (friendCode.isNotEmpty()) {
+                                        onCopyFriendCode()
+                                        copiedFriendCode = true
+                                    }
+                                }
+                            )
+                        }
+                    }
+
+                    // 3. Scryfall Oracle Card Database
+                    ArenaSectionCard {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = ArenaIcons.Database,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.tertiary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Column {
+                                    Text(
+                                        text = "Scryfall Oracle Database",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                    Text(
+                                        text = if (cardCount > 0) {
+                                            "${String.format(Locale.US, "%,d", cardCount)} cards stored offline"
+                                        } else {
+                                            "Not synced yet"
+                                        },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        }
+
+                        if (isSyncingOracle) {
+                            val progressFraction = (syncProgress as? SyncProgress.Streaming)?.fraction
+                            if (progressFraction != null) {
+                                LinearProgressIndicator(
+                                    progress = { progressFraction },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(4.dp))
+                                )
+                            } else {
+                                LinearProgressIndicator(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(4.dp))
+                                )
+                            }
+                            val syncLabel = when (syncProgress) {
+                                is SyncProgress.FetchingMetadata -> "Fetching Scryfall bulk catalog..."
+                                is SyncProgress.Streaming -> "Synced ${String.format(Locale.US, "%,d", syncProgress.cardsSynced)} cards..."
+                                is SyncProgress.RebuildingSearchIndex -> "Rebuilding local search index..."
+                                else -> "Syncing..."
+                            }
+                            Text(
+                                text = syncLabel,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        } else if (syncProgress is SyncProgress.Error) {
+                            Text(
+                                text = "Sync error: ${syncProgress.message}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Button(
+                                onClick = onStartOracleSync,
+                                enabled = !isSyncingOracle,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(38.dp)
+                            ) {
+                                Text(
+                                    text = if (isSyncingOracle) "Syncing..." else "Sync Oracle DB",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                            OutlinedButton(
+                                onClick = onOpenOracleTools,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(38.dp)
+                            ) {
+                                Text(
+                                    text = "Open Cards & DB",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                    }
+
+                    // 4. Match & Tabletop Defaults
+                    ArenaSectionCard {
+                        Text(
+                            text = "Match & Tabletop Preferences",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold
+                        )
+
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                text = "Default Starting Life / Format",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            ArenaSegmentedSelector(
+                                options = listOf("Commander • 40 Life", "Constructed • 20 Life"),
+                                selectedIndex = if (appSettings.defaultStartingLife == 20) 1 else 0,
+                                onSelect = { idx ->
+                                    onUpdateSettings {
+                                        it.copy(defaultStartingLife = if (idx == 1) 20 else 40)
+                                    }
+                                }
+                            )
+                        }
+
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                text = "Default Solo Goldfish Pod Size",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            ArenaSegmentedSelector(
+                                options = listOf("1v1 (2P)", "3P Pod", "4P Pod"),
+                                selectedIndex = (appSettings.defaultSoloPodSize - 2).coerceIn(0, 2),
+                                onSelect = { idx ->
+                                    onUpdateSettings {
+                                        it.copy(defaultSoloPodSize = idx + 2)
+                                    }
+                                }
+                            )
+                        }
+
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                        SettingsToggleRow(
+                            title = "Keep Screen Awake During Matches",
+                            subtitle = "Prevent your screen from dimming or locking on the tabletop",
+                            checked = appSettings.keepScreenOnTabletop,
+                            onCheckedChange = { enabled ->
+                                onUpdateSettings { it.copy(keepScreenOnTabletop = enabled) }
+                            }
+                        )
+
+                        SettingsToggleRow(
+                            title = "Show Live Action Ticker on Tabletop",
+                            subtitle = "Display the latest game action on the center battle divider",
+                            checked = appSettings.showActionTickerOnTabletop,
+                            onCheckedChange = { enabled ->
+                                onUpdateSettings { it.copy(showActionTickerOnTabletop = enabled) }
+                            }
+                        )
+
+                        SettingsToggleRow(
+                            title = "Haptic Touch Feedback",
+                            subtitle = "Subtle vibration confirmation on taps",
+                            checked = appSettings.hapticFeedbackEnabled,
+                            onCheckedChange = { enabled ->
+                                onUpdateSettings { it.copy(hapticFeedbackEnabled = enabled) }
+                            }
+                        )
+
+                        SettingsToggleRow(
+                            title = "Visual Tap Ripple Flash",
+                            subtitle = "Show a brief glow ring wherever you tap",
+                            checked = appSettings.tapFlashEnabled,
+                            onCheckedChange = { enabled ->
+                                onUpdateSettings { it.copy(tapFlashEnabled = enabled) }
+                            }
+                        )
+                    }
+
+                    // 5. Storage & Cache Maintenance
+                    ArenaSectionCard {
+                        Text(
+                            text = "Storage & Cache",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = "Card images are cached offline (up to 250 MB) for fast loading during matches.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        OutlinedButton(
+                            onClick = {
+                                onClearImageCache { msg -> cacheStatusMessage = msg }
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(38.dp)
+                        ) {
+                            Icon(
+                                imageVector = ArenaIcons.Trash,
+                                contentDescription = null,
+                                modifier = Modifier.size(15.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "Clear Card Image Cache",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                        if (!cacheStatusMessage.isNullOrBlank()) {
+                            Text(
+                                text = cacheStatusMessage!!,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.secondary
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsToggleRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(8.dp))
+            .clickable { onCheckedChange(!checked) }
+            .padding(vertical = 2.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .padding(end = 12.dp)
+        ) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange
+        )
+    }
+}
+

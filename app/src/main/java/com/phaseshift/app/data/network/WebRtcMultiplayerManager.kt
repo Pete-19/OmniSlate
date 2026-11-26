@@ -75,11 +75,19 @@ enum class PeerSeatStatus(val label: String) {
     ERROR("Connection Error")
 }
 
+enum class PeerTransportType(val label: String) {
+    NONE("Not Connected"),
+    WEBRTC("WebRTC Direct"),
+    LAN("Wi-Fi Direct"),
+    RELAY("Internet Relay")
+}
+
 data class PeerSeatState(
     val seatPlayerId: String,
     val seatName: String,
     val friendCode: String? = null,
     val status: PeerSeatStatus = PeerSeatStatus.IDLE,
+    val transportType: PeerTransportType = PeerTransportType.NONE,
     val offerCode: String? = null,
     val errorMessage: String? = null
 )
@@ -109,13 +117,14 @@ data class IncomingMatchInvite(
 @Serializable
 private data class FriendSignalPacket(
     val packetId: String,
-    val type: String, // "HELLO", "HELLO_ACK", "INVITE", "AUTO_OFFER", "AUTO_ANSWER", "ENVELOPE", "CHUNK"
+    val type: String, // "HELLO", "HELLO_ACK", "INVITE", "AUTO_OFFER", "AUTO_ANSWER", "ICE_CANDIDATE", "ENVELOPE", "CHUNK"
     val senderCode: String,
     val senderName: String,
     val targetCode: String = "",
     val seatPlayerId: String? = null,
     val roomId: String? = null,
     val signalingCode: String? = null,
+    val iceCandidate: IceCandidateDto? = null,
     val envelopeBase64: String? = null,
     val lanIp: String? = null,
     val lanPort: Int? = null,
@@ -131,10 +140,11 @@ class WebRtcMultiplayerManager(
     private val onFriendRequestReceived: (friendCode: String, displayName: String, lanIp: String?) -> Unit = { _, _, _ -> },
     private val onFriendRequestAccepted: (friendCode: String, displayName: String, lanIp: String?) -> Unit = { _, _, _ -> },
     private val onFriendRequestDenied: (friendCode: String) -> Unit = {},
-    private val onHostReceivedActionRequest: (senderPlayerId: String, action: GameAction) -> Unit,
+    private val onHostReceivedActionRequest: (senderPlayerId: String, action: GameAction, clientActionId: String?) -> Unit,
     private val onHostReceivedGuestRoomUpdate: (senderPlayerId: String, update: NetworkEnvelope.GuestRoomUpdate) -> Unit = { _, _ -> },
     private val onHostPeerConnected: (seatPlayerId: String) -> Unit,
-    private val onGuestReceivedStateSnapshot: (MatchState) -> Unit,
+    private val onGuestReceivedStateSnapshot: (MatchState, Map<String, String>) -> Unit,
+    private val onGuestReceivedAppliedAction: (NetworkEnvelope.AppliedAction) -> Unit = {},
     private val onGuestReceivedRoomSnapshot: (roomState: LobbyRoomState, returnToRoomScreen: Boolean, roomClosed: Boolean) -> Unit = { _, _, _ -> },
     private val onGuestConnectedToHost: (assignedSeatPlayerId: String) -> Unit,
     private val onPeerElapsedTimeSynced: (elapsedSeconds: Long) -> Unit = {}
@@ -193,10 +203,12 @@ class WebRtcMultiplayerManager(
 
     private val hostPeerConnections = ConcurrentHashMap<String, PeerConnection>()
     private val hostDataChannels = ConcurrentHashMap<String, DataChannel>()
+    private val hostChunkReassemblers = ConcurrentHashMap<String, DataChannelChunkCodec.Reassembler>()
     private val seatToFriendCode = ConcurrentHashMap<String, String>()
 
     private var guestPeerConnection: PeerConnection? = null
     private var guestDataChannel: DataChannel? = null
+    private val guestChunkReassembler = DataChannelChunkCodec.Reassembler()
     private var connectedHostFriendCode: String? = null
 
     // Inbox WebSocket + Room WebSocket + Unified Bi-Directional LAN TCP sockets
@@ -216,16 +228,19 @@ class WebRtcMultiplayerManager(
 
     // LAN socketKey -> peer friend code (so we know which peers already have a direct link)
     private val lanWriterFriendCodes = ConcurrentHashMap<String, String>()
+    private val lanWriterSeatIds = ConcurrentHashMap<String, String>()
 
-    // Host authority bookkeeping
+    // Host authority bookkeeping (strictly contiguous per matchId for AppliedAction delta sync)
     @Volatile private var hostLaunchedMatchId: String? = null
     private var hostSnapshotSeq: Long = 0L
+    private var hostRoomSnapshotSeq: Long = 0L
 
-    // Guest ordering bookkeeping (drop stale / out-of-order snapshots)
+    // Guest ordering bookkeeping (drop stale / out-of-order snapshots and detect delta gaps)
     @Volatile private var guestLastMatchId: String? = null
     @Volatile private var guestLastSeq: Long = 0L
+    @Volatile private var lastGuestGapSyncMs: Long = 0L
 
-    // Live Tabletop Presence tracking (locks board & library when any player leaves or disconnects)
+    // Live Tabletop Presence tracking (locks board & library when any active player leaves or disconnects)
     @Volatile private var localAtTabletop: Boolean = false
     @Volatile private var localTabletopMatchId: String? = null
     @Volatile private var localMatchElapsedSeconds: Long = 0L
@@ -388,6 +403,7 @@ class WebRtcMultiplayerManager(
 
     /**
      * 1-Tap Instant Friend Invite & Connect!
+     * Uses one stable Host room ID so up to 3 guests (4 players total) share the same room.
      */
     fun inviteAndConnectFriend(friendCode: String, friendName: String, matchId: String? = null) {
         val cleanFriendCode = FriendsRepository.normalizeFriendCode(friendCode)
@@ -405,12 +421,11 @@ class WebRtcMultiplayerManager(
         val targetSeatId = if (existingSeat != null) {
             existingSeat.seatPlayerId
         } else {
-            addGuestSeat()
-            _hostSeats.value.last().seatPlayerId
+            val added = addGuestSeat() ?: return
+            added.seatPlayerId
         }
 
         seatToFriendCode[targetSeatId] = cleanFriendCode
-        connectedHostFriendCode = cleanFriendCode
 
         updateHostSeat(targetSeatId) {
             it.copy(
@@ -421,10 +436,10 @@ class WebRtcMultiplayerManager(
             )
         }
 
-        val deterministicPairRoom = listOf(_localFriendCode.value, cleanFriendCode)
-            .sorted()
-            .joinToString("_")
-        val roomId = matchId ?: "room_$deterministicPairRoom"
+        // Reuse the Host's active stable room so inviting Guest #2 / #3 never drops Guest #1!
+        val roomId = matchId
+            ?: activeRoomId
+            ?: "room_${_localFriendCode.value.ifEmpty { "host" }}_${UUID.randomUUID().toString().take(6)}"
         joinSharedRoomWebSocket(roomId)
 
         // Open direct LAN TCP socket if friend's LAN IP is known
@@ -504,17 +519,20 @@ class WebRtcMultiplayerManager(
         _incomingInvite.value = null
     }
 
-    fun startHostSession(existingSeats: List<Pair<String, String>>? = null) {
+    fun startHostSession(existingSeats: List<Pair<String, String>>? = null, explicitRoomId: String? = null) {
         _role.value = MultiplayerRole.HOST
         _localSeatPlayerId.value = "player_1"
         hostLaunchedMatchId = null
+        hostSnapshotSeq = 0L
         refreshTransportLabel()
-        val roomId = activeRoomId ?: "room_${_localFriendCode.value.ifEmpty { "host" }}"
+        val roomId = explicitRoomId
+            ?: activeRoomId
+            ?: "room_${_localFriendCode.value.ifEmpty { "host" }}_${UUID.randomUUID().toString().take(6)}"
         joinSharedRoomWebSocket(roomId)
 
         if (existingSeats != null && existingSeats.isNotEmpty()) {
             val currentMap = _hostSeats.value.associateBy { it.seatPlayerId }
-            _hostSeats.value = existingSeats.map { (playerId, playerName) ->
+            _hostSeats.value = existingSeats.take(MAX_GUEST_SEATS).map { (playerId, playerName) ->
                 currentMap[playerId]?.copy(seatName = playerName)
                     ?: PeerSeatState(seatPlayerId = playerId, seatName = playerName)
             }
@@ -525,6 +543,8 @@ class WebRtcMultiplayerManager(
         }
     }
 
+    fun currentRoomId(): String? = activeRoomId
+
     fun startGuestSession() {
         _role.value = MultiplayerRole.GUEST
         _guestStatus.value = PeerSeatStatus.IDLE
@@ -532,24 +552,42 @@ class WebRtcMultiplayerManager(
         _guestError.value = null
     }
 
-    fun addGuestSeat() {
+    fun addGuestSeat(): PeerSeatState? {
         val current = _hostSeats.value
-        if (current.size >= 3) return
+        if (current.size >= MAX_GUEST_SEATS) return null
+        val usedIds = current.map { it.seatPlayerId }.toSet()
+        val candidateIds = listOf("opponent_1", "player_3", "player_4")
+        val newPlayerId = candidateIds.firstOrNull { it !in usedIds }
+            ?: "player_${current.size + 2}"
         val nextSeatNum = current.size + 2
-        val newPlayerId = if (current.none { it.seatPlayerId == "opponent_1" }) {
-            "opponent_1"
-        } else {
-            "player_$nextSeatNum"
-        }
-        _hostSeats.value = current + PeerSeatState(
+        val created = PeerSeatState(
             seatPlayerId = newPlayerId,
             seatName = "Seat $nextSeatNum (Friend ${current.size + 1})"
         )
+        _hostSeats.value = current + created
+        return created
     }
 
     fun removeGuestSeat(seatPlayerId: String) {
         closeHostSeat(seatPlayerId)
+        val removedCode = seatToFriendCode.remove(seatPlayerId)
+        remotePresentGuestSeats.remove(seatPlayerId)
+        guestPresenceLeaseMs.remove(seatPlayerId)
+        if (!removedCode.isNullOrBlank()) {
+            closeLanSocketsForFriendCode(removedCode)
+        }
         _hostSeats.update { list -> list.filterNot { it.seatPlayerId == seatPlayerId } }
+        refreshTransportLabel()
+        recomputeHostPresentPlayerIdsAndBroadcast()
+    }
+
+    fun reorderGuestSeats(orderedGuestSeatIds: List<String>) {
+        _hostSeats.update { current ->
+            val byId = current.associateBy { it.seatPlayerId }
+            val reordered = orderedGuestSeatIds.mapNotNull { byId[it] }
+            val remaining = current.filterNot { it.seatPlayerId in orderedGuestSeatIds.toSet() }
+            reordered + remaining
+        }
     }
 
     fun generateHostOfferForSeat(
@@ -592,6 +630,7 @@ class WebRtcMultiplayerManager(
                 val factory = ensureFactory()
                 val gatheredCandidates = CopyOnWriteArrayList<IceCandidateDto>()
                 val gatheringDone = CompletableDeferred<Unit>()
+                var offerSent = false
 
                 val rtcConfig = PeerConnection.RTCConfiguration(iceServers).apply {
                     sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
@@ -602,13 +641,21 @@ class WebRtcMultiplayerManager(
                     object : PeerConnectionObserverAdapter() {
                         override fun onIceCandidate(candidate: IceCandidate?) {
                             if (candidate != null) {
-                                gatheredCandidates.add(
-                                    IceCandidateDto(
-                                        sdpMid = candidate.sdpMid ?: "",
-                                        sdpMLineIndex = candidate.sdpMLineIndex,
-                                        sdp = candidate.sdp
-                                    )
+                                val dto = IceCandidateDto(
+                                    sdpMid = candidate.sdpMid ?: "",
+                                    sdpMLineIndex = candidate.sdpMLineIndex,
+                                    sdp = candidate.sdp
                                 )
+                                gatheredCandidates.add(dto)
+                                // Trickle late-arriving STUN/TURN candidates so mobile NAT handshakes complete!
+                                if (offerSent && !autoSendToFriendCode.isNullOrBlank()) {
+                                    sendTrickleIceCandidate(
+                                        targetFriendCode = autoSendToFriendCode,
+                                        seatPlayerId = seatPlayerId,
+                                        roomId = effectiveRoomId,
+                                        candidate = dto
+                                    )
+                                }
                             }
                         }
 
@@ -632,6 +679,7 @@ class WebRtcMultiplayerManager(
                 withTimeoutOrNull(ICE_GATHER_TIMEOUT_MS) {
                     gatheringDone.await()
                 }
+                offerSent = true
 
                 val finalLocalSdp = pc.localDescription ?: offerSdp
                 val payload = SignalingPayload(
@@ -738,6 +786,7 @@ class WebRtcMultiplayerManager(
                 val factory = ensureFactory()
                 val gatheredCandidates = CopyOnWriteArrayList<IceCandidateDto>()
                 val gatheringDone = CompletableDeferred<Unit>()
+                var answerSent = false
 
                 val rtcConfig = PeerConnection.RTCConfiguration(iceServers).apply {
                     sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
@@ -748,13 +797,20 @@ class WebRtcMultiplayerManager(
                     object : PeerConnectionObserverAdapter() {
                         override fun onIceCandidate(candidate: IceCandidate?) {
                             if (candidate != null) {
-                                gatheredCandidates.add(
-                                    IceCandidateDto(
-                                        sdpMid = candidate.sdpMid ?: "",
-                                        sdpMLineIndex = candidate.sdpMLineIndex,
-                                        sdp = candidate.sdp
-                                    )
+                                val dto = IceCandidateDto(
+                                    sdpMid = candidate.sdpMid ?: "",
+                                    sdpMLineIndex = candidate.sdpMLineIndex,
+                                    sdp = candidate.sdp
                                 )
+                                gatheredCandidates.add(dto)
+                                if (answerSent && !autoSendAnswerToHostCode.isNullOrBlank()) {
+                                    sendTrickleIceCandidate(
+                                        targetFriendCode = autoSendAnswerToHostCode,
+                                        seatPlayerId = assignedSeatId,
+                                        roomId = effectiveRoomId,
+                                        candidate = dto
+                                    )
+                                }
                             }
                         }
 
@@ -789,6 +845,7 @@ class WebRtcMultiplayerManager(
                 withTimeoutOrNull(ICE_GATHER_TIMEOUT_MS) {
                     gatheringDone.await()
                 }
+                answerSent = true
 
                 val finalLocalSdp = pc.localDescription ?: answerSdp
                 val answerPayload = SignalingPayload(
@@ -831,53 +888,140 @@ class WebRtcMultiplayerManager(
     }
 
     /**
-     * Broadcasts the authoritative [MatchState] from the Host to all connected Guests over:
-     * 1. Open WebRTC `DataChannel`s
-     * 2. All open LAN TCP sockets
-     * 3. Shared Room + Connected Friends' Inboxes (automatically chunked so ntfy.sh never drops large states!)
+     * Fast-path authoritative delta broadcast for routine moves (~200-400 bytes instead of full
+     * 200-400 card snapshots). Sent immediately before disk persistence.
      */
-    fun broadcastStateSnapshot(matchState: MatchState) {
+    fun broadcastAppliedAction(
+        matchId: String,
+        actorPlayerId: String,
+        action: GameAction,
+        clientActionId: String? = null,
+        elapsedMatchSeconds: Long = 0L
+    ) {
         _role.value = MultiplayerRole.HOST
         _localSeatPlayerId.value = "player_1"
-        hostLaunchedMatchId = matchState.matchId
-        localMatchElapsedSeconds = maxOf(localMatchElapsedSeconds, matchState.elapsedMatchSeconds)
+        localMatchElapsedSeconds = maxOf(localMatchElapsedSeconds, elapsedMatchSeconds)
+        val compactAction = if (action is GameAction.JoinSeat) {
+            action.copy(deckCards = action.deckCards.map { it.copy(allPartsJson = null) })
+        } else {
+            action
+        }
+        val seq = synchronized(relayLock) {
+            if (hostLaunchedMatchId != matchId) {
+                hostLaunchedMatchId = matchId
+                hostSnapshotSeq = 1L
+            } else {
+                hostSnapshotSeq += 1L
+            }
+            hostSnapshotSeq
+        }
         scope.launch {
-            // Strip bulky allPartsJson before network serialization to keep snapshots small
+            val envelope = NetworkEnvelope.AppliedAction(
+                matchId = matchId,
+                seq = seq,
+                actorPlayerId = actorPlayerId,
+                action = compactAction,
+                clientActionId = clientActionId,
+                elapsedMatchSeconds = localMatchElapsedSeconds
+            )
+            processedEnvelopeIds.add(envelope.envelopeId)
+            val (gzipBytes, base64Gzip) = runCatching {
+                NetworkEnvelopeCodec.encodeToGzipAndBase64(envelope)
+            }.getOrNull() ?: return@launch
+
+            val webRtcCodes = sendGzipToAllHostDataChannels(gzipBytes)
+            sendLineOverLan("ENV:$base64Gzip", skipFriendCodes = webRtcCodes)
+
+            if (anyConnectedPeerNeedsRelay()) {
+                relayEnvelopePacketToRoomOrInboxes(
+                    packet = FriendSignalPacket(
+                        packetId = envelope.envelopeId,
+                        type = "ENVELOPE",
+                        senderCode = _localFriendCode.value,
+                        senderName = _localDisplayName.value,
+                        roomId = activeRoomId,
+                        envelopeBase64 = base64Gzip
+                    ),
+                    candidateFriendCodes = hostCandidateFriendCodes(),
+                    forceRelay = false
+                )
+            }
+        }
+    }
+
+    /**
+     * Broadcasts the authoritative full [MatchState] from the Host to all connected Guests over:
+     * 1. Open WebRTC `DataChannel`s (automatically binary-chunked <= 14 KB per SCTP frame)
+     * 2. Open LAN TCP sockets for peers without an open WebRTC channel
+     * 3. Shared Room relay topic (only if any connected guest lacks a direct link)
+     */
+    fun broadcastStateSnapshot(
+        matchState: MatchState,
+        lastAckedClientActionIds: Map<String, String> = emptyMap(),
+        targetSeatIdOnly: String? = null
+    ) {
+        _role.value = MultiplayerRole.HOST
+        _localSeatPlayerId.value = "player_1"
+        localMatchElapsedSeconds = maxOf(localMatchElapsedSeconds, matchState.elapsedMatchSeconds)
+        val seq = synchronized(relayLock) {
+            if (hostLaunchedMatchId != matchState.matchId) {
+                hostLaunchedMatchId = matchState.matchId
+                hostSnapshotSeq = 1L
+            } else if (targetSeatIdOnly == null) {
+                hostSnapshotSeq += 1L
+            }
+            hostSnapshotSeq.coerceAtLeast(1L)
+        }
+        scope.launch {
             val compactState = matchState.copy(
                 cards = matchState.cards.map { it.copy(allPartsJson = null) }
             )
-            val seq = synchronized(relayLock) {
-                hostSnapshotSeq = maxOf(hostSnapshotSeq + 1, System.currentTimeMillis())
-                hostSnapshotSeq
-            }
-            recomputeHostPresentPlayerIdsAndBroadcast(matchState.matchId)
-            val envelope = NetworkEnvelope.StateSnapshot(compactState, seq = seq)
+            val envelope = NetworkEnvelope.StateSnapshot(
+                matchState = compactState,
+                seq = seq,
+                lastAckedClientActionIds = lastAckedClientActionIds
+            )
             processedEnvelopeIds.add(envelope.envelopeId)
 
-            val gzipBytes = runCatching {
-                NetworkEnvelopeCodec.encodeToGzipBytes(envelope)
+            val (gzipBytes, base64Gzip) = runCatching {
+                NetworkEnvelopeCodec.encodeToGzipAndBase64(envelope)
             }.getOrNull() ?: return@launch
-            val base64Gzip = runCatching {
-                NetworkEnvelopeCodec.encodeToBase64Gzip(envelope)
-            }.getOrNull()
 
-            // 1. Direct: every open WebRTC DataChannel
-            for ((_, channel) in hostDataChannels) {
-                if (channel.isOpenSafe()) {
-                    runCatching {
-                        channel.send(DataChannel.Buffer(ByteBuffer.wrap(gzipBytes), true))
-                    }
+            if (targetSeatIdOnly != null) {
+                val targetCode = seatToFriendCode[targetSeatIdOnly]
+                    ?: _hostSeats.value.firstOrNull { it.seatPlayerId == targetSeatIdOnly }?.friendCode
+                val dc = hostDataChannels[targetSeatIdOnly]
+                val sentDc = dc.isOpenSafe() && sendGzipToDataChannel(dc!!, gzipBytes)
+                var sentLan = false
+                if (!sentDc) {
+                    sentLan = sendLineOverLan("ENV:$base64Gzip", onlyFriendCode = targetCode).isNotEmpty()
                 }
+                if (!sentDc && !sentLan && !targetCode.isNullOrBlank()) {
+                    postSignalPacketChunked(
+                        inboxTopic(targetCode),
+                        FriendSignalPacket(
+                            packetId = envelope.envelopeId,
+                            type = "ENVELOPE",
+                            senderCode = _localFriendCode.value,
+                            senderName = _localDisplayName.value,
+                            targetCode = targetCode,
+                            roomId = activeRoomId,
+                            envelopeBase64 = base64Gzip
+                        )
+                    )
+                }
+                return@launch
             }
 
-            // 2. Direct: every open LAN TCP socket
-            if (base64Gzip != null) {
-                sendLineOverLan("ENV:$base64Gzip")
-            }
+            // 1. Direct: every open WebRTC DataChannel (chunked safely for 4-player Commander!)
+            val webRtcCodes = sendGzipToAllHostDataChannels(gzipBytes)
+
+            // 2. Direct: LAN TCP sockets for peers not already reached via WebRTC
+            sendLineOverLan("ENV:$base64Gzip", skipFriendCodes = webRtcCodes)
             refreshTransportLabel()
 
-            // 3. Fallback: ntfy.sh relay ONLY for peers without a direct link (conflated + chunked)
-            if (base64Gzip != null) {
+            // 3. Fallback: conflated relay ONLY if a peer has no direct link
+            if (anyConnectedPeerNeedsRelay()) {
                 scheduleSnapshotRelay(
                     FriendSignalPacket(
                         packetId = envelope.envelopeId,
@@ -903,8 +1047,8 @@ class WebRtcMultiplayerManager(
         if (_role.value != MultiplayerRole.HOST) return
         scope.launch {
             val seq = synchronized(relayLock) {
-                hostSnapshotSeq = maxOf(hostSnapshotSeq + 1, System.currentTimeMillis())
-                hostSnapshotSeq
+                hostRoomSnapshotSeq = maxOf(hostRoomSnapshotSeq + 1L, System.currentTimeMillis())
+                hostRoomSnapshotSeq
             }
             val envelope = NetworkEnvelope.RoomStateSnapshot(
                 roomState = roomState,
@@ -914,24 +1058,15 @@ class WebRtcMultiplayerManager(
             )
             processedEnvelopeIds.add(envelope.envelopeId)
 
-            val gzipBytes = runCatching {
-                NetworkEnvelopeCodec.encodeToGzipBytes(envelope)
+            val (gzipBytes, base64Gzip) = runCatching {
+                NetworkEnvelopeCodec.encodeToGzipAndBase64(envelope)
             }.getOrNull() ?: return@launch
-            val base64Gzip = runCatching {
-                NetworkEnvelopeCodec.encodeToBase64Gzip(envelope)
-            }.getOrNull()
 
-            for ((_, channel) in hostDataChannels) {
-                if (channel.isOpenSafe()) {
-                    runCatching {
-                        channel.send(DataChannel.Buffer(ByteBuffer.wrap(gzipBytes), true))
-                    }
-                }
-            }
+            val webRtcCodes = sendGzipToAllHostDataChannels(gzipBytes)
+            sendLineOverLan("ENV:$base64Gzip", skipFriendCodes = webRtcCodes)
 
-            if (base64Gzip != null) {
-                sendLineOverLan("ENV:$base64Gzip")
-                relayEnvelopePacket(
+            if (roomClosed || returnToRoomScreen || anyConnectedPeerNeedsRelay()) {
+                relayEnvelopePacketToRoomOrInboxes(
                     packet = FriendSignalPacket(
                         packetId = envelope.envelopeId,
                         type = "ENVELOPE",
@@ -940,8 +1075,8 @@ class WebRtcMultiplayerManager(
                         roomId = activeRoomId,
                         envelopeBase64 = base64Gzip
                     ),
-                    candidateFriendCodes = seatToFriendCode.values.toList() +
-                        _hostSeats.value.mapNotNull { it.friendCode }
+                    candidateFriendCodes = hostCandidateFriendCodes(),
+                    forceRelay = roomClosed
                 )
             }
         }
@@ -968,9 +1103,9 @@ class WebRtcMultiplayerManager(
     }
 
     /**
-     * Sends a [GameAction] from a Guest to the authoritative Host over all available transports.
+     * Sends a [GameAction] from a Guest to the authoritative Host over the fastest available transport.
      */
-    fun sendActionRequestToHost(action: GameAction) {
+    fun sendActionRequestToHost(action: GameAction, clientActionId: String? = null) {
         val senderId = _localSeatPlayerId.value
         val compactAction = if (action is GameAction.JoinSeat) {
             action.copy(deckCards = action.deckCards.map { it.copy(allPartsJson = null) })
@@ -980,7 +1115,8 @@ class WebRtcMultiplayerManager(
         sendEnvelopeToHost(
             envelope = NetworkEnvelope.ActionRequest(
                 senderPlayerId = senderId,
-                action = compactAction
+                action = compactAction,
+                clientActionId = clientActionId
             ),
             senderSeatId = senderId
         )
@@ -1190,19 +1326,14 @@ class WebRtcMultiplayerManager(
         )
         scope.launch {
             processedEnvelopeIds.add(envelope.envelopeId)
-            val gzipBytes = runCatching { NetworkEnvelopeCodec.encodeToGzipBytes(envelope) }.getOrNull() ?: return@launch
-            val base64Gzip = runCatching { NetworkEnvelopeCodec.encodeToBase64Gzip(envelope) }.getOrNull()
+            val (gzipBytes, base64Gzip) = runCatching {
+                NetworkEnvelopeCodec.encodeToGzipAndBase64(envelope)
+            }.getOrNull() ?: return@launch
 
-            for ((_, channel) in hostDataChannels) {
-                if (channel.isOpenSafe()) {
-                    runCatching {
-                        channel.send(DataChannel.Buffer(ByteBuffer.wrap(gzipBytes), true))
-                    }
-                }
-            }
-            if (base64Gzip != null) {
-                sendLineOverLan("ENV:$base64Gzip")
-                relayEnvelopePacket(
+            val webRtcCodes = sendGzipToAllHostDataChannels(gzipBytes)
+            sendLineOverLan("ENV:$base64Gzip", skipFriendCodes = webRtcCodes)
+            if (forceRelay || anyConnectedPeerNeedsRelay()) {
+                relayEnvelopePacketToRoomOrInboxes(
                     packet = FriendSignalPacket(
                         packetId = envelope.envelopeId,
                         type = "ENVELOPE",
@@ -1211,8 +1342,7 @@ class WebRtcMultiplayerManager(
                         roomId = activeRoomId,
                         envelopeBase64 = base64Gzip
                     ),
-                    candidateFriendCodes = seatToFriendCode.values.toList() +
-                        _hostSeats.value.mapNotNull { it.friendCode },
+                    candidateFriendCodes = hostCandidateFriendCodes(),
                     forceRelay = forceRelay
                 )
             }
@@ -1227,28 +1357,23 @@ class WebRtcMultiplayerManager(
         scope.launch {
             processedEnvelopeIds.add(envelope.envelopeId)
 
-            val gzipBytes = runCatching {
-                NetworkEnvelopeCodec.encodeToGzipBytes(envelope)
+            val (gzipBytes, base64Gzip) = runCatching {
+                NetworkEnvelopeCodec.encodeToGzipAndBase64(envelope)
             }.getOrNull() ?: return@launch
-            val base64Gzip = runCatching {
-                NetworkEnvelopeCodec.encodeToBase64Gzip(envelope)
-            }.getOrNull()
 
-            // 1. Direct: WebRTC DataChannel
+            // 1. Direct: WebRTC DataChannel (preferred, zero double-send if open)
             val channel = guestDataChannel
-            if (channel != null && channel.isOpenSafe()) {
-                runCatching {
-                    channel.send(DataChannel.Buffer(ByteBuffer.wrap(gzipBytes), true))
-                }
+            val sentViaWebRtc = channel != null && channel.isOpenSafe() &&
+                sendGzipToDataChannel(channel, gzipBytes)
+
+            // 2. Direct: LAN TCP sockets (only if WebRTC wasn't used)
+            var sentViaLan = false
+            if (!sentViaWebRtc) {
+                sentViaLan = sendLineOverLan("ENV:$base64Gzip").isNotEmpty()
             }
 
-            // 2. Direct: LAN TCP sockets
-            if (base64Gzip != null) {
-                sendLineOverLan("ENV:$base64Gzip")
-            }
-
-            // 3. Fallback: ntfy.sh relay to the Host's inbox (or always if forceRelay is true)
-            if (base64Gzip != null) {
+            // 3. Fallback: ntfy.sh relay to the Host's inbox (only if no direct link or forceRelay)
+            if (forceRelay || (!sentViaWebRtc && !sentViaLan)) {
                 relayEnvelopePacket(
                     packet = FriendSignalPacket(
                         packetId = envelope.envelopeId,
@@ -1266,23 +1391,111 @@ class WebRtcMultiplayerManager(
         }
     }
 
+    private fun sendGzipToDataChannel(channel: DataChannel, gzipBytes: ByteArray): Boolean {
+        val frames = DataChannelChunkCodec.encodeFrames(gzipBytes)
+        var allOk = true
+        for (frame in frames) {
+            val ok = runCatching {
+                channel.send(DataChannel.Buffer(ByteBuffer.wrap(frame), true))
+            }.getOrDefault(false)
+            if (!ok) {
+                allOk = false
+                break
+            }
+        }
+        return allOk
+    }
+
+    private fun sendGzipToAllHostDataChannels(gzipBytes: ByteArray): Set<String> {
+        val reachedCodes = mutableSetOf<String>()
+        val frames = DataChannelChunkCodec.encodeFrames(gzipBytes)
+        for ((seatId, channel) in hostDataChannels) {
+            if (!channel.isOpenSafe()) continue
+            var allOk = true
+            for (frame in frames) {
+                val ok = runCatching {
+                    channel.send(DataChannel.Buffer(ByteBuffer.wrap(frame), true))
+                }.getOrDefault(false)
+                if (!ok) {
+                    allOk = false
+                    break
+                }
+            }
+            if (allOk) {
+                val code = seatToFriendCode[seatId]
+                    ?: _hostSeats.value.firstOrNull { it.seatPlayerId == seatId }?.friendCode
+                if (!code.isNullOrBlank()) {
+                    reachedCodes.add(code.uppercase())
+                }
+            }
+        }
+        return reachedCodes
+    }
+
+    private fun hostCandidateFriendCodes(): List<String> =
+        (seatToFriendCode.values.toList() + _hostSeats.value.mapNotNull { it.friendCode }).distinct()
+
+    private fun anyConnectedPeerNeedsRelay(): Boolean {
+        val direct = friendCodesWithDirectLink()
+        val connectedSeats = _hostSeats.value.filter { it.status == PeerSeatStatus.CONNECTED }
+        if (connectedSeats.isEmpty()) return false
+        return connectedSeats.any { seat ->
+            val hasDc = hostDataChannels[seat.seatPlayerId].isOpenSafe()
+            val code = (seat.friendCode ?: seatToFriendCode[seat.seatPlayerId])?.uppercase()
+            !hasDc && (code == null || code !in direct)
+        }
+    }
+
+    private fun sendTrickleIceCandidate(
+        targetFriendCode: String,
+        seatPlayerId: String,
+        roomId: String?,
+        candidate: IceCandidateDto
+    ) {
+        val myCode = _localFriendCode.value
+        if (myCode.isEmpty() || targetFriendCode.isBlank()) return
+        sendSignalPacketToFriend(
+            targetFriendCode = targetFriendCode,
+            packet = FriendSignalPacket(
+                packetId = UUID.randomUUID().toString(),
+                type = "ICE_CANDIDATE",
+                senderCode = myCode,
+                senderName = _localDisplayName.value,
+                targetCode = targetFriendCode,
+                seatPlayerId = seatPlayerId,
+                roomId = roomId,
+                iceCandidate = candidate
+            )
+        )
+    }
+
     private fun DataChannel?.isOpenSafe(): Boolean =
         this != null && runCatching { state() == DataChannel.State.OPEN }.getOrDefault(false)
 
-    /** Writes a line to every LAN socket, pruning dead ones. Returns the friend codes reached. */
-    private fun sendLineOverLan(line: String): Set<String> {
+    /** Writes a line to LAN sockets, pruning dead ones. Returns the friend codes reached. */
+    private fun sendLineOverLan(
+        line: String,
+        skipFriendCodes: Set<String> = emptySet(),
+        onlyFriendCode: String? = null
+    ): Set<String> {
         val reached = mutableSetOf<String>()
+        val targetOnlyUpper = onlyFriendCode?.uppercase()
         for ((key, writer) in activeLanWriters) {
+            val peerCodeUpper = lanWriterFriendCodes[key]?.uppercase()
+            if (targetOnlyUpper != null && peerCodeUpper != targetOnlyUpper) continue
+            if (peerCodeUpper != null && peerCodeUpper in skipFriendCodes) continue
             val ok = runCatching {
                 writer.println(line)
                 writer.flush()
                 !writer.checkError()
             }.getOrDefault(false)
             if (ok) {
-                lanWriterFriendCodes[key]?.let { reached.add(it.uppercase()) }
+                if (peerCodeUpper != null) reached.add(peerCodeUpper)
+                else reached.add(key)
             } else {
                 activeLanWriters.remove(key)
                 lanWriterFriendCodes.remove(key)
+                lanWriterSeatIds.remove(key)
             }
         }
         return reached
@@ -1297,7 +1510,9 @@ class WebRtcMultiplayerManager(
         val codes = mutableSetOf<String>()
         for ((seatId, channel) in hostDataChannels) {
             if (channel.isOpenSafe()) {
-                seatToFriendCode[seatId]?.let { codes.add(it.uppercase()) }
+                val code = seatToFriendCode[seatId]
+                    ?: _hostSeats.value.firstOrNull { it.seatPlayerId == seatId }?.friendCode
+                code?.let { codes.add(it.uppercase()) }
             }
         }
         if (guestDataChannel.isOpenSafe()) {
@@ -1309,7 +1524,24 @@ class WebRtcMultiplayerManager(
         return codes
     }
 
+    private fun computeSeatTransportType(seat: PeerSeatState): PeerTransportType {
+        if (seat.status != PeerSeatStatus.CONNECTED) return PeerTransportType.NONE
+        if (hostDataChannels[seat.seatPlayerId].isOpenSafe()) return PeerTransportType.WEBRTC
+        val code = (seat.friendCode ?: seatToFriendCode[seat.seatPlayerId])?.uppercase()
+        val hasLan = (code != null && lanWriterFriendCodes.values.any { it.equals(code, ignoreCase = true) }) ||
+            lanWriterSeatIds.values.any { it == seat.seatPlayerId }
+        return if (hasLan) PeerTransportType.LAN else PeerTransportType.RELAY
+    }
+
     private fun refreshTransportLabel() {
+        if (_role.value == MultiplayerRole.HOST) {
+            _hostSeats.update { seats ->
+                seats.map { seat ->
+                    val nextType = computeSeatTransportType(seat)
+                    if (seat.transportType != nextType) seat.copy(transportType = nextType) else seat
+                }
+            }
+        }
         val dcOpen = hostDataChannels.values.any { it.isOpenSafe() } || guestDataChannel.isOpenSafe()
         val lanOpen = activeLanWriters.isNotEmpty()
         _transportLabel.value = when {
@@ -1319,6 +1551,32 @@ class WebRtcMultiplayerManager(
             lanOpen -> "Wi-Fi direct"
             else -> "Internet relay"
         }
+    }
+
+    /**
+     * Broadcasts once to the shared room topic when multiple peers need relay (avoiding 3x duplicate
+     * ntfy.sh POSTs), or falls back to per-friend inbox if roomId is missing.
+     */
+    private fun relayEnvelopePacketToRoomOrInboxes(
+        packet: FriendSignalPacket,
+        candidateFriendCodes: Collection<String>,
+        forceRelay: Boolean = false
+    ) {
+        val roomId = activeRoomId
+        if (!roomId.isNullOrBlank()) {
+            val direct = friendCodesWithDirectLink()
+            val myCode = _localFriendCode.value
+            val needingRelay = candidateFriendCodes
+                .map { FriendsRepository.normalizeFriendCode(it) }
+                .filter { it.isNotEmpty() && !it.equals(myCode, ignoreCase = true) }
+                .distinct()
+                .filter { forceRelay || it.uppercase() !in direct }
+            if (forceRelay || needingRelay.isNotEmpty() || candidateFriendCodes.isEmpty()) {
+                postSignalPacketChunked(roomTopic(roomId), packet)
+            }
+            return
+        }
+        relayEnvelopePacket(packet, candidateFriendCodes, forceRelay)
     }
 
     /**
@@ -1337,7 +1595,6 @@ class WebRtcMultiplayerManager(
             .distinct()
 
         if (targets.isEmpty()) {
-            // Peer's friend code unknown (manual code pairing): use the shared room only if nothing direct is up or forceRelay
             val roomId = activeRoomId
             if (!roomId.isNullOrBlank() && (forceRelay || !hasAnyDirectLink())) {
                 postSignalPacketChunked(roomTopic(roomId), packet)
@@ -1366,10 +1623,9 @@ class WebRtcMultiplayerManager(
                         if (next == null) relayJob = null
                         next
                     } ?: break
-                    relayEnvelopePacket(
+                    relayEnvelopePacketToRoomOrInboxes(
                         packet = latest,
-                        candidateFriendCodes = seatToFriendCode.values.toList() +
-                            _hostSeats.value.mapNotNull { it.friendCode }
+                        candidateFriendCodes = hostCandidateFriendCodes()
                     )
                 }
             }
@@ -1607,16 +1863,30 @@ class WebRtcMultiplayerManager(
                 }
                 onHostPeerConnected(seatId)
             }
+            "ICE_CANDIDATE" -> {
+                val cand = packet.iceCandidate ?: return
+                val rtcCand = IceCandidate(cand.sdpMid, cand.sdpMLineIndex, cand.sdp)
+                if (_role.value == MultiplayerRole.HOST) {
+                    val seatId = packet.seatPlayerId
+                        ?: seatToFriendCode.entries.firstOrNull { it.value.equals(senderCode, ignoreCase = true) }?.key
+                        ?: return
+                    runCatching { hostPeerConnections[seatId]?.addIceCandidate(rtcCand) }
+                } else if (_role.value == MultiplayerRole.GUEST) {
+                    runCatching { guestPeerConnection?.addIceCandidate(rtcCand) }
+                }
+            }
             "ENVELOPE" -> {
                 val base64 = packet.envelopeBase64 ?: return
-                val envelope = runCatching {
-                    NetworkEnvelopeCodec.decodeFromBase64Gzip(base64)
-                }.getOrNull() ?: return
-                handleDecodedEnvelope(
-                    envelope = envelope,
-                    senderFriendCode = senderCode,
-                    seatHint = packet.seatPlayerId
-                )
+                scope.launch(Dispatchers.Default) {
+                    val envelope = runCatching {
+                        NetworkEnvelopeCodec.decodeFromBase64Gzip(base64)
+                    }.getOrNull() ?: return@launch
+                    handleDecodedEnvelope(
+                        envelope = envelope,
+                        senderFriendCode = senderCode,
+                        seatHint = packet.seatPlayerId
+                    )
+                }
             }
         }
     }
@@ -1647,8 +1917,34 @@ class WebRtcMultiplayerManager(
                             errorMessage = null
                         )
                     }
-                    onHostReceivedActionRequest(envelope.senderPlayerId, envelope.action)
+                    onHostReceivedActionRequest(envelope.senderPlayerId, envelope.action, envelope.clientActionId)
                 }
+            }
+            is NetworkEnvelope.AppliedAction -> {
+                if (_role.value == MultiplayerRole.HOST) return
+                val incomingMatchId = envelope.matchId
+                hostPresenceLeaseMs = System.currentTimeMillis()
+                if (envelope.elapsedMatchSeconds > 0L) {
+                    localMatchElapsedSeconds = maxOf(localMatchElapsedSeconds, envelope.elapsedMatchSeconds)
+                    onPeerElapsedTimeSynced(envelope.elapsedMatchSeconds)
+                }
+                if (guestLastMatchId != incomingMatchId || guestLastSeq <= 0L) {
+                    triggerThrottledGapSync()
+                    return
+                }
+                if (envelope.seq <= guestLastSeq) return
+                if (envelope.seq > guestLastSeq + 1L) {
+                    // Sequence gap detected — request authoritative full snapshot from Host
+                    triggerThrottledGapSync()
+                    return
+                }
+                guestLastSeq = envelope.seq
+                _role.value = MultiplayerRole.GUEST
+                _guestStatus.value = PeerSeatStatus.CONNECTED
+                if (!senderFriendCode.isNullOrBlank()) {
+                    connectedHostFriendCode = senderFriendCode
+                }
+                onGuestReceivedAppliedAction(envelope)
             }
             is NetworkEnvelope.SyncRequest -> {
                 if (_role.value == MultiplayerRole.HOST) {
@@ -1690,10 +1986,19 @@ class WebRtcMultiplayerManager(
                     onPeerElapsedTimeSynced(envelope.matchState.elapsedMatchSeconds)
                 }
 
-                // This device is a GUEST on the Host's shared match — pick our seat from the snapshot
+                // Deterministically resolve Guest seat via friendCode first, then current seat, then fallback
+                val myCode = _localFriendCode.value
                 val playerIds = envelope.matchState.players.map { it.playerId }
+                val matchedByFriendCode = if (myCode.isNotEmpty()) {
+                    envelope.matchState.players.firstOrNull {
+                        it.playerId != "player_1" && it.friendCode.equals(myCode, ignoreCase = true)
+                    }?.playerId
+                } else {
+                    null
+                }
                 val currentSeat = _localSeatPlayerId.value
                 val guestSeatId = when {
+                    matchedByFriendCode != null -> matchedByFriendCode
                     currentSeat != "player_1" && currentSeat in playerIds -> currentSeat
                     "opponent_1" in playerIds -> "opponent_1"
                     else -> playerIds.firstOrNull { it != "player_1" } ?: "opponent_1"
@@ -1705,7 +2010,7 @@ class WebRtcMultiplayerManager(
                     connectedHostFriendCode = senderFriendCode
                 }
                 _guestStatus.value = PeerSeatStatus.CONNECTED
-                onGuestReceivedStateSnapshot(envelope.matchState)
+                onGuestReceivedStateSnapshot(envelope.matchState, envelope.lastAckedClientActionIds)
 
                 // If we haven't sent our deck (`JoinSeat`) for this matchId yet, send it now so the Host loads our real deck!
                 val matchId = envelope.matchState.matchId
@@ -1801,12 +2106,20 @@ class WebRtcMultiplayerManager(
                 if (_role.value != MultiplayerRole.HOST) {
                     _role.value = MultiplayerRole.GUEST
                     refreshTransportLabel()
-                    val nonHostSeats = envelope.roomState.seats.filter { !it.isHost }.map { it.seatPlayerId }
+                    val myCode = _localFriendCode.value
+                    val nonHostSeats = envelope.roomState.seats.filter { !it.isHost }
+                    val nonHostIds = nonHostSeats.map { it.seatPlayerId }
+                    val matchedByFriendCode = if (myCode.isNotEmpty()) {
+                        nonHostSeats.firstOrNull { it.friendCode.equals(myCode, ignoreCase = true) }?.seatPlayerId
+                    } else {
+                        null
+                    }
                     val currentSeat = _localSeatPlayerId.value
                     val guestSeatId = when {
-                        currentSeat != "player_1" && currentSeat in nonHostSeats -> currentSeat
-                        "opponent_1" in nonHostSeats -> "opponent_1"
-                        else -> nonHostSeats.firstOrNull() ?: "opponent_1"
+                        matchedByFriendCode != null -> matchedByFriendCode
+                        currentSeat != "player_1" && currentSeat in nonHostIds -> currentSeat
+                        "opponent_1" in nonHostIds -> "opponent_1"
+                        else -> nonHostIds.firstOrNull() ?: "opponent_1"
                     }
                     _localSeatPlayerId.value = guestSeatId
                     if (!senderFriendCode.isNullOrBlank()) {
@@ -1898,6 +2211,13 @@ class WebRtcMultiplayerManager(
         }
     }
 
+    private fun triggerThrottledGapSync() {
+        val now = System.currentTimeMillis()
+        if (now - lastGuestGapSyncMs < 500L) return
+        lastGuestGapSyncMs = now
+        requestFullSyncFromHost()
+    }
+
     private fun startLanServicesIfNeeded() {
         if (lanServerSocket == null) {
             scope.launch {
@@ -1910,7 +2230,7 @@ class WebRtcMultiplayerManager(
                         handleLanSocketConnection(
                             socket = client,
                             peerFriendCodeHint = null,
-                            seatPlayerIdHint = "opponent_1",
+                            seatPlayerIdHint = null,
                             initiatedAsHost = false
                         )
                     }
@@ -1993,7 +2313,7 @@ class WebRtcMultiplayerManager(
     ) {
         scope.launch {
             runCatching {
-                val socket = Socket(ip, port)
+                val socket = Socket(ip, port).apply { tcpNoDelay = true }
                 handleLanSocketConnection(
                     socket = socket,
                     peerFriendCodeHint = peerFriendCode,
@@ -2007,32 +2327,40 @@ class WebRtcMultiplayerManager(
     private fun handleLanSocketConnection(
         socket: Socket,
         peerFriendCodeHint: String?,
-        seatPlayerIdHint: String,
+        seatPlayerIdHint: String?,
         initiatedAsHost: Boolean
     ) {
         scope.launch {
+            runCatching { socket.tcpNoDelay = true }
             val socketKey = "${socket.inetAddress?.hostAddress}:${socket.port}"
-            var boundSeatId = seatPlayerIdHint
-            var boundFriendCode = peerFriendCodeHint
+            var boundSeatId: String? = seatPlayerIdHint
+            var boundFriendCode: String? = peerFriendCodeHint
             runCatching {
                 val writer = PrintWriter(socket.getOutputStream(), true)
                 val reader = BufferedReader(InputStreamReader(socket.getInputStream(), Charsets.UTF_8))
                 activeLanWriters[socketKey] = writer
 
-                if (!boundFriendCode.isNullOrBlank()) {
-                    lanWriterFriendCodes[socketKey] = boundFriendCode
+                val initialFriendCode = boundFriendCode
+                if (!initialFriendCode.isNullOrBlank()) {
+                    lanWriterFriendCodes[socketKey] = initialFriendCode
+                }
+                val initialSeatId = boundSeatId
+                if (!initialSeatId.isNullOrBlank()) {
+                    lanWriterSeatIds[socketKey] = initialSeatId
                 }
                 refreshTransportLabel()
 
                 // Send our identity & seat binding
-                writer.println("HELLO_LAN:${_localFriendCode.value}:$boundSeatId:${if (initiatedAsHost) "HOST" else "PEER"}")
+                val myHelloSeat = boundSeatId ?: _localSeatPlayerId.value
+                writer.println("HELLO_LAN:${_localFriendCode.value}:$myHelloSeat:${if (initiatedAsHost) "HOST" else "PEER"}")
                 writer.flush()
 
-                if (initiatedAsHost) {
-                    updateHostSeat(boundSeatId) {
+                if (initiatedAsHost && !boundSeatId.isNullOrBlank()) {
+                    updateHostSeat(boundSeatId!!) {
                         it.copy(status = PeerSeatStatus.CONNECTED, errorMessage = null)
                     }
-                    onHostPeerConnected(boundSeatId)
+                    refreshTransportLabel()
+                    onHostPeerConnected(boundSeatId!!)
                 }
 
                 while (isActive && !socket.isClosed) {
@@ -2047,30 +2375,52 @@ class WebRtcMultiplayerManager(
                                 boundFriendCode = remoteCode
                                 lanWriterFriendCodes[socketKey] = remoteCode
                             }
-                            if (remoteSeat != null) {
-                                boundSeatId = remoteSeat
-                            }
                             if (remoteMode == "HOST") {
                                 connectedHostFriendCode = remoteCode
+                                if (remoteSeat != null && remoteSeat != "player_1") {
+                                    boundSeatId = remoteSeat
+                                    lanWriterSeatIds[socketKey] = remoteSeat
+                                }
                             } else if (_role.value == MultiplayerRole.HOST) {
-                                updateHostSeat(boundSeatId) {
+                                // Match by friendCode first so 3-4P LAN connections never collide on opponent_1!
+                                val resolvedSeat = remoteCode?.let { rc ->
+                                    seatToFriendCode.entries.firstOrNull {
+                                        it.value.equals(rc, ignoreCase = true)
+                                    }?.key ?: _hostSeats.value.firstOrNull {
+                                        it.friendCode.equals(rc, ignoreCase = true)
+                                    }?.seatPlayerId
+                                } ?: remoteSeat?.takeIf { it != "player_1" }
+                                    ?: boundSeatId
+                                    ?: "opponent_1"
+
+                                boundSeatId = resolvedSeat
+                                lanWriterSeatIds[socketKey] = resolvedSeat
+                                if (remoteCode != null) {
+                                    seatToFriendCode[resolvedSeat] = remoteCode
+                                }
+                                updateHostSeat(resolvedSeat) {
                                     it.copy(
                                         status = PeerSeatStatus.CONNECTED,
                                         friendCode = remoteCode ?: it.friendCode,
                                         errorMessage = null
                                     )
                                 }
-                                onHostPeerConnected(boundSeatId)
+                                refreshTransportLabel()
+                                onHostPeerConnected(resolvedSeat)
                             }
                         }
                         line.startsWith("ENV:") -> {
                             val b64 = line.removePrefix("ENV:").trim()
-                            val env = runCatching { NetworkEnvelopeCodec.decodeFromBase64Gzip(b64) }.getOrNull()
-                            if (env != null) {
+                            val capturedCode = boundFriendCode
+                            val capturedSeat = boundSeatId
+                            scope.launch(Dispatchers.Default) {
+                                val env = runCatching {
+                                    NetworkEnvelopeCodec.decodeFromBase64Gzip(b64)
+                                }.getOrNull() ?: return@launch
                                 handleDecodedEnvelope(
                                     envelope = env,
-                                    senderFriendCode = boundFriendCode,
-                                    seatHint = boundSeatId
+                                    senderFriendCode = capturedCode,
+                                    seatHint = capturedSeat
                                 )
                             }
                         }
@@ -2079,15 +2429,17 @@ class WebRtcMultiplayerManager(
             }
             activeLanWriters.remove(socketKey)
             lanWriterFriendCodes.remove(socketKey)
+            lanWriterSeatIds.remove(socketKey)
             runCatching { socket.close() }
             refreshTransportLabel()
             val finalCode = boundFriendCode
-            if (_role.value == MultiplayerRole.HOST) {
-                val stillDirect = hostDataChannels[boundSeatId].isOpenSafe() ||
+            val finalSeat = boundSeatId
+            if (_role.value == MultiplayerRole.HOST && !finalSeat.isNullOrBlank()) {
+                val stillDirect = hostDataChannels[finalSeat].isOpenSafe() ||
                     (!finalCode.isNullOrBlank() && lanWriterFriendCodes.values.any { it.equals(finalCode, ignoreCase = true) })
                 if (!stillDirect) {
-                    remotePresentGuestSeats.remove(boundSeatId)
-                    updateHostSeat(boundSeatId) {
+                    remotePresentGuestSeats.remove(finalSeat)
+                    updateHostSeat(finalSeat) {
                         it.copy(status = PeerSeatStatus.DISCONNECTED)
                     }
                     recomputeHostPresentPlayerIdsAndBroadcast()
@@ -2103,6 +2455,9 @@ class WebRtcMultiplayerManager(
 
     private fun registerHostDataChannel(seatPlayerId: String, channel: DataChannel) {
         hostDataChannels[seatPlayerId] = channel
+        val reassembler = hostChunkReassemblers.computeIfAbsent(seatPlayerId) {
+            DataChannelChunkCodec.Reassembler()
+        }
         channel.registerObserver(object : DataChannel.Observer {
             override fun onBufferedAmountChange(previousAmount: Long) = Unit
 
@@ -2136,16 +2491,21 @@ class WebRtcMultiplayerManager(
             override fun onMessage(buffer: DataChannel.Buffer) {
                 val bytes = ByteArray(buffer.data.remaining())
                 buffer.data.get(bytes)
-                val envelope = runCatching {
-                    NetworkEnvelopeCodec.decodeFromBytes(bytes, isGzipped = buffer.binary)
-                }.getOrNull() ?: return
-                handleDecodedEnvelope(envelope, seatHint = seatPlayerId)
+                val isBinary = buffer.binary
+                scope.launch(Dispatchers.Default) {
+                    val complete = reassembler.accept(bytes) ?: return@launch
+                    val envelope = runCatching {
+                        NetworkEnvelopeCodec.decodeFromBytes(complete, isGzipped = isBinary)
+                    }.getOrNull() ?: return@launch
+                    handleDecodedEnvelope(envelope, seatHint = seatPlayerId)
+                }
             }
         })
     }
 
     private fun registerGuestDataChannel(assignedSeatId: String, channel: DataChannel) {
         guestDataChannel = channel
+        guestChunkReassembler.clear()
         channel.registerObserver(object : DataChannel.Observer {
             override fun onBufferedAmountChange(previousAmount: Long) = Unit
 
@@ -2171,10 +2531,14 @@ class WebRtcMultiplayerManager(
             override fun onMessage(buffer: DataChannel.Buffer) {
                 val bytes = ByteArray(buffer.data.remaining())
                 buffer.data.get(bytes)
-                val envelope = runCatching {
-                    NetworkEnvelopeCodec.decodeFromBytes(bytes, isGzipped = buffer.binary)
-                }.getOrNull() ?: return
-                handleDecodedEnvelope(envelope, seatHint = assignedSeatId)
+                val isBinary = buffer.binary
+                scope.launch(Dispatchers.Default) {
+                    val complete = guestChunkReassembler.accept(bytes) ?: return@launch
+                    val envelope = runCatching {
+                        NetworkEnvelopeCodec.decodeFromBytes(complete, isGzipped = isBinary)
+                    }.getOrNull() ?: return@launch
+                    handleDecodedEnvelope(envelope, seatHint = assignedSeatId)
+                }
             }
         })
     }
@@ -2190,20 +2554,27 @@ class WebRtcMultiplayerManager(
     private fun closeHostSeat(seatPlayerId: String) {
         runCatching { hostDataChannels.remove(seatPlayerId)?.close() }
         runCatching { hostPeerConnections.remove(seatPlayerId)?.close() }
+        hostChunkReassemblers.remove(seatPlayerId)?.clear()
+    }
+
+    private fun closeLanSocketsForFriendCode(friendCode: String) {
+        val matchingLanKeys = lanWriterFriendCodes.filterValues {
+            it.equals(friendCode, ignoreCase = true)
+        }.keys.toList()
+        for (key in matchingLanKeys) {
+            runCatching { activeLanWriters.remove(key)?.close() }
+            lanWriterFriendCodes.remove(key)
+            lanWriterSeatIds.remove(key)
+        }
     }
 
     fun clearHostGuestSeat(seatPlayerId: String) {
         closeHostSeat(seatPlayerId)
         val removedCode = seatToFriendCode.remove(seatPlayerId)
         remotePresentGuestSeats.remove(seatPlayerId)
+        guestPresenceLeaseMs.remove(seatPlayerId)
         if (!removedCode.isNullOrBlank()) {
-            val matchingLanKeys = lanWriterFriendCodes.filterValues {
-                it.equals(removedCode, ignoreCase = true)
-            }.keys.toList()
-            for (key in matchingLanKeys) {
-                runCatching { activeLanWriters.remove(key)?.close() }
-                lanWriterFriendCodes.remove(key)
-            }
+            closeLanSocketsForFriendCode(removedCode)
         }
         _hostSeats.update { seats ->
             seats.mapIndexed { idx, seat ->
@@ -2212,7 +2583,8 @@ class WebRtcMultiplayerManager(
                         seatPlayerId = seatPlayerId,
                         seatName = "Seat ${idx + 2} (Friend ${idx + 1})",
                         friendCode = null,
-                        status = PeerSeatStatus.IDLE
+                        status = PeerSeatStatus.IDLE,
+                        transportType = PeerTransportType.NONE
                     )
                 } else {
                     seat
@@ -2226,6 +2598,7 @@ class WebRtcMultiplayerManager(
     private fun closeGuestConnection() {
         runCatching { guestDataChannel?.close() }
         guestDataChannel = null
+        guestChunkReassembler.clear()
         runCatching { guestPeerConnection?.close() }
         guestPeerConnection = null
     }
@@ -2240,6 +2613,8 @@ class WebRtcMultiplayerManager(
         }
         activeLanWriters.clear()
         lanWriterFriendCodes.clear()
+        lanWriterSeatIds.clear()
+        seatToFriendCode.clear()
         guestJoinedMatchIds.clear()
         remotePresentGuestSeats.clear()
         guestPresenceLeaseMs.clear()
@@ -2249,6 +2624,7 @@ class WebRtcMultiplayerManager(
         localTabletopMatchId = null
         _presentTabletopPlayerIds.value = emptySet()
         hostLaunchedMatchId = null
+        hostSnapshotSeq = 0L
         guestLastMatchId = null
         guestLastSeq = 0L
         synchronized(relayLock) {
@@ -2293,11 +2669,13 @@ class WebRtcMultiplayerManager(
     }
 
     companion object {
+        const val MAX_PLAYERS = 4
+        const val MAX_GUEST_SEATS = MAX_PLAYERS - 1
         private const val DATA_CHANNEL_LABEL = "mtg-sync"
-        private const val ICE_GATHER_TIMEOUT_MS = 2_500L
+        private const val ICE_GATHER_TIMEOUT_MS = 1_800L
         private const val LAN_UDP_PORT = 45454
         private const val MAX_NTFY_CHUNK_CHARS = 2400
-        private const val SNAPSHOT_RELAY_DEBOUNCE_MS = 600L
+        private const val SNAPSHOT_RELAY_DEBOUNCE_MS = 140L
         private const val PRESENCE_HEARTBEAT_INTERVAL_MS = 1_800L
         private const val PRESENCE_LEASE_TIMEOUT_MS = 5_200L
     }

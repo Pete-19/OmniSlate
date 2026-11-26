@@ -59,12 +59,17 @@ class MainActivity : ComponentActivity() {
                 val incomingInvite by mainViewModel.incomingInvite.collectAsStateWithLifecycle()
                 val incomingRoomMessagePopup by mainViewModel.incomingRoomMessagePopup.collectAsStateWithLifecycle()
                 val matchElapsedSeconds by mainViewModel.matchElapsedSeconds.collectAsStateWithLifecycle()
+                val appSettings by mainViewModel.appSettings.collectAsStateWithLifecycle()
 
                 val onlineFriendCount = remember(savedFriends, onlineFriends) {
                     savedFriends.count { onlineFriends[it.friendCode.uppercase()]?.isOnline == true }
                 }
 
-                ArenaGlobalTouchFeedbackWrapper(modifier = Modifier.fillMaxSize()) {
+                ArenaGlobalTouchFeedbackWrapper(
+                    modifier = Modifier.fillMaxSize(),
+                    enableHapticFeedback = appSettings.hapticFeedbackEnabled,
+                    enableVisualTapFlash = appSettings.tapFlashEnabled
+                ) {
                     if (destination == AppDestination.TABLETOP && activeMatch != null) {
                         val matchState = activeMatch!!
                         TabletopScreen(
@@ -76,6 +81,8 @@ class MainActivity : ComponentActivity() {
                             presentPlayerIds = presentPlayerIds,
                             isGuestPeer = multiplayerRole == MultiplayerRole.GUEST,
                             matchElapsedSeconds = matchElapsedSeconds,
+                            keepScreenOn = appSettings.keepScreenOnTabletop,
+                            showActionTicker = appSettings.showActionTickerOnTabletop,
                             onDispatchAction = mainViewModel::dispatchAction,
                             onSpawnLinkedToken = mainViewModel::spawnLinkedTokenForCard,
                             onSpawnCustomTokens = mainViewModel::spawnCustomTokens,
@@ -84,6 +91,7 @@ class MainActivity : ComponentActivity() {
                             onReturnToRoom = mainViewModel::returnAllPlayersToPostMatchRoom,
                             onRequestSync = mainViewModel::requestBoardSyncFromHost,
                             onTabletopPresenceChanged = mainViewModel::updateLocalTabletopPresence,
+                            onToggleAbsentPlayerExemption = mainViewModel::toggleAbsentPlayerExemption,
                             onOpenMultiplayerLobby = { mainViewModel.enterGameRoom() },
                             onExitToHome = { mainViewModel.navigateTo(AppDestination.HOME) }
                         )

@@ -34,8 +34,13 @@ data class SavedDeck(
     val creatureCount: Int = 0,
     val spellCount: Int = 0,
     val artifactEnchantmentCount: Int = 0,
-    val landCount: Int = 0
-)
+    val landCount: Int = 0,
+    val coverCardName: String? = null,
+    val coverCardImageUri: String? = null
+) {
+    val effectiveCoverImageUri: String?
+        get() = coverCardImageUri ?: commanderImageUri
+}
 
 class MatchPersistenceRepository(
     private val rootFilesDir: File,

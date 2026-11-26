@@ -1,5 +1,6 @@
 package com.phaseshift.app.ui
 
+import android.content.Intent
 import android.provider.OpenableColumns
 import android.util.Log
 import androidx.activity.compose.BackHandler
@@ -90,6 +91,7 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil3.compose.AsyncImage
 import com.phaseshift.app.data.local.OracleCard
+import com.phaseshift.app.data.persistence.BackupFolderInfo
 import com.phaseshift.app.data.persistence.SavedDeck
 import com.phaseshift.app.data.remote.CardPrintingOption
 import com.phaseshift.app.data.remote.SyncProgress
@@ -97,6 +99,7 @@ import com.phaseshift.app.domain.deck.CardSearchFilter
 import com.phaseshift.app.domain.deck.CardSortOption
 import com.phaseshift.app.domain.deck.ColorFilterMode
 import com.phaseshift.app.domain.deck.DeckEditorEntry
+import com.phaseshift.app.domain.deck.DeckExportFormat
 import com.phaseshift.app.domain.deck.DeckZone
 import com.phaseshift.app.domain.deck.MtgColor
 import com.phaseshift.app.domain.deck.OracleSqlQueryBuilder
@@ -128,7 +131,18 @@ fun Slice1Screen(
     val deckImportStatus by viewModel.deckImportStatus.collectAsStateWithLifecycle()
     val isImportingDeck by viewModel.isImportingDeck.collectAsStateWithLifecycle()
     val savedDecks by viewModel.savedDecks.collectAsStateWithLifecycle()
+    val backupFolderInfo by viewModel.backupFolderInfo.collectAsStateWithLifecycle()
+    val deckBackupStatus by viewModel.deckBackupStatus.collectAsStateWithLifecycle()
+    val isSyncingBackupFolder by viewModel.isSyncingBackupFolder.collectAsStateWithLifecycle()
     val selectedSubTab by viewModel.oracleInitialTab.collectAsStateWithLifecycle()
+
+    val backupFolderLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { treeUri ->
+        if (treeUri != null) {
+            viewModel.linkAndSyncBackupFolder(treeUri)
+        }
+    }
 
     val deckFileLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
@@ -141,6 +155,27 @@ fun Slice1Screen(
                 }
             }.getOrNull()
             viewModel.importDeckFromUri(uri, fallbackFileName = fileName)
+        }
+    }
+
+    var pendingExportFileContent by remember { mutableStateOf<Pair<DeckExportFormat, String>?>(null) }
+    val deckExportFileLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("*/*")
+    ) { uri ->
+        val pending = pendingExportFileContent
+        pendingExportFileContent = null
+        if (uri != null && pending != null) {
+            val (format, content) = pending
+            val result = runCatching {
+                context.contentResolver.openOutputStream(uri)?.use { stream ->
+                    stream.write(content.toByteArray(Charsets.UTF_8))
+                } ?: error("Could not open file for writing")
+            }
+            if (result.isSuccess) {
+                viewModel.setDeckEditorStatus("Saved \"${deckEditorName.ifBlank { "Custom Deck" }}\" as .${format.fileExtension}")
+            } else {
+                viewModel.setDeckEditorStatus("Failed to save export file: ${result.exceptionOrNull()?.message ?: "Unknown error"}")
+            }
         }
     }
 
@@ -326,15 +361,6 @@ fun Slice1Screen(
                             onImportFromClipboard = viewModel::importDeckFromClipboardText,
                             onImportFromUrl = viewModel::importDeckFromUrl,
                             savedDecks = savedDecks,
-                            searchQuery = searchQuery,
-                            searchResults = searchResults,
-                            onSearchQueryChange = viewModel::onSearchQueryChange,
-                            onAddCard = { card, zone ->
-                                viewModel.addCardToDeckEditor(card, zone = zone, quantityDelta = 1)
-                            },
-                            onAddCardByName = { name, zone ->
-                                viewModel.addCardByNameToDeckEditor(name, zone = zone, quantity = 1)
-                            },
                             onUpdateQuantity = viewModel::updateDeckEditorEntryQuantity,
                             onMoveZone = viewModel::moveDeckEditorEntryToZone,
                             onInspectCard = { card, contextCards ->
@@ -351,9 +377,28 @@ fun Slice1Screen(
                             onSaveAndEquip = viewModel::saveAndEquipEditorDeck,
                             onNewBlankDeck = { viewModel.startNewBlankDeckInEditor() },
                             onLoadSavedDeck = viewModel::loadSavedDeckIntoEditor,
+                            backupFolderInfo = backupFolderInfo,
+                            deckBackupStatus = deckBackupStatus,
+                            isSyncingBackupFolder = isSyncingBackupFolder,
+                            onPickBackupFolder = { backupFolderLauncher.launch(backupFolderInfo.treeUri) },
+                            onRestoreFromLinkedFolder = viewModel::restoreDecksFromLinkedFolder,
+                            onClearDeckBackupStatus = viewModel::clearDeckBackupStatus,
+                            onRenameSavedDeck = viewModel::renameSavedDeck,
+                            onUpdateSavedDeckCoverCard = viewModel::updateSavedDeckCoverCard,
+                            onLoadCoverCardOptionsForDeck = viewModel::loadCoverCardOptionsForDeck,
+                            onSearchCoverCardOptionsInDb = viewModel::searchCoverCardOptionsInDb,
                             onDeleteSavedDeck = { viewModel.deleteSavedDeck(it.deckId) },
-                            onExportPlaintext = viewModel::exportEditorDeckAsPlaintext,
-                            onExportCockatriceXml = viewModel::exportEditorDeckAsCockatriceXml,
+                            onExportDeck = viewModel::exportEditorDeck,
+                            onSaveExportToFile = { format, content ->
+                                val baseName = deckEditorName.trim()
+                                    .ifEmpty { "Custom_Deck" }
+                                    .replace(Regex("[^A-Za-z0-9._-]+"), "_")
+                                    .trim('_')
+                                    .ifEmpty { "Custom_Deck" }
+                                pendingExportFileContent = format to content
+                                deckExportFileLauncher.launch("$baseName.${format.fileExtension}")
+                            },
+                            onNotifyExportStatus = viewModel::setDeckEditorStatus,
                             onOpenDbBrowser = { viewModel.setOracleTab(0) }
                         )
                     }
@@ -1380,11 +1425,6 @@ private fun DeckBuilderEditorTab(
     onImportFromClipboard: (String, String?) -> Unit,
     onImportFromUrl: (String, String?) -> Unit,
     savedDecks: List<SavedDeck>,
-    searchQuery: String,
-    searchResults: List<OracleCard>,
-    onSearchQueryChange: (String) -> Unit,
-    onAddCard: (OracleCard, DeckZone) -> Unit,
-    onAddCardByName: (String, DeckZone) -> Unit,
     onUpdateQuantity: (DeckEditorEntry, Int) -> Unit,
     onMoveZone: (DeckEditorEntry, DeckZone) -> Unit,
     onInspectCard: (OracleCard, List<OracleCard>) -> Unit,
@@ -1392,19 +1432,31 @@ private fun DeckBuilderEditorTab(
     onSaveAndEquip: () -> Unit,
     onNewBlankDeck: () -> Unit,
     onLoadSavedDeck: (SavedDeck) -> Unit,
+    backupFolderInfo: BackupFolderInfo,
+    deckBackupStatus: String?,
+    isSyncingBackupFolder: Boolean,
+    onPickBackupFolder: () -> Unit,
+    onRestoreFromLinkedFolder: () -> Unit,
+    onClearDeckBackupStatus: () -> Unit,
+    onRenameSavedDeck: (String, String) -> Unit,
+    onUpdateSavedDeckCoverCard: (String, String?, String?) -> Unit,
+    onLoadCoverCardOptionsForDeck: suspend (SavedDeck) -> List<CoverCardOption>,
+    onSearchCoverCardOptionsInDb: suspend (String) -> List<CoverCardOption>,
     onDeleteSavedDeck: (SavedDeck) -> Unit,
-    onExportPlaintext: () -> String,
-    onExportCockatriceXml: () -> String,
+    onExportDeck: (DeckExportFormat) -> String,
+    onSaveExportToFile: (DeckExportFormat, String) -> Unit,
+    onNotifyExportStatus: (String) -> Unit,
     onOpenDbBrowser: () -> Unit
 ) {
+    val context = LocalContext.current
     val clipboardManager = LocalClipboardManager.current
-    val focusManager = LocalFocusManager.current
 
-    var targetAddZone by rememberSaveable { mutableStateOf(DeckZone.MAIN) }
     var editorViewModeIndex by rememberSaveable { mutableIntStateOf(0) } // 0 = Compact, 1 = Detailed
-    var quickAddDropdownExpanded by remember { mutableStateOf(false) }
+    var showDeckManagerDialog by remember { mutableStateOf(false) }
     var showLoadDeckMenu by remember { mutableStateOf(false) }
     var deckPendingDeletion by remember { mutableStateOf<SavedDeck?>(null) }
+    var deckPendingRename by remember { mutableStateOf<SavedDeck?>(null) }
+    var deckPendingCoverChange by remember { mutableStateOf<SavedDeck?>(null) }
     var showExportDialog by remember { mutableStateOf(false) }
     var showClipboardImportDialog by remember { mutableStateOf(false) }
     var showUrlImportDialog by remember { mutableStateOf(false) }
@@ -1456,151 +1508,72 @@ private fun DeckBuilderEditorTab(
         groupedEntries.flatMap { it.value }.mapNotNull { it.card }
     }
 
-    val shouldShowQuickAddMenu =
-        quickAddDropdownExpanded && searchQuery.isNotBlank() && searchResults.isNotEmpty()
-
     val deckStudioListState = rememberLazyListState()
     LazyColumn(
         state = deckStudioListState,
         modifier = Modifier
             .fillMaxSize()
             .arenaLazyVerticalScrollbar(deckStudioListState),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
         contentPadding = PaddingValues(bottom = 16.dp)
     ) {
-        // 1. Deck Metadata, Save & Load Toolbar
+        // 1. Compact Active Deck Header Bar -> Opens Deck Manager Popup (New, Save, Load, Import, Export)
         item {
             ArenaSectionCard {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    OutlinedTextField(
-                        value = deckName,
-                        onValueChange = onDeckNameChange,
-                        label = { Text("Deck Name") },
-                        singleLine = true,
-                        modifier = Modifier.weight(1f)
-                    )
-
-                    Button(
-                        onClick = onSaveAndEquip,
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
-                        modifier = Modifier.height(50.dp),
-                        shape = RoundedCornerShape(12.dp)
-                    ) {
-                        Icon(
-                            imageVector = ArenaIcons.Save,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Save & Equip", fontWeight = FontWeight.Bold)
-                    }
-                }
-
-                // Deck Stats Summary Pills + Actions
-                FlowRow(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    ArenaStatusPill(
-                        text = "Main: $mainCount",
-                        color = MaterialTheme.colorScheme.primary
-                    )
-                    ArenaStatusPill(
-                        text = "Cmdr: $commanderCount",
-                        color = MaterialTheme.colorScheme.secondary
-                    )
-                    ArenaStatusPill(
-                        text = "Sideboard: $sideboardCount",
-                        color = MaterialTheme.colorScheme.tertiary
-                    )
-                }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    OutlinedButton(
-                        onClick = onNewBlankDeck,
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                    Column(
                         modifier = Modifier
                             .weight(1f)
-                            .height(34.dp)
-                    ) {
-                        Text("New Blank", style = MaterialTheme.typography.labelSmall, maxLines = 1)
-                    }
-
-                    OutlinedButton(
-                        onClick = { showLoadDeckMenu = true },
-                        enabled = savedDecks.isNotEmpty(),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(34.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable { showDeckManagerDialog = true }
+                            .padding(end = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
                         Text(
-                            text = if (savedDecks.isNotEmpty()) {
-                                "Load Saved (${savedDecks.size})"
-                            } else {
-                                "Load Saved"
-                            },
-                            style = MaterialTheme.typography.labelSmall,
-                            maxLines = 1
+                            text = deckName.trim().ifEmpty { "Untitled Deck" },
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            ArenaStatusPill(
+                                text = "Main: $mainCount",
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            ArenaStatusPill(
+                                text = "Cmdr: $commanderCount",
+                                color = MaterialTheme.colorScheme.secondary
+                            )
+                            ArenaStatusPill(
+                                text = "SB: $sideboardCount",
+                                color = MaterialTheme.colorScheme.tertiary
+                            )
+                        }
                     }
 
-                    FilledTonalButton(
-                        onClick = { showExportDialog = true },
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(34.dp)
+                    Button(
+                        onClick = { showDeckManagerDialog = true },
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                        modifier = Modifier.height(36.dp),
+                        shape = RoundedCornerShape(10.dp)
                     ) {
-                        Text("Export (.cod)", style = MaterialTheme.typography.labelSmall, maxLines = 1)
+                        Icon(
+                            imageVector = ArenaIcons.Folder,
+                            contentDescription = null,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Deck Menu", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
                     }
-                }
-
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-
-                Text(
-                    text = "Import Deck (.cod, .dec, .txt, Clipboard, or URL)",
-                    style = MaterialTheme.typography.labelMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    ImportActionTile(
-                        label = "File",
-                        sublabel = ".cod / .txt",
-                        icon = ArenaIcons.Folder,
-                        enabled = !isImportingDeck,
-                        onClick = onImportFromFile,
-                        modifier = Modifier.weight(1f)
-                    )
-                    ImportActionTile(
-                        label = "Clipboard",
-                        sublabel = "Paste list",
-                        icon = ArenaIcons.Clipboard,
-                        enabled = !isImportingDeck,
-                        onClick = { showClipboardImportDialog = true },
-                        modifier = Modifier.weight(1f)
-                    )
-                    ImportActionTile(
-                        label = "From URL",
-                        sublabel = "Moxfield / etc",
-                        icon = ArenaIcons.Globe,
-                        enabled = !isImportingDeck,
-                        onClick = { showUrlImportDialog = true },
-                        modifier = Modifier.weight(1f)
-                    )
                 }
 
                 AnimatedVisibility(visible = isImportingDeck) {
@@ -1685,150 +1658,7 @@ private fun DeckBuilderEditorTab(
             }
         }
 
-        // 2. Quick Add Card Bar with Autocomplete Dropdown + Zone Selector
-        item {
-            ArenaSectionCard {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "Add Cards to Deck",
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.Bold
-                    )
-                    TextButton(
-                        onClick = onOpenDbBrowser,
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                        modifier = Modifier.height(28.dp)
-                    ) {
-                        Text("Browse Full DB →", style = MaterialTheme.typography.labelSmall)
-                    }
-                }
-
-                ArenaSegmentedSelector(
-                    options = listOf("→ Maindeck", "→ Sideboard", "→ Commander"),
-                    selectedIndex = when (targetAddZone) {
-                        DeckZone.MAIN -> 0
-                        DeckZone.SIDEBOARD -> 1
-                        DeckZone.COMMANDER -> 2
-                    },
-                    onSelect = { idx ->
-                        targetAddZone = when (idx) {
-                            0 -> DeckZone.MAIN
-                            1 -> DeckZone.SIDEBOARD
-                            else -> DeckZone.COMMANDER
-                        }
-                    }
-                )
-
-                ExposedDropdownMenuBox(
-                    expanded = shouldShowQuickAddMenu,
-                    onExpandedChange = { quickAddDropdownExpanded = it },
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    OutlinedTextField(
-                        value = searchQuery,
-                        onValueChange = {
-                            onSearchQueryChange(it)
-                            quickAddDropdownExpanded = it.isNotBlank()
-                        },
-                        placeholder = { Text("Search card to add to ${targetAddZone.name.lowercase()}...") },
-                        singleLine = true,
-                        leadingIcon = {
-                            Icon(
-                                imageVector = ArenaIcons.Plus,
-                                contentDescription = null,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        },
-                        trailingIcon = {
-                            if (searchQuery.isNotBlank()) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    TextButton(
-                                        onClick = {
-                                            onAddCardByName(searchQuery, targetAddZone)
-                                            onSearchQueryChange("")
-                                            quickAddDropdownExpanded = false
-                                        }
-                                    ) {
-                                        Text("Add")
-                                    }
-                                    IconButton(
-                                        onClick = {
-                                            onSearchQueryChange("")
-                                            quickAddDropdownExpanded = false
-                                        }
-                                    ) {
-                                        Icon(
-                                            imageVector = ArenaIcons.Close,
-                                            contentDescription = "Clear",
-                                            modifier = Modifier.size(15.dp)
-                                        )
-                                    }
-                                }
-                            }
-                        },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .menuAnchor(ExposedDropdownMenuAnchorType.PrimaryEditable)
-                    )
-
-                    ExposedDropdownMenu(
-                        expanded = shouldShowQuickAddMenu,
-                        onDismissRequest = { quickAddDropdownExpanded = false },
-                        modifier = Modifier.heightIn(max = 280.dp),
-                        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
-                    ) {
-                        searchResults.take(20).forEach { card ->
-                            DropdownMenuItem(
-                                text = {
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Column(modifier = Modifier.weight(1f)) {
-                                            Text(
-                                                text = card.name,
-                                                style = MaterialTheme.typography.bodyMedium,
-                                                fontWeight = FontWeight.Bold,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
-                                            Text(
-                                                text = card.typeLine,
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
-                                        }
-                                        if (!card.manaCost.isNullOrBlank()) {
-                                            Spacer(modifier = Modifier.width(8.dp))
-                                            ManaCostPipsRow(
-                                                manaCost = card.manaCost,
-                                                pipSize = 16.dp,
-                                                spacing = 2.dp
-                                            )
-                                        }
-                                    }
-                                },
-                                onClick = {
-                                    onAddCard(card, targetAddZone)
-                                    onSearchQueryChange("")
-                                    quickAddDropdownExpanded = false
-                                    focusManager.clearFocus()
-                                }
-                            )
-                        }
-                    }
-                }
-            }
-        }
-
-        // 3. Comprehensive Deck Analytics & Stats Card
+        // 2. Comprehensive Deck Analytics & Stats Card
         if (entries.isNotEmpty()) {
             item {
                 DeckStatsAndAnalyticsCard(
@@ -1838,12 +1668,12 @@ private fun DeckBuilderEditorTab(
             }
         }
 
-        // 4. Categorized Decklist Editor Rows (Compact or Detailed View)
+        // 3. Categorized Decklist Editor Rows (Compact or Detailed View)
         if (entries.isEmpty()) {
             item {
                 ArenaSectionCard {
                     Text(
-                        text = "Your deck is currently empty. Search above, import a decklist, or open DB Search to add cards to your Maindeck, Sideboard, or Command Zone.",
+                        text = "Your deck is currently empty. Tap Deck Menu to load or import a decklist, or switch to the Card Search tab to add cards.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -1946,6 +1776,207 @@ private fun DeckBuilderEditorTab(
         }
     }
 
+    if (showDeckManagerDialog) {
+        Dialog(
+            onDismissRequest = { showDeckManagerDialog = false },
+            properties = DialogProperties(usePlatformDefaultWidth = false)
+        ) {
+            Surface(
+                shape = RoundedCornerShape(18.dp),
+                color = MaterialTheme.colorScheme.surface,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                shadowElevation = 16.dp,
+                modifier = Modifier
+                    .fillMaxWidth(0.92f)
+                    .heightIn(max = 560.dp)
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp)
+                        .verticalScrollWithIndicator(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column {
+                            Text(
+                                text = "Deck Menu",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.ExtraBold
+                            )
+                            Text(
+                                text = "Save, load, create, import, or export decks",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        IconButton(
+                            onClick = { showDeckManagerDialog = false },
+                            modifier = Modifier.size(30.dp)
+                        ) {
+                            Icon(
+                                imageVector = ArenaIcons.Close,
+                                contentDescription = "Close Deck Menu",
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+
+                    OutlinedTextField(
+                        value = deckName,
+                        onValueChange = onDeckNameChange,
+                        label = { Text("Deck Name") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    Button(
+                        onClick = {
+                            onSaveAndEquip()
+                            showDeckManagerDialog = false
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(44.dp),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Icon(
+                            imageVector = ArenaIcons.Save,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Save & Equip Deck", fontWeight = FontWeight.Bold)
+                    }
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                    Text(
+                        text = "Deck Actions",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                onNewBlankDeck()
+                                showDeckManagerDialog = false
+                            },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(38.dp)
+                        ) {
+                            Text("New Blank", style = MaterialTheme.typography.labelSmall, maxLines = 1)
+                        }
+
+                        OutlinedButton(
+                            onClick = {
+                                showDeckManagerDialog = false
+                                showLoadDeckMenu = true
+                            },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(38.dp)
+                        ) {
+                            Text(
+                                text = if (savedDecks.isNotEmpty()) {
+                                    "Load (${savedDecks.size})"
+                                } else {
+                                    "Load Saved"
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                maxLines = 1
+                            )
+                        }
+
+                        FilledTonalButton(
+                            onClick = {
+                                showDeckManagerDialog = false
+                                showExportDialog = true
+                            },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(38.dp)
+                        ) {
+                            Text("Export", style = MaterialTheme.typography.labelSmall, maxLines = 1)
+                        }
+                    }
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Import Deck",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Text(
+                            text = ".cod • .dec • .txt • URL",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        ImportActionTile(
+                            label = "File",
+                            sublabel = ".cod / .txt",
+                            icon = ArenaIcons.Folder,
+                            enabled = !isImportingDeck,
+                            onClick = {
+                                showDeckManagerDialog = false
+                                onImportFromFile()
+                            },
+                            modifier = Modifier.weight(1f)
+                        )
+                        ImportActionTile(
+                            label = "Clipboard",
+                            sublabel = "Paste list",
+                            icon = ArenaIcons.Clipboard,
+                            enabled = !isImportingDeck,
+                            onClick = {
+                                showDeckManagerDialog = false
+                                showClipboardImportDialog = true
+                            },
+                            modifier = Modifier.weight(1f)
+                        )
+                        ImportActionTile(
+                            label = "From URL",
+                            sublabel = "Moxfield / etc",
+                            icon = ArenaIcons.Globe,
+                            enabled = !isImportingDeck,
+                            onClick = {
+                                showDeckManagerDialog = false
+                                showUrlImportDialog = true
+                            },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+            }
+        }
+    }
+
     if (showLoadDeckMenu) {
         SavedDecksPopupModal(
             savedDecks = savedDecks,
@@ -1961,12 +1992,39 @@ private fun DeckBuilderEditorTab(
                 onLoadSavedDeck(saved)
                 showLoadDeckMenu = false
             },
+            onRenameDeck = { saved -> deckPendingRename = saved },
+            onChangeCoverCard = { saved -> deckPendingCoverChange = saved },
             onDeleteDeck = { saved -> deckPendingDeletion = saved },
-            onBuildOrImportNew = {
-                onNewBlankDeck()
-                showLoadDeckMenu = false
-            },
             onDismiss = { showLoadDeckMenu = false }
+        )
+    }
+
+    val pendingRenameSaved = deckPendingRename
+    if (pendingRenameSaved != null) {
+        RenameSavedDeckDialog(
+            deck = pendingRenameSaved,
+            existingDeckNames = savedDecks
+                .filter { it.deckId != pendingRenameSaved.deckId }
+                .map { it.name },
+            onConfirmRename = { newName ->
+                onRenameSavedDeck(pendingRenameSaved.deckId, newName)
+                deckPendingRename = null
+            },
+            onDismiss = { deckPendingRename = null }
+        )
+    }
+
+    val pendingCoverSaved = deckPendingCoverChange
+    if (pendingCoverSaved != null) {
+        ChangeDeckCoverCardDialog(
+            deck = pendingCoverSaved,
+            onLoadDeckCards = onLoadCoverCardOptionsForDeck,
+            onSearchDbCards = onSearchCoverCardOptionsInDb,
+            onSelectCoverCard = { cardName, imageUri ->
+                onUpdateSavedDeckCoverCard(pendingCoverSaved.deckId, cardName, imageUri)
+                deckPendingCoverChange = null
+            },
+            onDismiss = { deckPendingCoverChange = null }
         )
     }
 
@@ -2099,28 +2157,155 @@ private fun DeckBuilderEditorTab(
     }
 
     if (showExportDialog) {
-        AlertDialog(
+        var selectedFormat by rememberSaveable { mutableStateOf(DeckExportFormat.PLAINTEXT_FULL) }
+        val cleanTitle = deckName.trim().ifEmpty { "Custom Deck" }
+        val exportFormatScrollState = rememberScrollState()
+
+        Dialog(
             onDismissRequest = { showExportDialog = false },
-            title = {
-                Text(
-                    text = "Export \"$deckName\"",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold
-                )
-            },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text(
-                        text = "Copy your edited deck to the clipboard in MTGA/Moxfield Plaintext or Cockatrice XML (.cod) format.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+            properties = DialogProperties(usePlatformDefaultWidth = false)
+        ) {
+            Surface(
+                shape = RoundedCornerShape(24.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                modifier = Modifier
+                    .fillMaxWidth(0.94f)
+                    .heightIn(max = 680.dp)
+                    .padding(vertical = 8.dp)
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Export \"$cleanTitle\"",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.ExtraBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = "Choose a format, then copy, save, or share",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        IconButton(
+                            onClick = { showExportDialog = false },
+                            modifier = Modifier.size(32.dp)
+                        ) {
+                            Icon(
+                                imageVector = ArenaIcons.Close,
+                                contentDescription = "Close",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f, fill = false)
+                            .verticalScrollWithIndicator(exportFormatScrollState)
+                            .padding(end = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        DeckExportFormat.entries.forEach { format ->
+                            val isSelected = selectedFormat == format
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = if (isSelected) {
+                                    MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f)
+                                } else {
+                                    MaterialTheme.colorScheme.surfaceContainer
+                                },
+                                border = BorderStroke(
+                                    width = if (isSelected) 1.5.dp else 1.dp,
+                                    color = if (isSelected) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.outlineVariant
+                                    }
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .clickable { selectedFormat = format }
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(
+                                        modifier = Modifier.weight(1f),
+                                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            Text(
+                                                text = format.displayName,
+                                                style = MaterialTheme.typography.labelLarge,
+                                                fontWeight = FontWeight.Bold,
+                                                color = MaterialTheme.colorScheme.onSurface
+                                            )
+                                            ArenaStatusPill(
+                                                text = ".${format.fileExtension}",
+                                                color = if (isSelected) {
+                                                    MaterialTheme.colorScheme.primary
+                                                } else {
+                                                    MaterialTheme.colorScheme.secondary
+                                                }
+                                            )
+                                        }
+                                        Text(
+                                            text = format.description,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    if (isSelected) {
+                                        Icon(
+                                            imageVector = ArenaIcons.Check,
+                                            contentDescription = "Selected",
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
                     Button(
                         onClick = {
-                            clipboardManager.setText(AnnotatedString(onExportPlaintext()))
+                            val exported = onExportDeck(selectedFormat)
+                            clipboardManager.setText(AnnotatedString(exported))
+                            onNotifyExportStatus("Copied \"$cleanTitle\" (${selectedFormat.displayName})")
                             showExportDialog = false
                         },
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(42.dp),
+                        shape = RoundedCornerShape(12.dp)
                     ) {
                         Icon(
                             imageVector = ArenaIcons.Copy,
@@ -2128,31 +2313,70 @@ private fun DeckBuilderEditorTab(
                             modifier = Modifier.size(16.dp)
                         )
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("Copy Plaintext (.txt / MTGA)")
-                    }
-                    FilledTonalButton(
-                        onClick = {
-                            clipboardManager.setText(AnnotatedString(onExportCockatriceXml()))
-                            showExportDialog = false
-                        },
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Icon(
-                            imageVector = ArenaIcons.Copy,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp)
+                        Text(
+                            text = "Copy to Clipboard (.${selectedFormat.fileExtension})",
+                            fontWeight = FontWeight.Bold
                         )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Copy Cockatrice XML (.cod)")
                     }
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = { showExportDialog = false }) {
-                    Text("Close")
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        FilledTonalButton(
+                            onClick = {
+                                val exported = onExportDeck(selectedFormat)
+                                showExportDialog = false
+                                onSaveExportToFile(selectedFormat, exported)
+                            },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(40.dp),
+                            shape = RoundedCornerShape(12.dp)
+                        ) {
+                            Icon(
+                                imageVector = ArenaIcons.Download,
+                                contentDescription = null,
+                                modifier = Modifier.size(15.dp)
+                            )
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Text("Save File", maxLines = 1, fontWeight = FontWeight.SemiBold)
+                        }
+
+                        OutlinedButton(
+                            onClick = {
+                                val exported = onExportDeck(selectedFormat)
+                                val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                                    type = "text/plain"
+                                    putExtra(Intent.EXTRA_SUBJECT, "$cleanTitle (.${selectedFormat.fileExtension})")
+                                    putExtra(Intent.EXTRA_TEXT, exported)
+                                }
+                                runCatching {
+                                    context.startActivity(
+                                        Intent.createChooser(sendIntent, "Share $cleanTitle")
+                                    )
+                                }
+                                showExportDialog = false
+                            },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(40.dp),
+                            shape = RoundedCornerShape(12.dp)
+                        ) {
+                            Icon(
+                                imageVector = ArenaIcons.Share,
+                                contentDescription = null,
+                                modifier = Modifier.size(15.dp)
+                            )
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Text("Share", maxLines = 1, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
                 }
             }
-        )
+        }
     }
 }
 
@@ -2376,7 +2600,7 @@ private fun DeckStatsAndAnalyticsCard(
     entries: List<DeckEditorEntry>,
     curveCounts: List<Int>
 ) {
-    var analyticsExpanded by rememberSaveable { mutableStateOf(true) }
+    var analyticsExpanded by rememberSaveable { mutableStateOf(false) }
 
     val stats = remember(entries) {
         val activeEntries = entries.filter { it.zone != DeckZone.SIDEBOARD }
@@ -2512,156 +2736,190 @@ private fun DeckStatsAndAnalyticsCard(
     val maxBucket = (curveCounts.maxOrNull() ?: 1).coerceAtLeast(1)
     val totalColoredPips = stats.pipCounts.values.sum().coerceAtLeast(1)
 
-    ArenaSectionCard(contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp)) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = "Deck Stats & Analytics",
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.ExtraBold,
-                    color = MaterialTheme.colorScheme.onSurface
-                )
-                Text(
-                    text = "${stats.totalActiveCards} cards (${stats.uniqueCards} unique) • Avg MV ${
-                        String.format(Locale.US, "%.2f", stats.avgCmc)
-                    }",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-            TextButton(
-                onClick = { analyticsExpanded = !analyticsExpanded },
-                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                modifier = Modifier.height(28.dp)
-            ) {
-                Text(
-                    text = if (analyticsExpanded) "Hide ▲" else "Details ▼",
-                    style = MaterialTheme.typography.labelSmall
-                )
-            }
-        }
-
-        // Key Metric Tiles Grid (2x2)
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            DeckMetricTile(
-                label = "Avg Mana Value",
-                value = String.format(Locale.US, "%.2f", stats.avgCmc),
-                subvalue = "Total MV: ${stats.totalCmc}",
-                accentColor = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.weight(1f)
-            )
-            DeckMetricTile(
-                label = "Lands vs Spells",
-                value = "${stats.landCount} / ${stats.nonLandCount}",
-                subvalue = "${String.format(Locale.US, "%.0f%%", stats.landPct)} Lands • ${
-                    String.format(Locale.US, "%.0f%%", stats.spellPct)
-                } Spells",
-                accentColor = MaterialTheme.colorScheme.secondary,
-                modifier = Modifier.weight(1f)
-            )
-        }
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            val creatureAvgLabel = if (stats.avgPower != null && stats.avgToughness != null) {
-                "Avg P/T ${String.format(Locale.US, "%.1f/%.1f", stats.avgPower, stats.avgToughness)}"
-            } else {
-                "Combat Bodies"
-            }
-            DeckMetricTile(
-                label = "Creatures",
-                value = "${stats.creatureCount}",
-                subvalue = creatureAvgLabel,
-                accentColor = MaterialTheme.colorScheme.tertiary,
-                modifier = Modifier.weight(1f)
-            )
-            DeckMetricTile(
-                label = "Packages",
-                value = "${stats.rampOrDrawCount} Ramp/Draw",
-                subvalue = "${stats.interactionCount} Removal • ${stats.tokenCreatorCount} Token",
-                accentColor = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.weight(1f)
-            )
-        }
-
-        // Non-Land Mana Curve Bar Chart
-        if (curveCounts.any { it > 0 }) {
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = "Non-Land Mana Curve",
-                    style = MaterialTheme.typography.labelMedium,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                ArenaStatusPill(
-                    text = "Avg ${String.format(Locale.US, "%.2f", stats.avgCmc)}",
-                    color = MaterialTheme.colorScheme.primary
-                )
-            }
+    ArenaSectionCard(
+        contentPadding = PaddingValues(
+            horizontal = 14.dp,
+            vertical = if (analyticsExpanded) 12.dp else 7.dp
+        )
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(74.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.Bottom
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable { analyticsExpanded = !analyticsExpanded }
+                    .padding(vertical = 2.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                curveCounts.forEachIndexed { idx, count ->
-                    val fraction = (count.toFloat() / maxBucket.toFloat()).coerceIn(0.06f, 1f)
-                    Column(
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxHeight(),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.Bottom
+                if (analyticsExpanded) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Deck Stats & Analytics",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = "${stats.totalActiveCards} cards (${stats.uniqueCards} unique) • Avg MV ${
+                                String.format(Locale.US, "%.2f", stats.avgCmc)
+                            }",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                } else {
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Text(
-                            text = if (count > 0) count.toString() else "",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurface,
-                            fontWeight = FontWeight.Bold
+                            text = "Deck Stats",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onSurface
                         )
-                        Spacer(modifier = Modifier.height(2.dp))
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .weight(1f, fill = false)
-                                .height((38.dp * fraction))
-                                .clip(RoundedCornerShape(topStart = 5.dp, topEnd = 5.dp))
-                                .background(
-                                    if (count > 0) MaterialTheme.colorScheme.primary
-                                    else MaterialTheme.colorScheme.surfaceContainerHighest
-                                )
-                        )
-                        Spacer(modifier = Modifier.height(3.dp))
                         Text(
-                            text = if (idx == 7) "7+" else idx.toString(),
+                            text = "${stats.totalActiveCards} cards • MV ${
+                                String.format(Locale.US, "%.2f", stats.avgCmc)
+                            }",
                             style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 }
+                Icon(
+                    imageVector = if (analyticsExpanded) ArenaIcons.ChevronUp else ArenaIcons.ChevronDown,
+                    contentDescription = if (analyticsExpanded) "Collapse deck stats" else "Expand deck stats",
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(16.dp)
+                )
             }
-        }
 
-        AnimatedVisibility(visible = analyticsExpanded) {
-            Column(
-                modifier = Modifier.fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
+            AnimatedVisibility(visible = analyticsExpanded) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                // Key Metric Tiles Grid (2x2)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    DeckMetricTile(
+                        label = "Avg Mana Value",
+                        value = String.format(Locale.US, "%.2f", stats.avgCmc),
+                        subvalue = "Total MV: ${stats.totalCmc}",
+                        accentColor = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.weight(1f)
+                    )
+                    DeckMetricTile(
+                        label = "Lands vs Spells",
+                        value = "${stats.landCount} / ${stats.nonLandCount}",
+                        subvalue = "${String.format(Locale.US, "%.0f%%", stats.landPct)} Lands • ${
+                            String.format(Locale.US, "%.0f%%", stats.spellPct)
+                        } Spells",
+                        accentColor = MaterialTheme.colorScheme.secondary,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    val creatureAvgLabel = if (stats.avgPower != null && stats.avgToughness != null) {
+                        "Avg P/T ${String.format(Locale.US, "%.1f/%.1f", stats.avgPower, stats.avgToughness)}"
+                    } else {
+                        "Combat Bodies"
+                    }
+                    DeckMetricTile(
+                        label = "Creatures",
+                        value = "${stats.creatureCount}",
+                        subvalue = creatureAvgLabel,
+                        accentColor = MaterialTheme.colorScheme.tertiary,
+                        modifier = Modifier.weight(1f)
+                    )
+                    DeckMetricTile(
+                        label = "Packages",
+                        value = "${stats.rampOrDrawCount} Ramp/Draw",
+                        subvalue = "${stats.interactionCount} Removal • ${stats.tokenCreatorCount} Token",
+                        accentColor = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+
+                // Non-Land Mana Curve Bar Chart
+                if (curveCounts.any { it > 0 }) {
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Non-Land Mana Curve",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        ArenaStatusPill(
+                            text = "Avg ${String.format(Locale.US, "%.2f", stats.avgCmc)}",
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(74.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.Bottom
+                    ) {
+                        curveCounts.forEachIndexed { idx, count ->
+                            val fraction = (count.toFloat() / maxBucket.toFloat()).coerceIn(0.06f, 1f)
+                            Column(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxHeight(),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.Bottom
+                            ) {
+                                Text(
+                                    text = if (count > 0) count.toString() else "",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Spacer(modifier = Modifier.height(2.dp))
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .weight(1f, fill = false)
+                                        .height((38.dp * fraction))
+                                        .clip(RoundedCornerShape(topStart = 5.dp, topEnd = 5.dp))
+                                        .background(
+                                            if (count > 0) MaterialTheme.colorScheme.primary
+                                            else MaterialTheme.colorScheme.surfaceContainerHighest
+                                        )
+                                )
+                                Spacer(modifier = Modifier.height(3.dp))
+                                Text(
+                                    text = if (idx == 7) "7+" else idx.toString(),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+                }
+
                 // Mana Pip / Devotion Distribution
                 if (stats.pipCounts.values.any { it > 0 }) {
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
@@ -2753,6 +3011,7 @@ private fun DeckStatsAndAnalyticsCard(
                     }
                 }
             }
+        }
         }
     }
 }

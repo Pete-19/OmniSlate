@@ -398,18 +398,35 @@ internal fun RoomRulesConfigCard(
     }
 }
 
+internal fun seatAccentColor(seatColorIndex: Int): Color {
+    return when (Math.floorMod(seatColorIndex, 4)) {
+        0 -> Color(0xFF38BDF8) // Cyan (Seat 1 / Host)
+        1 -> Color(0xFFF43F5E) // Crimson (Seat 2)
+        2 -> Color(0xFF10B981) // Emerald (Seat 3)
+        else -> Color(0xFFC084FC) // Violet (Seat 4)
+    }
+}
+
 @Composable
 internal fun RoomSeatCard(
     seat: RoomSeatInfo,
+    seatOrderNumber: Int = 1,
     isLocalSeat: Boolean,
     isDesignatedFirst: Boolean,
+    canManageSeat: Boolean = false,
+    canMoveUp: Boolean = false,
+    canMoveDown: Boolean = false,
+    onMoveUp: () -> Unit = {},
+    onMoveDown: () -> Unit = {},
+    onRemoveOrKick: () -> Unit = {},
     onInspectDeck: (RoomSeatInfo) -> Unit
 ) {
     val summary = seat.deckSummary
+    val seatColor = seatAccentColor(seat.seatColorIndex)
     val borderAccent = when {
         !seat.isConnected -> MaterialTheme.colorScheme.outlineVariant
         seat.isReady -> MaterialTheme.colorScheme.tertiary
-        else -> MaterialTheme.colorScheme.secondary
+        else -> seatColor
     }
 
     Surface(
@@ -419,7 +436,7 @@ internal fun RoomSeatCard(
         } else {
             MaterialTheme.colorScheme.surfaceContainer
         },
-        border = BorderStroke(1.2.dp, borderAccent.copy(alpha = 0.6f)),
+        border = BorderStroke(1.2.dp, borderAccent.copy(alpha = 0.65f)),
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(
@@ -438,6 +455,21 @@ internal fun RoomSeatCard(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     modifier = Modifier.weight(1f)
                 ) {
+                    Box(
+                        modifier = Modifier
+                            .size(18.dp)
+                            .clip(CircleShape)
+                            .background(seatColor.copy(alpha = 0.22f))
+                            .border(1.dp, seatColor.copy(alpha = 0.85f), CircleShape),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = seatOrderNumber.toString(),
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = seatColor
+                        )
+                    }
                     Text(
                         text = buildString {
                             append(seat.displayName)
@@ -461,9 +493,23 @@ internal fun RoomSeatCard(
                 Spacer(modifier = Modifier.width(6.dp))
 
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    if (!seat.isHost && seat.isConnected && !seat.transportLabel.isNullOrBlank()) {
+                        ArenaStatusPill(
+                            text = when {
+                                seat.transportLabel.contains("WebRTC", ignoreCase = true) -> "WebRTC"
+                                seat.transportLabel.contains("Wi-Fi", ignoreCase = true) -> "Wi-Fi"
+                                else -> "Relay"
+                            },
+                            color = when {
+                                seat.transportLabel.contains("WebRTC", ignoreCase = true) ||
+                                    seat.transportLabel.contains("Wi-Fi", ignoreCase = true) -> MaterialTheme.colorScheme.tertiary
+                                else -> MaterialTheme.colorScheme.secondary
+                            }
+                        )
+                    }
                     seat.highRollResult?.let { roll ->
                         ArenaStatusPill(
                             text = "d20: $roll",
@@ -484,6 +530,57 @@ internal fun RoomSeatCard(
                             else -> MaterialTheme.colorScheme.secondary
                         }
                     )
+                    if (canManageSeat && !seat.isHost) {
+                        if (canMoveUp) {
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .clickable(onClick = onMoveUp)
+                            ) {
+                                Text(
+                                    text = "↑",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                )
+                            }
+                        }
+                        if (canMoveDown) {
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .clickable(onClick = onMoveDown)
+                            ) {
+                                Text(
+                                    text = "↓",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                )
+                            }
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.6f),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable(onClick = onRemoveOrKick)
+                        ) {
+                            Text(
+                                text = "✕",
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                color = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
                 }
             }
 
@@ -1956,13 +2053,14 @@ internal fun RoomInviteFriendsDialog(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
+                        val connectedGuests = hostSeats.count { it.status == PeerSeatStatus.CONNECTED }
                         Text(
-                            text = "Invite Friends to Room",
+                            text = "Invite Friends to Room (${1 + connectedGuests}/4 Seats)",
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.ExtraBold
                         )
                         Text(
-                            text = "Confirm friend requests or tap Invite on any confirmed friend",
+                            text = "Invite up to 3 friends for 1v1, 3-player, or 4-player pods",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )

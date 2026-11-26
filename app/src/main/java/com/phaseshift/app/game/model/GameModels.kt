@@ -71,11 +71,14 @@ data class PlayerState(
     val poisonCounters: Int = 0,
     val commanderDamageReceived: Map<String, Int> = emptyMap(),
     val manaPool: Map<String, Int> = emptyMap(),
+    val manaPoolLocked: Boolean = false,
     val energyCounters: Int = 0,
     val experienceCounters: Int = 0,
     val commanderCastCount: Int = 0,
     val stormCount: Int = 0,
-    val revealTopOfLibrary: Boolean = false
+    val revealTopOfLibrary: Boolean = false,
+    val friendCode: String? = null,
+    val seatColorIndex: Int = 0
 ) {
     val commanderTax: Int
         get() = commanderCastCount * 2
@@ -300,8 +303,12 @@ data class MatchState(
     val actionLog: List<GameLogEntry> = emptyList(),
     val activeReveal: RevealedCardsEvent? = null,
     val pendingControlRequest: ControlRequest? = null,
+    val pendingControlRequests: List<ControlRequest> = emptyList(),
     val activePriorityAlert: PriorityAlert? = null,
+    val activePriorityAlerts: List<PriorityAlert> = emptyList(),
     val concededPlayerIds: Set<String> = emptySet(),
+    val eliminationOrder: List<String> = emptyList(),
+    val absentExemptPlayerIds: Set<String> = emptySet(),
     val isMultiplayerMatch: Boolean = false,
     val elapsedMatchSeconds: Long = 0L,
     val lastUpdatedTimestamp: Long = System.currentTimeMillis()
@@ -314,6 +321,19 @@ data class MatchState(
 
     fun stackCards(): List<CardInstance> =
         cards.filter { it.zone == GameZone.STACK }
+
+    fun effectivePriorityAlerts(): List<PriorityAlert> {
+        if (activePriorityAlerts.isNotEmpty()) return activePriorityAlerts
+        return listOfNotNull(activePriorityAlert)
+    }
+
+    fun effectiveControlRequests(): List<ControlRequest> {
+        if (pendingControlRequests.isNotEmpty()) return pendingControlRequests
+        return listOfNotNull(pendingControlRequest)
+    }
+
+    fun activeNonConcededPlayers(): List<PlayerState> =
+        players.filter { it.playerId !in concededPlayerIds }
 }
 
 fun formatMatchTimer(totalSeconds: Long): String {

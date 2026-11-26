@@ -98,6 +98,8 @@ fun GameRoomScreen(
     var showForceLaunchConfirm by remember { mutableStateOf(false) }
     var showLeaveRoomConfirm by remember { mutableStateOf(false) }
     var deckPendingDeletion by remember { mutableStateOf<SavedDeck?>(null) }
+    var deckPendingRename by remember { mutableStateOf<SavedDeck?>(null) }
+    var deckPendingCoverChange by remember { mutableStateOf<SavedDeck?>(null) }
     var showEditLeavesRoomWarning by remember { mutableStateOf(false) }
     var deckPendingEditInBuilder by remember { mutableStateOf<SavedDeck?>(null) }
 
@@ -264,9 +266,10 @@ fun GameRoomScreen(
                 accentColor = MaterialTheme.colorScheme.primary
             ) {
                 val connectedCount = hostSeats.count { it.status == PeerSeatStatus.CONNECTED }
+                val totalSeatsCount = activeRoom?.seats?.size ?: (1 + hostSeats.size)
 
                 ArenaSectionHeader(
-                    title = "Players in Room",
+                    title = "Players in Room ($totalSeatsCount/4)",
                     subtitle = if (role == MultiplayerRole.GUEST) {
                         if (guestStatus == PeerSeatStatus.CONNECTED) {
                             "Connected to Host • Load your deck below & Ready Up"
@@ -274,7 +277,7 @@ fun GameRoomScreen(
                             "Connecting to Host (${guestStatus.label})..."
                         }
                     } else {
-                        "$connectedCount guest${if (connectedCount == 1) "" else "s"} connected"
+                        "${1 + connectedCount}/4 connected • Up to 4 players (1v1, 3P, or 4P pod)"
                     },
                     icon = ArenaIcons.People,
                     accentColor = MaterialTheme.colorScheme.primary,
@@ -302,6 +305,33 @@ fun GameRoomScreen(
                     }
                 )
 
+                if (role != MultiplayerRole.GUEST && !isResumingMatch) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        if (hostSeats.size < 3) {
+                            OutlinedButton(
+                                onClick = viewModel::addRoomGuestSeat,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                modifier = Modifier.height(30.dp)
+                            ) {
+                                Text("+ Add Open Seat (${totalSeatsCount}/4)", style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
+                        if (hostSeats.size >= 2) {
+                            OutlinedButton(
+                                onClick = viewModel::shuffleRoomSeatOrder,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                modifier = Modifier.height(30.dp)
+                            ) {
+                                Text("Shuffle Turn Order", style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
+                    }
+                }
+
                 if (role == MultiplayerRole.GUEST && guestStatus != PeerSeatStatus.CONNECTED) {
                     LinearProgressIndicator(
                         modifier = Modifier
@@ -311,18 +341,27 @@ fun GameRoomScreen(
                 }
 
                 if (activeRoom != null && activeRoom.seats.isNotEmpty()) {
+                    val guestSeatsOnly = activeRoom.seats.filter { !it.isHost }
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        activeRoom.seats.forEach { seat ->
+                        activeRoom.seats.forEachIndexed { idx, seat ->
                             val isDesignatedFirst = when (activeRoom.startingPlayerRule) {
                                 StartingPlayerRule.HOST -> seat.isHost
                                 StartingPlayerRule.SEAT -> activeRoom.designatedFirstPlayerId == seat.seatPlayerId
                                 StartingPlayerRule.LAST_LOSER -> activeRoom.lastLoserSeatId == seat.seatPlayerId
                                 StartingPlayerRule.RANDOM -> false
                             }
+                            val guestIdx = guestSeatsOnly.indexOfFirst { it.seatPlayerId == seat.seatPlayerId }
                             RoomSeatCard(
                                 seat = seat,
+                                seatOrderNumber = idx + 1,
                                 isLocalSeat = seat.seatPlayerId == localSeatPlayerId,
                                 isDesignatedFirst = isDesignatedFirst,
+                                canManageSeat = role != MultiplayerRole.GUEST && !isResumingMatch,
+                                canMoveUp = guestIdx > 0,
+                                canMoveDown = guestIdx >= 0 && guestIdx < guestSeatsOnly.lastIndex,
+                                onMoveUp = { viewModel.moveRoomSeatOrder(seat.seatPlayerId, -1) },
+                                onMoveDown = { viewModel.moveRoomSeatOrder(seat.seatPlayerId, 1) },
+                                onRemoveOrKick = { viewModel.removeOrKickRoomGuestSeat(seat.seatPlayerId) },
                                 onInspectDeck = { inspectedRoomSeat = it }
                             )
                         }
@@ -501,6 +540,8 @@ fun GameRoomScreen(
                                 deckPendingEditInBuilder = equippedSavedDeck
                                 showEditLeavesRoomWarning = true
                             },
+                            onRename = { deckPendingRename = equippedSavedDeck },
+                            onChangeCoverCard = { deckPendingCoverChange = equippedSavedDeck },
                             onDelete = { deckPendingDeletion = equippedSavedDeck }
                         )
                     } else if (totalCards > 0) {
@@ -676,11 +717,9 @@ fun GameRoomScreen(
                 deckPendingEditInBuilder = saved
                 showEditLeavesRoomWarning = true
             },
+            onRenameDeck = { saved -> deckPendingRename = saved },
+            onChangeCoverCard = { saved -> deckPendingCoverChange = saved },
             onDeleteDeck = { saved -> deckPendingDeletion = saved },
-            onBuildOrImportNew = {
-                deckPendingEditInBuilder = null
-                showEditLeavesRoomWarning = true
-            },
             onDismiss = { showSavedDecksPopup = false }
         )
     }
@@ -856,6 +895,35 @@ fun GameRoomScreen(
                     Text("Stay")
                 }
             }
+        )
+    }
+
+    val pendingRenameDeck = deckPendingRename
+    if (pendingRenameDeck != null) {
+        RenameSavedDeckDialog(
+            deck = pendingRenameDeck,
+            existingDeckNames = savedDecks
+                .filter { it.deckId != pendingRenameDeck.deckId }
+                .map { it.name },
+            onConfirmRename = { newName ->
+                viewModel.renameSavedDeck(pendingRenameDeck.deckId, newName)
+                deckPendingRename = null
+            },
+            onDismiss = { deckPendingRename = null }
+        )
+    }
+
+    val pendingCoverDeck = deckPendingCoverChange
+    if (pendingCoverDeck != null) {
+        ChangeDeckCoverCardDialog(
+            deck = pendingCoverDeck,
+            onLoadDeckCards = viewModel::loadCoverCardOptionsForDeck,
+            onSearchDbCards = viewModel::searchCoverCardOptionsInDb,
+            onSelectCoverCard = { cardName, imageUri ->
+                viewModel.updateSavedDeckCoverCard(pendingCoverDeck.deckId, cardName, imageUri)
+                deckPendingCoverChange = null
+            },
+            onDismiss = { deckPendingCoverChange = null }
         )
     }
 

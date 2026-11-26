@@ -337,7 +337,64 @@ data class DeckEditorEntry(
         }
 }
 
+enum class DeckExportFormat(
+    val displayName: String,
+    val fileExtension: String,
+    val mimeType: String,
+    val description: String
+) {
+    PLAINTEXT_FULL(
+        displayName = "MTGA / Moxfield Plaintext",
+        fileExtension = "txt",
+        mimeType = "text/plain",
+        description = "Standard decklist with set codes & printing metadata"
+    ),
+    PLAINTEXT_SIMPLE(
+        displayName = "Simple Card List",
+        fileExtension = "txt",
+        mimeType = "text/plain",
+        description = "Clean quantities & names for Moxfield, Archidekt, or chat"
+    ),
+    COCKATRICE_XML(
+        displayName = "Cockatrice XML",
+        fileExtension = "cod",
+        mimeType = "application/xml",
+        description = "Cockatrice .cod file with zones, sets & custom art URLs"
+    ),
+    MTGO_XML(
+        displayName = "MTGO Deck XML",
+        fileExtension = "dek",
+        mimeType = "application/xml",
+        description = "Magic Online .dek XML format"
+    ),
+    CSV(
+        displayName = "CSV Spreadsheet",
+        fileExtension = "csv",
+        mimeType = "text/csv",
+        description = "Compatible with ManaBox, Archidekt & spreadsheet apps"
+    ),
+    JSON(
+        displayName = "JSON Deck",
+        fileExtension = "json",
+        mimeType = "application/json",
+        description = "Structured JSON export with zones & printing info"
+    )
+}
+
 object DeckSerializer {
+
+    fun export(
+        format: DeckExportFormat,
+        deckName: String,
+        entries: List<DeckEditorEntry>
+    ): String = when (format) {
+        DeckExportFormat.PLAINTEXT_FULL -> toPlaintext(deckName, entries)
+        DeckExportFormat.PLAINTEXT_SIMPLE -> toSimplePlaintext(entries)
+        DeckExportFormat.COCKATRICE_XML -> toCockatriceXml(deckName, entries)
+        DeckExportFormat.MTGO_XML -> toMtgoDekXml(deckName, entries)
+        DeckExportFormat.CSV -> toCsv(entries)
+        DeckExportFormat.JSON -> toJson(deckName, entries)
+    }
 
     private fun formatPlaintextCardLine(entry: DeckEditorEntry): String {
         val code = entry.setCode?.trim()?.uppercase()?.takeIf { it.isNotEmpty() }
@@ -407,27 +464,61 @@ object DeckSerializer {
         return sb.toString().trim()
     }
 
+    fun toSimplePlaintext(
+        entries: List<DeckEditorEntry>
+    ): String {
+        val sb = StringBuilder()
+        val commanders = entries.filter { it.zone == DeckZone.COMMANDER && it.quantity > 0 }
+        val mainboard = entries.filter { it.zone == DeckZone.MAIN && it.quantity > 0 }
+        val sideboard = entries.filter { it.zone == DeckZone.SIDEBOARD && it.quantity > 0 }
+
+        if (commanders.isNotEmpty()) {
+            sb.appendLine("Commander")
+            commanders.forEach { entry ->
+                sb.appendLine("${entry.quantity} ${entry.name}")
+            }
+            sb.appendLine()
+        }
+
+        if (commanders.isNotEmpty() || sideboard.isNotEmpty()) {
+            sb.appendLine("Deck")
+        }
+        mainboard.forEach { entry ->
+            sb.appendLine("${entry.quantity} ${entry.name}")
+        }
+
+        if (sideboard.isNotEmpty()) {
+            sb.appendLine()
+            sb.appendLine("Sideboard")
+            sideboard.forEach { entry ->
+                sb.appendLine("${entry.quantity} ${entry.name}")
+            }
+        }
+
+        return sb.toString().trim()
+    }
+
+    private fun escapeXml(text: String): String = text
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace("\"", "&quot;")
+
     fun toCockatriceXml(
         deckName: String,
         entries: List<DeckEditorEntry>
     ): String {
-        fun esc(text: String): String = text
-            .replace("&", "&amp;")
-            .replace("<", "&lt;")
-            .replace(">", "&gt;")
-            .replace("\"", "&quot;")
-
         fun formatXmlCardTag(entry: DeckEditorEntry): String {
             val extraAttrs = buildString {
-                if (!entry.setCode.isNullOrBlank()) append(""" set="${esc(entry.setCode)}"""")
-                if (!entry.collectorNumber.isNullOrBlank()) append(""" collector="${esc(entry.collectorNumber)}"""")
-                if (!entry.setName.isNullOrBlank()) append(""" setname="${esc(entry.setName)}"""")
+                if (!entry.setCode.isNullOrBlank()) append(""" set="${escapeXml(entry.setCode)}"""")
+                if (!entry.collectorNumber.isNullOrBlank()) append(""" collector="${escapeXml(entry.collectorNumber)}"""")
+                if (!entry.setName.isNullOrBlank()) append(""" setname="${escapeXml(entry.setName)}"""")
                 val img = entry.customImageUri
-                if (!img.isNullOrBlank()) append(""" picURL="${esc(img)}"""")
+                if (!img.isNullOrBlank()) append(""" picURL="${escapeXml(img)}"""")
                 val backImg = entry.customBackImageUri
-                if (!backImg.isNullOrBlank()) append(""" backPicURL="${esc(backImg)}"""")
+                if (!backImg.isNullOrBlank()) append(""" backPicURL="${escapeXml(backImg)}"""")
             }
-            return """        <card number="${entry.quantity}" name="${esc(entry.name)}"$extraAttrs/>"""
+            return """        <card number="${entry.quantity}" name="${escapeXml(entry.name)}"$extraAttrs/>"""
         }
 
         val cleanName = deckName.trim().ifEmpty { "Custom Deck" }
@@ -438,7 +529,7 @@ object DeckSerializer {
         return buildString {
             appendLine("""<?xml version="1.0" encoding="UTF-8"?>""")
             appendLine("""<cockatrice_deck version="1">""")
-            appendLine("""    <deckname>${esc(cleanName)}</deckname>""")
+            appendLine("""    <deckname>${escapeXml(cleanName)}</deckname>""")
             if (commanders.isNotEmpty()) {
                 appendLine("""    <zone name="commander">""")
                 commanders.forEach {
@@ -459,6 +550,114 @@ object DeckSerializer {
                 appendLine("""    </zone>""")
             }
             append("""</cockatrice_deck>""")
+        }
+    }
+
+    fun toMtgoDekXml(
+        deckName: String,
+        entries: List<DeckEditorEntry>
+    ): String {
+        val cleanName = deckName.trim().ifEmpty { "Custom Deck" }
+        val active = entries.filter { it.quantity > 0 }
+        return buildString {
+            appendLine("""<?xml version="1.0" encoding="UTF-8"?>""")
+            appendLine("""<Deck xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" Name="${escapeXml(cleanName)}">""")
+            appendLine("""    <NetDeckName>${escapeXml(cleanName)}</NetDeckName>""")
+            active.forEach { entry ->
+                val isSideboard = entry.zone == DeckZone.SIDEBOARD
+                val annotationAttr = if (entry.zone == DeckZone.COMMANDER) {
+                    """ Annotation="Commander""""
+                } else {
+                    ""
+                }
+                appendLine(
+                    """    <Cards CatID="0" Quantity="${entry.quantity}" Sideboard="$isSideboard" Name="${escapeXml(entry.name)}"$annotationAttr/>"""
+                )
+            }
+            append("""</Deck>""")
+        }
+    }
+
+    fun toCsv(entries: List<DeckEditorEntry>): String {
+        fun escapeCsv(value: String): String {
+            return if (value.contains(',') || value.contains('"') || value.contains('\n')) {
+                "\"${value.replace("\"", "\"\"")}\""
+            } else {
+                value
+            }
+        }
+
+        val sb = StringBuilder()
+        sb.appendLine("Count,Name,Zone,Set,Collector Number,Mana Cost,Type Line")
+        entries.filter { it.quantity > 0 }.forEach { entry ->
+            val zoneLabel = when (entry.zone) {
+                DeckZone.COMMANDER -> "Commander"
+                DeckZone.MAIN -> "Mainboard"
+                DeckZone.SIDEBOARD -> "Sideboard"
+            }
+            val row = listOf(
+                entry.quantity.toString(),
+                entry.name,
+                zoneLabel,
+                entry.setCode.orEmpty(),
+                entry.collectorNumber.orEmpty(),
+                entry.card?.manaCost.orEmpty(),
+                entry.card?.typeLine.orEmpty()
+            ).joinToString(",") { escapeCsv(it) }
+            sb.appendLine(row)
+        }
+        return sb.toString().trim()
+    }
+
+    fun toJson(
+        deckName: String,
+        entries: List<DeckEditorEntry>
+    ): String {
+        fun escapeJson(value: String): String = buildString {
+            for (ch in value) {
+                when (ch) {
+                    '\\' -> append("\\\\")
+                    '"' -> append("\\\"")
+                    '\n' -> append("\\n")
+                    '\r' -> append("\\r")
+                    '\t' -> append("\\t")
+                    else -> append(ch)
+                }
+            }
+        }
+
+        fun formatEntriesArray(list: List<DeckEditorEntry>): String {
+            if (list.isEmpty()) return "[]"
+            return buildString {
+                appendLine("[")
+                list.forEachIndexed { idx, entry ->
+                    val comma = if (idx < list.lastIndex) "," else ""
+                    val extras = buildString {
+                        if (!entry.setCode.isNullOrBlank()) {
+                            append(""", "set": "${escapeJson(entry.setCode)}"""")
+                        }
+                        if (!entry.collectorNumber.isNullOrBlank()) {
+                            append(""", "collectorNumber": "${escapeJson(entry.collectorNumber)}"""")
+                        }
+                    }
+                    appendLine("""    { "quantity": ${entry.quantity}, "name": "${escapeJson(entry.name)}"$extras }$comma""")
+                }
+                append("  ]")
+            }
+        }
+
+        val cleanName = deckName.trim().ifEmpty { "Custom Deck" }
+        val commanders = entries.filter { it.zone == DeckZone.COMMANDER && it.quantity > 0 }
+        val mainboard = entries.filter { it.zone == DeckZone.MAIN && it.quantity > 0 }
+        val sideboard = entries.filter { it.zone == DeckZone.SIDEBOARD && it.quantity > 0 }
+
+        return buildString {
+            appendLine("{")
+            appendLine("""  "name": "${escapeJson(cleanName)}",""")
+            appendLine("""  "commanders": ${formatEntriesArray(commanders)},""")
+            appendLine("""  "mainboard": ${formatEntriesArray(mainboard)},""")
+            appendLine("""  "sideboard": ${formatEntriesArray(sideboard)}""")
+            append("}")
         }
     }
 

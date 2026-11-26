@@ -32,6 +32,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
@@ -176,13 +177,19 @@ internal fun partitionBacklineCards(
     cards: List<CardInstance>
 ): Pair<List<CardInstance>, List<CardInstance>> {
     val (lands, others) = cards.partition { it.isLandCard() }
-    return lands.sortedBy { if (it.isFaceDown) it.instanceId else it.name } to
-        others.sortedBy { if (it.isFaceDown) it.instanceId else it.name }
+    return lands.sortedWith(
+        compareBy<CardInstance>({ if (it.isFaceDown) it.instanceId else it.name.lowercase() }, { it.isTapped })
+    ) to others.sortedWith(
+        compareBy<CardInstance>({ if (it.isFaceDown) it.instanceId else it.name.lowercase() }, { it.isTapped })
+    )
 }
 
 /**
  * Groups identical basic/unmodified lands and identical unmodified tokens into compact Cockatrice stacks,
  * and nests Aura/Equipment cards (`attachedToCardId`) underneath their host permanent.
+ *
+ * Untapped stacks ALWAYS precede tapped stacks for the same card so tapping stacked lands keeps
+ * the remaining untapped stack pinned in the exact tap spot while tapped lands slide over.
  */
 internal fun groupBattlefieldCards(
     laneCards: List<CardInstance>,
@@ -210,12 +217,18 @@ internal fun groupBattlefieldCards(
     }
 
     val result = mutableListOf<BattlefieldVisualGroup>()
-    val stackBuckets = LinkedHashMap<String, MutableList<CardInstance>>()
+    // Preserve first-seen base card order while keeping untapped cards before tapped cards per base key
+    val stackPairs = LinkedHashMap<String, Pair<MutableList<CardInstance>, MutableList<CardInstance>>>()
 
     for (card in rootCards) {
         if (canStack(card)) {
-            val stackKey = "${card.name.lowercase()}|${card.isTapped}|${card.isToken}|${card.power}|${card.toughness}|${card.isTransformed}"
-            stackBuckets.getOrPut(stackKey) { mutableListOf() }.add(card)
+            val baseKey = "${card.name.lowercase()}|${card.isToken}|${card.power}|${card.toughness}|${card.isTransformed}"
+            val pair = stackPairs.getOrPut(baseKey) { mutableListOf<CardInstance>() to mutableListOf<CardInstance>() }
+            if (card.isTapped) {
+                pair.second.add(card)
+            } else {
+                pair.first.add(card)
+            }
         } else {
             result.add(
                 BattlefieldVisualGroup(
@@ -227,14 +240,26 @@ internal fun groupBattlefieldCards(
         }
     }
 
-    for ((_, stacked) in stackBuckets) {
-        result.add(
-            BattlefieldVisualGroup(
-                primaryCard = stacked.first(),
-                stackedCards = stacked,
-                attachedCards = emptyList()
+    for ((_, pair) in stackPairs) {
+        val (untapped, tapped) = pair
+        if (untapped.isNotEmpty()) {
+            result.add(
+                BattlefieldVisualGroup(
+                    primaryCard = untapped.first(),
+                    stackedCards = untapped,
+                    attachedCards = emptyList()
+                )
             )
-        )
+        }
+        if (tapped.isNotEmpty()) {
+            result.add(
+                BattlefieldVisualGroup(
+                    primaryCard = tapped.first(),
+                    stackedCards = tapped,
+                    attachedCards = emptyList()
+                )
+            )
+        }
     }
 
     return result
@@ -291,7 +316,10 @@ fun TabletopScreen(
     onReturnToRoom: () -> Unit = {},
     onRequestSync: () -> Unit = {},
     onTabletopPresenceChanged: (Boolean) -> Unit = {},
+    onToggleAbsentPlayerExemption: (playerId: String, exempt: Boolean) -> Unit = { _, _ -> },
     onOpenMultiplayerLobby: () -> Unit = {},
+    keepScreenOn: Boolean = true,
+    showActionTicker: Boolean = true,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -322,13 +350,18 @@ fun TabletopScreen(
         }
     }
 
-    DisposableEffect(context, view) {
+    DisposableEffect(context, view, keepScreenOn) {
         val activity = context.findActivity()
         val previousOrientation = activity?.requestedOrientation
             ?: ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
 
         val window = activity?.window
+        if (keepScreenOn) {
+            window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            window?.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
         val insetsController = if (window != null) {
             WindowCompat.getInsetsController(window, view)
         } else {
@@ -339,6 +372,7 @@ fun TabletopScreen(
         insetsController?.hide(WindowInsetsCompat.Type.systemBars())
 
         onDispose {
+            window?.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             insetsController?.show(WindowInsetsCompat.Type.systemBars())
             activity?.requestedOrientation = previousOrientation
         }
@@ -351,13 +385,55 @@ fun TabletopScreen(
     val allOpponents = remember(matchState.players, localPlayer.playerId) {
         matchState.players.filter { it.playerId != localPlayer.playerId }
     }
-    var selectedOpponentId by remember(localPlayer.playerId) {
+    val isPodMode = allOpponents.size > 1
+    var focusedOpponentId by remember(matchState.matchId, localPlayer.playerId) {
         mutableStateOf<String?>(null)
     }
+    val activeFocusedOpponent = remember(focusedOpponentId, allOpponents) {
+        focusedOpponentId?.let { id -> allOpponents.firstOrNull { it.playerId == id } }
+    }
 
-    val opponentPlayer = allOpponents.firstOrNull { it.playerId == selectedOpponentId }
+    val opponentPlayer = activeFocusedOpponent
         ?: allOpponents.firstOrNull()
         ?: PlayerState(playerId = MainViewModel.OPPONENT_PLAYER_ID, name = "Goldfish Opponent")
+
+    // Pre-index all cards by (controllerId, zone) once per state update for O(1) 4-player lookups
+    val cardsByPlayerAndZone = remember(matchState.cards) {
+        matchState.cards.groupBy { it.controllerId to it.zone }
+    }
+    val cardControllerById = remember(matchState.cards) {
+        matchState.cards.associate { it.instanceId to it.controllerId }
+    }
+    fun zoneCards(playerId: String, zone: GameZone): List<CardInstance> =
+        cardsByPlayerAndZone[playerId to zone].orEmpty()
+
+    val stackCards = remember(matchState.cards) {
+        matchState.stackCards()
+    }
+
+    val visibleCardIds = remember(
+        cardsByPlayerAndZone,
+        stackCards,
+        localPlayer.playerId,
+        opponentPlayer.playerId,
+        isPodMode,
+        activeFocusedOpponent?.playerId,
+        allOpponents
+    ) {
+        buildSet {
+            zoneCards(localPlayer.playerId, GameZone.BATTLEFIELD).forEach { add(it.instanceId) }
+            stackCards.forEach { add(it.instanceId) }
+            if (!isPodMode) {
+                zoneCards(opponentPlayer.playerId, GameZone.BATTLEFIELD).forEach { add(it.instanceId) }
+            } else if (activeFocusedOpponent != null) {
+                zoneCards(activeFocusedOpponent.playerId, GameZone.BATTLEFIELD).forEach { add(it.instanceId) }
+            } else {
+                allOpponents.forEach { opp ->
+                    zoneCards(opp.playerId, GameZone.BATTLEFIELD).forEach { add(it.instanceId) }
+                }
+            }
+        }
+    }
 
     // UI Overlay & Modal states
     var inspectedCardId by remember { mutableStateOf<String?>(null) }
@@ -458,14 +534,17 @@ fun TabletopScreen(
     }
 
     fun findTargetIdAtOffset(pointInRoot: Offset, excludeId: String): String? {
+        fun isValidInteractiveTarget(id: String): Boolean =
+            id != excludeId && (id.startsWith("PLAYER_") || id in visibleCardIds)
+
         targetBoundsInRoot.entries.firstOrNull { (id, rect) ->
-            id != excludeId && rect.contains(pointInRoot)
+            isValidInteractiveTarget(id) && rect.contains(pointInRoot)
         }?.let { return it.key }
 
         var bestId: String? = null
         var bestDist = 64f
         for ((id, rect) in targetBoundsInRoot) {
-            if (id == excludeId) continue
+            if (!isValidInteractiveTarget(id)) continue
             val center = rect.center
             val dist = hypot(pointInRoot.x - center.x, pointInRoot.y - center.y)
             if (dist < bestDist) {
@@ -522,30 +601,17 @@ fun TabletopScreen(
         matchState.cards.firstOrNull { it.instanceId == inspectedCardId }
     }
 
-    val opponentBattlefield = remember(matchState.cards, opponentPlayer.playerId) {
-        matchState.cardsInZone(opponentPlayer.playerId, GameZone.BATTLEFIELD)
-    }
-    val opponentLibrary = remember(matchState.cards, opponentPlayer.playerId) {
-        matchState.cardsInZone(opponentPlayer.playerId, GameZone.LIBRARY)
-    }
-    val localBattlefield = remember(matchState.cards, localPlayer.playerId) {
-        matchState.cardsInZone(localPlayer.playerId, GameZone.BATTLEFIELD)
-    }
-    val localLibrary = remember(matchState.cards, localPlayer.playerId) {
-        matchState.cardsInZone(localPlayer.playerId, GameZone.LIBRARY)
-    }
-    val rawLocalHand = remember(matchState.cards, localPlayer.playerId) {
-        matchState.cardsInZone(localPlayer.playerId, GameZone.HAND)
-    }
+    val opponentBattlefield = zoneCards(opponentPlayer.playerId, GameZone.BATTLEFIELD)
+    val opponentLibrary = zoneCards(opponentPlayer.playerId, GameZone.LIBRARY)
+    val localBattlefield = zoneCards(localPlayer.playerId, GameZone.BATTLEFIELD)
+    val localLibrary = zoneCards(localPlayer.playerId, GameZone.LIBRARY)
+    val rawLocalHand = zoneCards(localPlayer.playerId, GameZone.HAND)
     val localHand = remember(rawLocalHand, handSortMode) {
         when (handSortMode) {
             HandSortMode.DRAWN -> rawLocalHand
             HandSortMode.NAME -> rawLocalHand.sortedBy { it.name }
             HandSortMode.TYPE -> rawLocalHand.sortedWith(compareBy({ it.isLandCard() }, { it.typeLine }, { it.name }))
         }
-    }
-    val stackCards = remember(matchState.cards) {
-        matchState.stackCards()
     }
 
     fun siblingCardsForField(targetCard: CardInstance): List<CardInstance> {
@@ -615,12 +681,19 @@ fun TabletopScreen(
         Row(modifier = Modifier.fillMaxSize()) {
             // 1. Left Cockatrice Interactive Phase Rail
             val canAdvancePhases = !isMultiplayer || matchState.activePlayerId == localPlayer.playerId
+            val activeTurnSeat = matchState.playerById(matchState.activePlayerId)
             CockatricePhaseRail(
                 turnNumber = matchState.turnNumber,
                 matchElapsedSeconds = matchElapsedSeconds,
                 currentPhase = matchState.currentPhase,
                 isLocalPlayerTurn = matchState.activePlayerId == localPlayer.playerId,
                 canControlPhases = canAdvancePhases,
+                activePlayerShortName = if (isPodMode) activeTurnSeat?.name else null,
+                activePlayerSeatColor = if (isPodMode && activeTurnSeat != null) {
+                    seatAccentColor(activeTurnSeat.seatColorIndex)
+                } else {
+                    null
+                },
                 onOpenActionLog = { activeMatchToolsTab = MatchToolsTab.LOG },
                 onSelectPhase = { targetPhase ->
                     if (canAdvancePhases) {
@@ -661,191 +734,339 @@ fun TabletopScreen(
                         .padding(horizontal = 6.dp, vertical = 3.dp),
                     verticalArrangement = Arrangement.spacedBy(3.dp)
                 ) {
-                    // Opponent HUD Strip
-                    OpponentHudStrip(
-                        opponent = opponentPlayer,
-                        allOpponents = allOpponents,
-                        isMultiplayer = isMultiplayer,
-                        isOpponentActiveTurn = matchState.activePlayerId == opponentPlayer.playerId,
-                        topLibraryCard = opponentLibrary.firstOrNull()?.takeIf { opponentPlayer.revealTopOfLibrary },
-                        commandCount = matchState.cardsInZone(opponentPlayer.playerId, GameZone.COMMAND).size,
-                        libraryCount = opponentLibrary.size,
-                        handCount = matchState.cardsInZone(opponentPlayer.playerId, GameZone.HAND).size,
-                        graveyardCount = matchState.cardsInZone(opponentPlayer.playerId, GameZone.GRAVEYARD).size,
-                        exileCount = matchState.cardsInZone(opponentPlayer.playerId, GameZone.EXILE).size,
-                        isTargetSelectionActive = pendingTargetSourceCard != null,
-                        onSelectOpponent = { selectedOpponentId = it.playerId },
-                        onLifeBadgePositioned = { coords ->
-                            updateTargetBounds("PLAYER_${opponentPlayer.playerId}", coords)
-                        },
-                        onLifeBadgeTapped = {
-                            if (!handleInteractiveSelection("PLAYER_${opponentPlayer.playerId}")) {
-                                showCountersModalForPlayerId = opponentPlayer.playerId
-                            }
-                        },
-                        onLifeDelta = { delta ->
-                            if (!handleInteractiveSelection("PLAYER_${opponentPlayer.playerId}") && !isMultiplayer) {
-                                onDispatchAction(GameAction.UpdateLife(opponentPlayer.playerId, delta))
-                            }
-                        },
-                        onOpenCountersModal = { showCountersModalForPlayerId = opponentPlayer.playerId },
-                        onOpponentDraw = {
-                            if (!isMultiplayer) {
-                                onDispatchAction(GameAction.DrawCard(opponentPlayer.playerId, 1))
-                            }
-                        },
-                        onOpponentUntapAll = {
-                            if (!isMultiplayer) {
-                                onDispatchAction(GameAction.UntapAll(opponentPlayer.playerId))
-                            }
-                        },
-                        onOpponentTokenModal = {
-                            if (!isMultiplayer) {
-                                showTokenCreatorForPlayerId = opponentPlayer.playerId
-                            }
-                        },
-                        onInspectRevealedTopCard = { revealedTop ->
-                            inspectSide = InspectSide.RIGHT
-                            inspectedCardId = revealedTop.instanceId
-                        },
-                        onOpenZone = { zone ->
-                            val isPublicZone = zone == GameZone.GRAVEYARD ||
-                                zone == GameZone.EXILE ||
-                                zone == GameZone.COMMAND
-                            if (!isMultiplayer || isPublicZone) {
-                                zoneBrowserTarget = opponentPlayer.playerId to zone
+                    if (isPodMode && activeFocusedOpponent == null) {
+                        // 3-4 Player Pod Split View: 2 or 3 side-by-side opponent battlefields with Tap-to-Focus Zoom
+                        val activeAlertSenderIds = remember(matchState.activePriorityAlerts, matchState.activePriorityAlert) {
+                            matchState.effectivePriorityAlerts().map { it.senderPlayerId }.toSet()
+                        }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .weight(0.47f),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            allOpponents.forEach { opp ->
+                                val oppBf = zoneCards(opp.playerId, GameZone.BATTLEFIELD)
+                                val oppLib = zoneCards(opp.playerId, GameZone.LIBRARY)
+                                PodSplitOpponentPanel(
+                                    opponent = opp,
+                                    battlefieldCards = oppBf,
+                                    topLibraryCard = oppLib.firstOrNull()?.takeIf { opp.revealTopOfLibrary },
+                                    commandCount = zoneCards(opp.playerId, GameZone.COMMAND).size,
+                                    libraryCount = oppLib.size,
+                                    handCount = zoneCards(opp.playerId, GameZone.HAND).size,
+                                    graveyardCount = zoneCards(opp.playerId, GameZone.GRAVEYARD).size,
+                                    exileCount = zoneCards(opp.playerId, GameZone.EXILE).size,
+                                    isActiveTurn = matchState.activePlayerId == opp.playerId,
+                                    isConceded = opp.playerId in matchState.concededPlayerIds,
+                                    isAway = isMultiplayer && opp.playerId !in presentPlayerIds && opp.playerId !in matchState.concededPlayerIds,
+                                    hasPriorityAlert = opp.playerId in activeAlertSenderIds,
+                                    isMultiplayer = isMultiplayer,
+                                    isTargetSelectionActive = pendingTargetSourceCard != null,
+                                    isSelectionHighlight = isSelectionModeActive,
+                                    arrowCardIds = arrowCardIds,
+                                    onZoomFocus = {
+                                        // IMPORTANT: Preserve active arrow/attach targeting while zooming in!
+                                        focusedOpponentId = opp.playerId
+                                    },
+                                    onLifeBadgePositioned = { coords ->
+                                        updateTargetBounds("PLAYER_${opp.playerId}", coords)
+                                    },
+                                    onLifeBadgeTapped = {
+                                        if (!handleInteractiveSelection("PLAYER_${opp.playerId}")) {
+                                            showCountersModalForPlayerId = opp.playerId
+                                        }
+                                    },
+                                    onLifeDelta = { delta ->
+                                        if (!handleInteractiveSelection("PLAYER_${opp.playerId}") && !isMultiplayer) {
+                                            onDispatchAction(GameAction.UpdateLife(opp.playerId, delta))
+                                        }
+                                    },
+                                    onOpenCountersModal = { showCountersModalForPlayerId = opp.playerId },
+                                    onInspectRevealedTopCard = { revealedTop ->
+                                        inspectSide = InspectSide.RIGHT
+                                        inspectedCardId = revealedTop.instanceId
+                                    },
+                                    onOpenZone = { zone ->
+                                        val isPublicZone = zone == GameZone.GRAVEYARD ||
+                                            zone == GameZone.EXILE ||
+                                            zone == GameZone.COMMAND
+                                        if (!isMultiplayer || isPublicZone) {
+                                            zoneBrowserTarget = opp.playerId to zone
+                                        }
+                                    },
+                                    onTapCard = { card ->
+                                        if (!handleInteractiveSelection(card.instanceId)) {
+                                            if (!isMultiplayer || card.controllerId == localPlayer.playerId) {
+                                                onDispatchAction(GameAction.TapCard(card.instanceId))
+                                            } else {
+                                                inspectSide = InspectSide.RIGHT
+                                                inspectedCardId = card.instanceId
+                                            }
+                                        }
+                                    },
+                                    onLongPressCard = { card ->
+                                        inspectSide = InspectSide.RIGHT
+                                        inspectedCardId = card.instanceId
+                                    },
+                                    onCardPositioned = { id, coords -> updateTargetBounds(id, coords) },
+                                    rootCoordinatesProvider = { rootBoxCoordinates },
+                                    onStartArrowDrag = { id, start ->
+                                        if (!isMultiplayer) {
+                                            dragArrowSourceId = id
+                                            dragArrowEndOffset = start
+                                        }
+                                    },
+                                    onUpdateArrowDrag = { pos ->
+                                        if (!isMultiplayer) dragArrowEndOffset = pos
+                                    },
+                                    onEndArrowDrag = { sourceId, endPos ->
+                                        if (!isMultiplayer) {
+                                            val targetId = findTargetIdAtOffset(endPos, excludeId = sourceId)
+                                            if (targetId != null) {
+                                                onDispatchAction(
+                                                    GameAction.AddArrow(
+                                                        arrowId = UUID.randomUUID().toString(),
+                                                        sourceCardId = sourceId,
+                                                        targetId = targetId,
+                                                        colorHex = effectiveArrowColor()
+                                                    )
+                                                )
+                                            }
+                                        }
+                                        dragArrowSourceId = null
+                                        dragArrowEndOffset = null
+                                    },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .fillMaxHeight()
+                                )
                             }
                         }
-                    )
+                    } else {
+                        // 1v1 Standard Layout OR 3-4P Tap-to-Focus Zoomed Opponent Layout
+                        if (isPodMode && activeFocusedOpponent != null) {
+                            PodFocusSwitcherStrip(
+                                allOpponents = allOpponents,
+                                focusedOpponentId = activeFocusedOpponent.playerId,
+                                activeTurnPlayerId = matchState.activePlayerId,
+                                concededPlayerIds = matchState.concededPlayerIds,
+                                battlefieldCountByPlayer = { pid -> zoneCards(pid, GameZone.BATTLEFIELD).size },
+                                handCountByPlayer = { pid -> zoneCards(pid, GameZone.HAND).size },
+                                isTargetSelectionActive = pendingTargetSourceCard != null,
+                                onExitFocusToPodSplit = {
+                                    // IMPORTANT: Preserve active arrow/attach targeting while zooming back out!
+                                    focusedOpponentId = null
+                                },
+                                onFocusOpponent = { seat ->
+                                    // IMPORTANT: Preserve active arrow/attach targeting while switching focused seat!
+                                    focusedOpponentId = seat.playerId
+                                },
+                                onOpponentPillPositioned = { pid, coords ->
+                                    // Non-focused opponents anchor cross-seat arrows to their switcher pill
+                                    if (pid != activeFocusedOpponent.playerId) {
+                                        updateTargetBounds("PLAYER_$pid", coords)
+                                    }
+                                },
+                                onTargetOpponentLife = { seat ->
+                                    if (!handleInteractiveSelection("PLAYER_${seat.playerId}")) {
+                                        focusedOpponentId = seat.playerId
+                                    }
+                                }
+                            )
+                        }
 
-                    // Opponent Playmat Container (Constant Full Height — Backline on Top, Frontline on Bottom)
-                    val opponentIsActive = matchState.activePlayerId == opponentPlayer.playerId
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = Color(0xFF101827).copy(alpha = 0.85f),
-                        border = BorderStroke(
-                            width = if (opponentIsActive) 1.5.dp else 1.dp,
-                            color = if (opponentIsActive) ArenaCrimson.copy(alpha = 0.45f) else ArenaOutlineVariantDark
-                        ),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .weight(0.45f)
-                    ) {
-                        Column(
+                        // Opponent HUD Strip
+                        OpponentHudStrip(
+                            opponent = opponentPlayer,
+                            allOpponents = if (isPodMode) listOf(opponentPlayer) else allOpponents,
+                            isMultiplayer = isMultiplayer,
+                            isOpponentActiveTurn = matchState.activePlayerId == opponentPlayer.playerId,
+                            topLibraryCard = opponentLibrary.firstOrNull()?.takeIf { opponentPlayer.revealTopOfLibrary },
+                            commandCount = zoneCards(opponentPlayer.playerId, GameZone.COMMAND).size,
+                            libraryCount = opponentLibrary.size,
+                            handCount = zoneCards(opponentPlayer.playerId, GameZone.HAND).size,
+                            graveyardCount = zoneCards(opponentPlayer.playerId, GameZone.GRAVEYARD).size,
+                            exileCount = zoneCards(opponentPlayer.playerId, GameZone.EXILE).size,
+                            isTargetSelectionActive = pendingTargetSourceCard != null,
+                            onSelectOpponent = { focusedOpponentId = it.playerId },
+                            onLifeBadgePositioned = { coords ->
+                                updateTargetBounds("PLAYER_${opponentPlayer.playerId}", coords)
+                            },
+                            onLifeBadgeTapped = {
+                                if (!handleInteractiveSelection("PLAYER_${opponentPlayer.playerId}")) {
+                                    showCountersModalForPlayerId = opponentPlayer.playerId
+                                }
+                            },
+                            onLifeDelta = { delta ->
+                                if (!handleInteractiveSelection("PLAYER_${opponentPlayer.playerId}") && !isMultiplayer) {
+                                    onDispatchAction(GameAction.UpdateLife(opponentPlayer.playerId, delta))
+                                }
+                            },
+                            onOpenCountersModal = { showCountersModalForPlayerId = opponentPlayer.playerId },
+                            onOpponentDraw = {
+                                if (!isMultiplayer) {
+                                    onDispatchAction(GameAction.DrawCard(opponentPlayer.playerId, 1))
+                                }
+                            },
+                            onOpponentUntapAll = {
+                                if (!isMultiplayer) {
+                                    onDispatchAction(GameAction.UntapAll(opponentPlayer.playerId))
+                                }
+                            },
+                            onOpponentTokenModal = {
+                                if (!isMultiplayer) {
+                                    showTokenCreatorForPlayerId = opponentPlayer.playerId
+                                }
+                            },
+                            onInspectRevealedTopCard = { revealedTop ->
+                                inspectSide = InspectSide.RIGHT
+                                inspectedCardId = revealedTop.instanceId
+                            },
+                            onOpenZone = { zone ->
+                                val isPublicZone = zone == GameZone.GRAVEYARD ||
+                                    zone == GameZone.EXILE ||
+                                    zone == GameZone.COMMAND
+                                if (!isMultiplayer || isPublicZone) {
+                                    zoneBrowserTarget = opponentPlayer.playerId to zone
+                                }
+                            }
+                        )
+
+                        // Opponent Playmat Container (Constant Full Height — Backline on Top, Frontline on Bottom)
+                        val opponentIsActive = matchState.activePlayerId == opponentPlayer.playerId
+                        val opponentAccent = if (isPodMode) {
+                            seatAccentColor(opponentPlayer.seatColorIndex)
+                        } else {
+                            ArenaCrimson
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = Color(0xFF101827).copy(alpha = 0.85f),
+                            border = BorderStroke(
+                                width = if (opponentIsActive) 1.5.dp else 1.dp,
+                                color = if (opponentIsActive) opponentAccent.copy(alpha = 0.6f) else ArenaOutlineVariantDark
+                            ),
                             modifier = Modifier
-                                .fillMaxSize()
-                                .padding(horizontal = 4.dp, vertical = 3.dp),
-                            verticalArrangement = Arrangement.spacedBy(3.dp)
+                                .fillMaxWidth()
+                                .weight(0.45f)
                         ) {
-                            PlaymatBattlefieldLane(
-                                laneTitle = "LANDS & SUPPORT",
-                                cards = opponentBattlefield.filter { it.row == BattlefieldRow.BACKLINE },
-                                allControllerBattlefield = opponentBattlefield,
-                                arrowCardIds = arrowCardIds,
-                                splitLandsAndOthers = true,
-                                isSelectionHighlight = isSelectionModeActive,
-                                cardHeight = 58.dp,
-                                onTapCard = { card ->
-                                    if (!handleInteractiveSelection(card.instanceId)) {
-                                        if (!isMultiplayer || card.controllerId == localPlayer.playerId) {
-                                            onDispatchAction(GameAction.TapCard(card.instanceId))
-                                        } else {
-                                            inspectSide = InspectSide.RIGHT
-                                            inspectedCardId = card.instanceId
-                                        }
-                                    }
-                                },
-                                onLongPressCard = { card ->
-                                    inspectSide = InspectSide.RIGHT
-                                    inspectedCardId = card.instanceId
-                                },
-                                onCardPositioned = { id, coords -> updateTargetBounds(id, coords) },
-                                rootCoordinatesProvider = { rootBoxCoordinates },
-                                onStartArrowDrag = { id, start ->
-                                    if (!isMultiplayer) {
-                                        dragArrowSourceId = id
-                                        dragArrowEndOffset = start
-                                    }
-                                },
-                                onUpdateArrowDrag = { pos ->
-                                    if (!isMultiplayer) dragArrowEndOffset = pos
-                                },
-                                onEndArrowDrag = { sourceId, endPos ->
-                                    if (!isMultiplayer) {
-                                        val targetId = findTargetIdAtOffset(endPos, excludeId = sourceId)
-                                        if (targetId != null) {
-                                            onDispatchAction(
-                                                GameAction.AddArrow(
-                                                    arrowId = UUID.randomUUID().toString(),
-                                                    sourceCardId = sourceId,
-                                                    targetId = targetId,
-                                                    colorHex = effectiveArrowColor()
-                                                )
-                                            )
-                                        }
-                                    }
-                                    dragArrowSourceId = null
-                                    dragArrowEndOffset = null
-                                },
+                            Column(
                                 modifier = Modifier
-                                    .fillMaxWidth()
-                                    .weight(1f)
-                            )
+                                    .fillMaxSize()
+                                    .padding(horizontal = 4.dp, vertical = 3.dp),
+                                verticalArrangement = Arrangement.spacedBy(3.dp)
+                            ) {
+                                PlaymatBattlefieldLane(
+                                    laneTitle = "LANDS & SUPPORT",
+                                    cards = opponentBattlefield.filter { it.row == BattlefieldRow.BACKLINE },
+                                    allControllerBattlefield = opponentBattlefield,
+                                    arrowCardIds = arrowCardIds,
+                                    splitLandsAndOthers = true,
+                                    isSelectionHighlight = isSelectionModeActive,
+                                    cardHeight = 58.dp,
+                                    onTapCard = { card ->
+                                        if (!handleInteractiveSelection(card.instanceId)) {
+                                            if (!isMultiplayer || card.controllerId == localPlayer.playerId) {
+                                                onDispatchAction(GameAction.TapCard(card.instanceId))
+                                            } else {
+                                                inspectSide = InspectSide.RIGHT
+                                                inspectedCardId = card.instanceId
+                                            }
+                                        }
+                                    },
+                                    onLongPressCard = { card ->
+                                        inspectSide = InspectSide.RIGHT
+                                        inspectedCardId = card.instanceId
+                                    },
+                                    onCardPositioned = { id, coords -> updateTargetBounds(id, coords) },
+                                    rootCoordinatesProvider = { rootBoxCoordinates },
+                                    onStartArrowDrag = { id, start ->
+                                        if (!isMultiplayer) {
+                                            dragArrowSourceId = id
+                                            dragArrowEndOffset = start
+                                        }
+                                    },
+                                    onUpdateArrowDrag = { pos ->
+                                        if (!isMultiplayer) dragArrowEndOffset = pos
+                                    },
+                                    onEndArrowDrag = { sourceId, endPos ->
+                                        if (!isMultiplayer) {
+                                            val targetId = findTargetIdAtOffset(endPos, excludeId = sourceId)
+                                            if (targetId != null) {
+                                                onDispatchAction(
+                                                    GameAction.AddArrow(
+                                                        arrowId = UUID.randomUUID().toString(),
+                                                        sourceCardId = sourceId,
+                                                        targetId = targetId,
+                                                        colorHex = effectiveArrowColor()
+                                                    )
+                                                )
+                                            }
+                                        }
+                                        dragArrowSourceId = null
+                                        dragArrowEndOffset = null
+                                    },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .weight(1f)
+                                )
 
-                            PlaymatBattlefieldLane(
-                                laneTitle = "FRONTLINE",
-                                cards = opponentBattlefield.filter { it.row == BattlefieldRow.FRONTLINE },
-                                allControllerBattlefield = opponentBattlefield,
-                                arrowCardIds = arrowCardIds,
-                                splitLandsAndOthers = false,
-                                isSelectionHighlight = isSelectionModeActive,
-                                cardHeight = 64.dp,
-                                onTapCard = { card ->
-                                    if (!handleInteractiveSelection(card.instanceId)) {
-                                        if (!isMultiplayer || card.controllerId == localPlayer.playerId) {
-                                            onDispatchAction(GameAction.TapCard(card.instanceId))
-                                        } else {
-                                            inspectSide = InspectSide.RIGHT
-                                            inspectedCardId = card.instanceId
+                                PlaymatBattlefieldLane(
+                                    laneTitle = "FRONTLINE",
+                                    cards = opponentBattlefield.filter { it.row == BattlefieldRow.FRONTLINE },
+                                    allControllerBattlefield = opponentBattlefield,
+                                    arrowCardIds = arrowCardIds,
+                                    splitLandsAndOthers = false,
+                                    isSelectionHighlight = isSelectionModeActive,
+                                    cardHeight = 64.dp,
+                                    onTapCard = { card ->
+                                        if (!handleInteractiveSelection(card.instanceId)) {
+                                            if (!isMultiplayer || card.controllerId == localPlayer.playerId) {
+                                                onDispatchAction(GameAction.TapCard(card.instanceId))
+                                            } else {
+                                                inspectSide = InspectSide.RIGHT
+                                                inspectedCardId = card.instanceId
+                                            }
                                         }
-                                    }
-                                },
-                                onLongPressCard = { card ->
-                                    inspectSide = InspectSide.RIGHT
-                                    inspectedCardId = card.instanceId
-                                },
-                                onCardPositioned = { id, coords -> updateTargetBounds(id, coords) },
-                                rootCoordinatesProvider = { rootBoxCoordinates },
-                                onStartArrowDrag = { id, start ->
-                                    if (!isMultiplayer) {
-                                        dragArrowSourceId = id
-                                        dragArrowEndOffset = start
-                                    }
-                                },
-                                onUpdateArrowDrag = { pos ->
-                                    if (!isMultiplayer) dragArrowEndOffset = pos
-                                },
-                                onEndArrowDrag = { sourceId, endPos ->
-                                    if (!isMultiplayer) {
-                                        val targetId = findTargetIdAtOffset(endPos, excludeId = sourceId)
-                                        if (targetId != null) {
-                                            onDispatchAction(
-                                                GameAction.AddArrow(
-                                                    arrowId = UUID.randomUUID().toString(),
-                                                    sourceCardId = sourceId,
-                                                    targetId = targetId,
-                                                    colorHex = effectiveArrowColor()
+                                    },
+                                    onLongPressCard = { card ->
+                                        inspectSide = InspectSide.RIGHT
+                                        inspectedCardId = card.instanceId
+                                    },
+                                    onCardPositioned = { id, coords -> updateTargetBounds(id, coords) },
+                                    rootCoordinatesProvider = { rootBoxCoordinates },
+                                    onStartArrowDrag = { id, start ->
+                                        if (!isMultiplayer) {
+                                            dragArrowSourceId = id
+                                            dragArrowEndOffset = start
+                                        }
+                                    },
+                                    onUpdateArrowDrag = { pos ->
+                                        if (!isMultiplayer) dragArrowEndOffset = pos
+                                    },
+                                    onEndArrowDrag = { sourceId, endPos ->
+                                        if (!isMultiplayer) {
+                                            val targetId = findTargetIdAtOffset(endPos, excludeId = sourceId)
+                                            if (targetId != null) {
+                                                onDispatchAction(
+                                                    GameAction.AddArrow(
+                                                        arrowId = UUID.randomUUID().toString(),
+                                                        sourceCardId = sourceId,
+                                                        targetId = targetId,
+                                                        colorHex = effectiveArrowColor()
+                                                    )
                                                 )
-                                            )
+                                            }
                                         }
-                                    }
-                                    dragArrowSourceId = null
-                                    dragArrowEndOffset = null
-                                },
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .weight(1f)
-                            )
+                                        dragArrowSourceId = null
+                                        dragArrowEndOffset = null
+                                    },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .weight(1f)
+                                )
+                            }
                         }
                     }
 
@@ -853,7 +1074,11 @@ fun TabletopScreen(
                     CenterBattleDividerStrip(
                         activePlayerName = matchState.playerById(matchState.activePlayerId)?.name ?: "Player",
                         currentPhase = matchState.currentPhase,
-                        latestLogMessage = matchState.actionLog.lastOrNull()?.let { "${it.actorName}: ${it.message}" },
+                        latestLogMessage = if (showActionTicker) {
+                            matchState.actionLog.lastOrNull()?.let { "${it.actorName}: ${it.message}" }
+                        } else {
+                            null
+                        },
                         arrowCount = matchState.arrows.size,
                         selectedArrowColorHex = selectedArrowColorHex,
                         onSelectArrowColor = { selectedArrowColorHex = it },
@@ -1144,6 +1369,9 @@ fun TabletopScreen(
                 onClearManaPool = {
                     onDispatchAction(GameAction.UpdateManaPool(localPlayer.playerId, clearAll = true))
                 },
+                onToggleManaPoolLock = {
+                    onDispatchAction(GameAction.UpdateManaPool(localPlayer.playerId, toggleLock = true))
+                },
                 onUntapAll = { onDispatchAction(GameAction.UntapAll(localPlayer.playerId)) },
                 onNextStep = {
                     if (canAdvancePhases) {
@@ -1180,11 +1408,15 @@ fun TabletopScreen(
             )
         }
 
-        // Top-Center Banners Stack: Targeting/Attach, Priority Response, Control Request, Concede/Victory
+        // Top-Center Banners Stack: Targeting/Attach, Concurrent Priority Responses, Control Requests, Concede/Victory
         val activeTargetSource = pendingTargetSourceCard
         val activeAttachSource = pendingAttachSourceCard
-        val priorityAlert = matchState.activePriorityAlert
-        val controlReq = matchState.pendingControlRequest
+        val activePriorityAlerts = remember(matchState.activePriorityAlerts, matchState.activePriorityAlert) {
+            matchState.effectivePriorityAlerts()
+        }
+        val activeControlRequests = remember(matchState.pendingControlRequests, matchState.pendingControlRequest) {
+            matchState.effectiveControlRequests()
+        }
         val concedeSignature = remember(matchState.matchId, matchState.concededPlayerIds) {
             if (matchState.concededPlayerIds.isEmpty()) null
             else "${matchState.matchId}:${matchState.concededPlayerIds.sorted().joinToString(",")}"
@@ -1193,8 +1425,8 @@ fun TabletopScreen(
 
         if (activeTargetSource != null ||
             activeAttachSource != null ||
-            priorityAlert != null ||
-            controlReq != null ||
+            activePriorityAlerts.isNotEmpty() ||
+            activeControlRequests.isNotEmpty() ||
             showConcedeBanner
         ) {
             Column(
@@ -1227,9 +1459,17 @@ fun TabletopScreen(
                             )
                             Text(
                                 text = if (activeAttachSource != null) {
-                                    "Attach ${activeAttachSource.name}: Tap host permanent"
+                                    if (isPodMode) {
+                                        "Attach ${activeAttachSource.name}: Tap host • Zoom freely"
+                                    } else {
+                                        "Attach ${activeAttachSource.name}: Tap host permanent"
+                                    }
                                 } else {
-                                    "Target from ${activeTargetSource!!.name}: Tap card or Life"
+                                    if (isPodMode) {
+                                        "Target from ${activeTargetSource!!.name}: Tap card/Life • Zoom freely"
+                                    } else {
+                                        "Target from ${activeTargetSource!!.name}: Tap card or Life"
+                                    }
                                 },
                                 fontSize = 11.sp,
                                 color = Color.White,
@@ -1266,11 +1506,13 @@ fun TabletopScreen(
                     }
                 }
 
-                if (priorityAlert != null) {
+                activePriorityAlerts.forEach { priorityAlert ->
+                    val senderSeat = matchState.playerById(priorityAlert.senderPlayerId)
+                    val alertAccent = senderSeat?.let { seatAccentColor(it.seatColorIndex) } ?: ArenaGold
                     Surface(
                         shape = RoundedCornerShape(14.dp),
                         color = ArenaGoldContainer.copy(alpha = 0.97f),
-                        border = BorderStroke(1.5.dp, ArenaGold),
+                        border = BorderStroke(1.5.dp, if (isPodMode) alertAccent else ArenaGold),
                         shadowElevation = 12.dp
                     ) {
                         Row(
@@ -1287,13 +1529,20 @@ fun TabletopScreen(
                             ArenaStatusPill(
                                 text = "Acknowledge",
                                 color = ArenaCyan,
-                                onClick = { onDispatchAction(GameAction.DismissPriorityAlert()) }
+                                onClick = {
+                                    onDispatchAction(
+                                        GameAction.DismissPriorityAlert(
+                                            alertId = priorityAlert.alertId,
+                                            senderPlayerId = priorityAlert.senderPlayerId
+                                        )
+                                    )
+                                }
                             )
                         }
                     }
                 }
 
-                if (controlReq != null) {
+                activeControlRequests.forEach { controlReq ->
                     val isController = controlReq.currentControllerId == localPlayer.playerId
                     Surface(
                         shape = RoundedCornerShape(14.dp),
@@ -1320,7 +1569,8 @@ fun TabletopScreen(
                                         onDispatchAction(
                                             GameAction.RespondControlRequest(
                                                 responderId = localPlayer.playerId,
-                                                accept = true
+                                                accept = true,
+                                                requestId = controlReq.requestId
                                             )
                                         )
                                     }
@@ -1332,14 +1582,16 @@ fun TabletopScreen(
                                         onDispatchAction(
                                             GameAction.RespondControlRequest(
                                                 responderId = localPlayer.playerId,
-                                                accept = false
+                                                accept = false,
+                                                requestId = controlReq.requestId
                                             )
                                         )
                                     }
                                 )
                             } else {
+                                val controllerName = matchState.playerById(controlReq.currentControllerId)?.name ?: "opponent"
                                 Text(
-                                    text = "Waiting for opponent to approve control of ${controlReq.cardName}...",
+                                    text = "Waiting for $controllerName to approve control of ${controlReq.cardName}...",
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     color = ArenaCyan
@@ -1358,7 +1610,7 @@ fun TabletopScreen(
                     val summaryText = if (remainingWinners.size == 1) {
                         "🏆 ${remainingWinners.first().name} Wins! ($concededNames conceded)"
                     } else {
-                        "🏳️ $concededNames conceded the match"
+                        "🏳️ $concededNames conceded (${remainingWinners.size} players remaining)"
                     }
                     Surface(
                         shape = RoundedCornerShape(14.dp),
@@ -1445,10 +1697,12 @@ fun TabletopScreen(
             )
         }
 
-        // Cockatrice Curved Targeting Arrows Overlay
+        // Cockatrice Curved Targeting Arrows Overlay (Cross-Seat Aware while Zooming In/Out!)
         TargetingArrowsCanvasOverlay(
             arrows = matchState.arrows,
             targetBoundsInRoot = targetBoundsInRoot,
+            visibleCardIds = visibleCardIds,
+            cardControllerById = cardControllerById,
             activeDragSourceId = dragArrowSourceId,
             activeDragEndOffset = dragArrowEndOffset,
             activeDragColor = Color(effectiveArrowColor()),
@@ -1653,12 +1907,16 @@ fun TabletopScreen(
                     color = ArenaSurfaceDark,
                     border = BorderStroke(1.5.dp, ArenaGold.copy(alpha = 0.75f)),
                     shadowElevation = 20.dp,
-                    modifier = Modifier.widthIn(min = 340.dp, max = 480.dp)
+                    modifier = Modifier
+                        .widthIn(min = 360.dp, max = 520.dp)
+                        .heightIn(max = 360.dp)
                 ) {
                     Column(
-                        modifier = Modifier.padding(20.dp),
+                        modifier = Modifier
+                            .padding(18.dp)
+                            .verticalScrollWithIndicator(rememberScrollState()),
                         horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
@@ -1671,7 +1929,7 @@ fun TabletopScreen(
                                 modifier = Modifier.size(20.dp)
                             )
                             Text(
-                                text = "Match Paused (⏱ ${formatMatchTimer(matchElapsedSeconds)}) — Waiting for All Players",
+                                text = "Match Paused (⏱ ${formatMatchTimer(matchElapsedSeconds)}) — Waiting for Players",
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.ExtraBold,
                                 color = Color.White
@@ -1679,7 +1937,7 @@ fun TabletopScreen(
                         }
 
                         Text(
-                            text = "Board changes, draws, and Library / Scry inspection are locked while a player is away or on a call. The board will automatically resync as soon as everyone is back.",
+                            text = "Board changes and hidden-zone inspection are locked while an active player is away. Conceded players do not pause the match.",
                             style = MaterialTheme.typography.bodySmall,
                             color = ArenaOnSurfaceVariantDark,
                             textAlign = TextAlign.Center
@@ -1690,38 +1948,82 @@ fun TabletopScreen(
                             verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             matchState.players.forEach { seat ->
+                                val isConceded = seat.playerId in matchState.concededPlayerIds
+                                val isExempt = seat.playerId in matchState.absentExemptPlayerIds
                                 val isPresent = seat.playerId in presentPlayerIds ||
                                     seat.playerId == localPlayer.playerId
+                                val seatAccent = seatAccentColor(seat.seatColorIndex)
+                                val borderTint = when {
+                                    isConceded -> ArenaOutlineVariantDark
+                                    isPresent -> ArenaEmerald.copy(alpha = 0.5f)
+                                    isExempt -> ArenaCyan.copy(alpha = 0.55f)
+                                    else -> ArenaGold.copy(alpha = 0.5f)
+                                }
                                 Surface(
                                     shape = RoundedCornerShape(10.dp),
                                     color = ArenaSurfaceContainerDark,
-                                    border = BorderStroke(
-                                        1.dp,
-                                        if (isPresent) ArenaEmerald.copy(alpha = 0.5f) else ArenaGold.copy(alpha = 0.5f)
-                                    ),
+                                    border = BorderStroke(1.dp, borderTint),
                                     modifier = Modifier.fillMaxWidth()
                                 ) {
                                     Row(
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                                            .padding(horizontal = 12.dp, vertical = 7.dp),
                                         horizontalArrangement = Arrangement.SpaceBetween,
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        Text(
-                                            text = if (seat.playerId == localPlayer.playerId) {
-                                                "${seat.name} (You)"
-                                            } else {
-                                                seat.name
-                                            },
-                                            fontSize = 12.sp,
-                                            fontWeight = FontWeight.Bold,
-                                            color = Color.White
-                                        )
-                                        ArenaStatusPill(
-                                            text = if (isPresent) "✓ Present" else "⏳ Away / Reconnecting",
-                                            color = if (isPresent) ArenaEmerald else ArenaGold
-                                        )
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            modifier = Modifier.weight(1f)
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(8.dp)
+                                                    .clip(CircleShape)
+                                                    .background(seatAccent)
+                                            )
+                                            Text(
+                                                text = if (seat.playerId == localPlayer.playerId) {
+                                                    "${seat.name} (You)"
+                                                } else {
+                                                    seat.name
+                                                },
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = if (isConceded) ArenaOnSurfaceVariantDark else Color.White,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        Row(
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            val statusText = when {
+                                                isConceded -> "🏳️ Conceded"
+                                                isPresent -> "✓ Present"
+                                                isExempt -> "⏭ Exempt"
+                                                else -> "⏳ Away"
+                                            }
+                                            val statusColor = when {
+                                                isConceded -> ArenaOnSurfaceVariantDark
+                                                isPresent -> ArenaEmerald
+                                                isExempt -> ArenaCyan
+                                                else -> ArenaGold
+                                            }
+                                            ArenaStatusPill(text = statusText, color = statusColor)
+
+                                            if (!isGuestPeer && !isPresent && !isConceded && seat.playerId != localPlayer.playerId) {
+                                                ArenaStatusPill(
+                                                    text = if (isExempt) "Wait Again" else "Continue Without",
+                                                    color = if (isExempt) ArenaGold else ArenaCyan,
+                                                    onClick = {
+                                                        onToggleAbsentPlayerExemption(seat.playerId, !isExempt)
+                                                    }
+                                                )
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -1961,12 +2263,20 @@ fun TabletopScreen(
                 } else {
                     seat.name
                 }
-                seat.name to display
+                seat.playerId to display
             }
+        }
+        val legacyNameBySeatId = remember(matchState.players) {
+            matchState.players.associate { it.playerId to it.name }
+        }
+        val seatColorBySeatId = remember(matchState.players) {
+            matchState.players.associate { it.playerId to seatAccentColor(it.seatColorIndex) }
         }
         PlayerCountersAndCommanderModal(
             player = refreshed,
             commanderSeats = commanderSeats,
+            legacyNameBySeatId = legacyNameBySeatId,
+            seatColorBySeatId = seatColorBySeatId,
             readOnly = readOnlyCounters,
             onPoisonDelta = { delta ->
                 onDispatchAction(GameAction.UpdateLife(playerId = refreshed.playerId, delta = 0, poisonDelta = delta))
@@ -1983,11 +2293,11 @@ fun TabletopScreen(
             onStormDelta = { delta ->
                 onDispatchAction(GameAction.UpdatePlayerCounters(playerId = refreshed.playerId, stormDelta = delta))
             },
-            onCommanderDamageDelta = { cmdSeatName, delta ->
+            onCommanderDamageDelta = { cmdSeatKey, delta ->
                 onDispatchAction(
                     GameAction.UpdateCommanderDamage(
                         playerId = refreshed.playerId,
-                        commanderName = cmdSeatName,
+                        commanderName = cmdSeatKey,
                         delta = delta,
                         alsoAdjustLife = true
                     )
@@ -2003,6 +2313,7 @@ fun TabletopScreen(
             onSelectTab = { activeMatchToolsTab = it },
             localPlayer = localPlayer,
             opponentPlayer = opponentPlayer,
+            allPlayers = matchState.players,
             isMultiplayer = isMultiplayer,
             matchElapsedSeconds = matchElapsedSeconds,
             actionLog = matchState.actionLog,
@@ -2252,6 +2563,8 @@ private fun CockatricePhaseRail(
     currentPhase: TurnPhase,
     isLocalPlayerTurn: Boolean,
     canControlPhases: Boolean,
+    activePlayerShortName: String? = null,
+    activePlayerSeatColor: Color? = null,
     onOpenActionLog: () -> Unit,
     onSelectPhase: (TurnPhase) -> Unit,
     onPassTurn: () -> Unit,
@@ -2273,19 +2586,18 @@ private fun CockatricePhaseRail(
             verticalArrangement = Arrangement.spacedBy(2.dp)
         ) {
             // Turn Counter + Live Game Timer Badge (Tap to open Action Log)
+            val turnBorder = activePlayerSeatColor?.copy(alpha = 0.8f)
+                ?: if (isLocalPlayerTurn) ArenaGold.copy(alpha = 0.7f) else ArenaOutlineDark
             Surface(
                 onClick = onOpenActionLog,
                 shape = RoundedCornerShape(7.dp),
                 color = if (isLocalPlayerTurn) ArenaGoldContainer else ArenaSurfaceContainerDark,
-                border = BorderStroke(
-                    1.dp,
-                    if (isLocalPlayerTurn) ArenaGold.copy(alpha = 0.7f) else ArenaOutlineDark
-                ),
+                border = BorderStroke(1.dp, turnBorder),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
-                    modifier = Modifier.padding(vertical = 2.dp)
+                    modifier = Modifier.padding(vertical = 2.dp, horizontal = 2.dp)
                 ) {
                     Text(
                         text = "T$turnNumber",
@@ -2295,6 +2607,29 @@ private fun CockatricePhaseRail(
                         color = if (isLocalPlayerTurn) ArenaGold else Color.White,
                         maxLines = 1
                     )
+                    if (!activePlayerShortName.isNullOrBlank()) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            if (activePlayerSeatColor != null) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(5.dp)
+                                        .clip(CircleShape)
+                                        .background(activePlayerSeatColor)
+                                )
+                            }
+                            Text(
+                                text = activePlayerShortName.take(5),
+                                fontSize = 7.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = activePlayerSeatColor ?: Color.White,
+                                maxLines = 1,
+                                overflow = TextOverflow.Clip
+                            )
+                        }
+                    }
                     Text(
                         text = formatMatchTimer(matchElapsedSeconds),
                         fontSize = 7.5.sp,
@@ -2540,9 +2875,18 @@ private fun OpponentHudStrip(
                 )
             }
 
-            if (opponent.totalFloatingMana > 0) {
-                val manaSummary = opponent.manaPool.entries.joinToString(" ") { "${it.value}${it.key}" }
-                HudCompactChip(label = "Pool: $manaSummary", accent = ArenaCyan, onClick = onOpenCountersModal)
+            if (opponent.totalFloatingMana > 0 || opponent.manaPoolLocked) {
+                val manaSummary = if (opponent.totalFloatingMana > 0) {
+                    opponent.manaPool.entries.joinToString(" ") { "${it.value}${it.key}" }
+                } else {
+                    "Locked"
+                }
+                HudCompactChip(
+                    label = "Pool: $manaSummary",
+                    accent = if (opponent.manaPoolLocked) ArenaGold else ArenaCyan,
+                    icon = if (opponent.manaPoolLocked) ArenaIcons.Lock else null,
+                    onClick = onOpenCountersModal
+                )
             }
         }
 
@@ -3706,6 +4050,7 @@ private fun RightCommandHub(
     onOpenCountersModal: () -> Unit,
     onManaDelta: (String, Int) -> Unit,
     onClearManaPool: () -> Unit,
+    onToggleManaPoolLock: () -> Unit,
     onUntapAll: () -> Unit,
     onNextStep: () -> Unit,
     onSendPriorityAlert: () -> Unit,
@@ -3934,16 +4279,23 @@ private fun RightCommandHub(
 
             Spacer(Modifier.height(4.dp))
 
-            // 3. Cockatrice Floating Mana Pool (`W U B R G C`)
+            // 3. Cockatrice Floating Mana Pool (`W U B R G C`) with +/- Controls & Phase/Turn Lock
             Surface(
                 shape = RoundedCornerShape(10.dp),
-                color = ArenaSurfaceLowDark,
-                border = BorderStroke(1.dp, ArenaOutlineVariantDark),
+                color = if (player.manaPoolLocked) {
+                    ArenaGoldContainer.copy(alpha = 0.24f)
+                } else {
+                    ArenaSurfaceLowDark
+                },
+                border = BorderStroke(
+                    width = if (player.manaPoolLocked) 1.2.dp else 1.dp,
+                    color = if (player.manaPoolLocked) ArenaGold.copy(alpha = 0.8f) else ArenaOutlineVariantDark
+                ),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(
                     modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp),
-                    verticalArrangement = Arrangement.spacedBy(3.dp)
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -3954,16 +4306,62 @@ private fun RightCommandHub(
                             text = "MANA POOL",
                             fontSize = 7.5.sp,
                             fontWeight = FontWeight.ExtraBold,
-                            color = ArenaOnSurfaceVariantDark
+                            color = if (player.manaPoolLocked) ArenaGold else ArenaOnSurfaceVariantDark
                         )
-                        if (player.totalFloatingMana > 0) {
-                            Text(
-                                text = "Clear (${player.totalFloatingMana})",
-                                fontSize = 8.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = ArenaGold,
-                                modifier = Modifier.clickable(onClick = onClearManaPool)
-                            )
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            if (player.totalFloatingMana > 0) {
+                                Surface(
+                                    onClick = onClearManaPool,
+                                    shape = RoundedCornerShape(5.dp),
+                                    color = ArenaCrimsonContainer.copy(alpha = 0.75f),
+                                    border = BorderStroke(0.8.dp, ArenaCrimson.copy(alpha = 0.75f))
+                                ) {
+                                    Text(
+                                        text = "Clr",
+                                        fontSize = 7.5.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = ArenaCrimson,
+                                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.5.dp)
+                                    )
+                                }
+                            }
+                            // Icon-only Lock / Unlock toggle pinned at the right edge
+                            Surface(
+                                onClick = onToggleManaPoolLock,
+                                shape = RoundedCornerShape(5.dp),
+                                color = if (player.manaPoolLocked) {
+                                    ArenaGoldContainer
+                                } else {
+                                    ArenaSurfaceContainerDark
+                                },
+                                border = BorderStroke(
+                                    0.8.dp,
+                                    if (player.manaPoolLocked) ArenaGold else ArenaOutlineDark
+                                )
+                            ) {
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = if (player.manaPoolLocked) {
+                                            ArenaIcons.Lock
+                                        } else {
+                                            ArenaIcons.Unlock
+                                        },
+                                        contentDescription = if (player.manaPoolLocked) {
+                                            "Unlock mana pool"
+                                        } else {
+                                            "Lock mana pool"
+                                        },
+                                        tint = if (player.manaPoolLocked) ArenaGold else ArenaOnSurfaceVariantDark,
+                                        modifier = Modifier.size(11.dp)
+                                    )
+                                }
+                            }
                         }
                     }
 
@@ -3976,22 +4374,54 @@ private fun RightCommandHub(
                             val count = player.manaPool[sym] ?: 0
                             Column(
                                 horizontalAlignment = Alignment.CenterHorizontally,
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .combinedClickable(
-                                        onClick = { onManaDelta(sym, 1) },
-                                        onLongClick = { onManaDelta(sym, -1) }
-                                    )
-                                    .padding(1.dp)
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                                modifier = Modifier.width(20.dp)
                             ) {
-                                ManaSymbolPip(symbol = sym, size = 16.dp)
-                                if (count > 0) {
-                                    Text(
-                                        text = count.toString(),
-                                        fontSize = 8.5.sp,
-                                        fontWeight = FontWeight.ExtraBold,
-                                        color = ArenaGold
-                                    )
+                                // Tap pip to add +1 mana (long-press also decrements -1)
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier
+                                        .size(20.dp)
+                                        .clip(CircleShape)
+                                        .combinedClickable(
+                                            onClick = { onManaDelta(sym, 1) },
+                                            onLongClick = { if (count > 0) onManaDelta(sym, -1) }
+                                        )
+                                ) {
+                                    ManaSymbolPip(symbol = sym, size = 17.dp)
+                                }
+                                Text(
+                                    text = count.toString(),
+                                    fontSize = 9.sp,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    color = if (count > 0) ArenaGold else ArenaOnSurfaceVariantDark.copy(alpha = 0.45f)
+                                )
+                                // Dedicated -1 decrement button
+                                Surface(
+                                    onClick = { if (count > 0) onManaDelta(sym, -1) },
+                                    enabled = count > 0,
+                                    shape = RoundedCornerShape(4.dp),
+                                    color = if (count > 0) {
+                                        ArenaCrimsonContainer.copy(alpha = 0.85f)
+                                    } else {
+                                        ArenaSurfaceContainerDark.copy(alpha = 0.45f)
+                                    },
+                                    border = BorderStroke(
+                                        0.7.dp,
+                                        if (count > 0) ArenaCrimson.copy(alpha = 0.7f) else ArenaOutlineDark.copy(alpha = 0.45f)
+                                    ),
+                                    modifier = Modifier
+                                        .width(19.dp)
+                                        .height(15.dp)
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Text(
+                                            text = "−",
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.ExtraBold,
+                                            color = if (count > 0) Color.White else ArenaOnSurfaceVariantDark.copy(alpha = 0.35f)
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -4454,19 +4884,412 @@ private fun StackOverlayDrawer(
     }
 }
 
+// ============================================================================================
+// POD SPLIT & TAP-TO-FOCUS ZOOM OPPONENT PANELS (3-4 PLAYER MULTIPLAYER)
+// ============================================================================================
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun PodFocusSwitcherStrip(
+    allOpponents: List<PlayerState>,
+    focusedOpponentId: String,
+    activeTurnPlayerId: String,
+    concededPlayerIds: Set<String>,
+    battlefieldCountByPlayer: (String) -> Int,
+    handCountByPlayer: (String) -> Int,
+    isTargetSelectionActive: Boolean,
+    onExitFocusToPodSplit: () -> Unit,
+    onFocusOpponent: (PlayerState) -> Unit,
+    onOpponentPillPositioned: (String, LayoutCoordinates) -> Unit,
+    onTargetOpponentLife: (PlayerState) -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScrollWithIndicator(rememberScrollState(), thickness = 2.dp),
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        // Zoom back out to side-by-side Pod Split view (preserves targeting mode!)
+        Surface(
+            onClick = onExitFocusToPodSplit,
+            shape = RoundedCornerShape(7.dp),
+            color = ArenaCyanContainer,
+            border = BorderStroke(1.dp, ArenaCyan.copy(alpha = 0.75f))
+        ) {
+            Text(
+                text = "⊞ All Boards",
+                fontSize = 9.5.sp,
+                fontWeight = FontWeight.ExtraBold,
+                color = ArenaCyan,
+                modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+            )
+        }
+
+        allOpponents.forEach { seat ->
+            val isFocused = seat.playerId == focusedOpponentId
+            val isActive = seat.playerId == activeTurnPlayerId
+            val isConceded = seat.playerId in concededPlayerIds
+            val accent = seatAccentColor(seat.seatColorIndex)
+            val boardCount = battlefieldCountByPlayer(seat.playerId)
+            val handCount = handCountByPlayer(seat.playerId)
+
+            Surface(
+                shape = RoundedCornerShape(8.dp),
+                color = if (isFocused) accent.copy(alpha = 0.24f) else ArenaSurfaceContainerDark,
+                border = BorderStroke(
+                    width = if (isFocused || isActive) 1.5.dp else 1.dp,
+                    color = when {
+                        isFocused -> accent
+                        isActive -> accent.copy(alpha = 0.75f)
+                        else -> ArenaOutlineVariantDark
+                    }
+                ),
+                modifier = Modifier
+                    .graphicsLayer { alpha = if (isConceded) 0.55f else 1f }
+                    .onGloballyPositioned { coords -> onOpponentPillPositioned(seat.playerId, coords) }
+                    .clickable { onFocusOpponent(seat) }
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(6.dp)
+                            .clip(CircleShape)
+                            .background(accent)
+                    )
+                    Text(
+                        text = if (isConceded) "🏳️ ${seat.name}" else seat.name,
+                        fontSize = 9.5.sp,
+                        fontWeight = if (isFocused) FontWeight.ExtraBold else FontWeight.Bold,
+                        color = Color.White,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    // Direct Targetable Life Pill (taps target opponent during arrow mode, or switches focus)
+                    Surface(
+                        onClick = { onTargetOpponentLife(seat) },
+                        shape = RoundedCornerShape(5.dp),
+                        color = if (isTargetSelectionActive) ArenaCrimsonContainer else ArenaSurfaceDark,
+                        border = BorderStroke(
+                            width = if (isTargetSelectionActive) 1.dp else 0.5.dp,
+                            color = if (isTargetSelectionActive) ArenaGold else accent.copy(alpha = 0.55f)
+                        )
+                    ) {
+                        Text(
+                            text = "♥${seat.life}",
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = Color.White,
+                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
+                        )
+                    }
+                    Text(
+                        text = "B:$boardCount H:$handCount",
+                        fontSize = 8.sp,
+                        color = ArenaOnSurfaceVariantDark,
+                        maxLines = 1
+                    )
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun PodSplitOpponentPanel(
+    opponent: PlayerState,
+    battlefieldCards: List<CardInstance>,
+    topLibraryCard: CardInstance?,
+    commandCount: Int,
+    libraryCount: Int,
+    handCount: Int,
+    graveyardCount: Int,
+    exileCount: Int,
+    isActiveTurn: Boolean,
+    isConceded: Boolean,
+    isAway: Boolean,
+    hasPriorityAlert: Boolean,
+    isMultiplayer: Boolean,
+    isTargetSelectionActive: Boolean,
+    isSelectionHighlight: Boolean,
+    arrowCardIds: Set<String>,
+    onZoomFocus: () -> Unit,
+    onLifeBadgePositioned: (LayoutCoordinates) -> Unit,
+    onLifeBadgeTapped: () -> Unit,
+    onLifeDelta: (Int) -> Unit,
+    onOpenCountersModal: () -> Unit,
+    onInspectRevealedTopCard: (CardInstance) -> Unit,
+    onOpenZone: (GameZone) -> Unit,
+    onTapCard: (CardInstance) -> Unit,
+    onLongPressCard: (CardInstance) -> Unit,
+    onCardPositioned: (String, LayoutCoordinates) -> Unit,
+    rootCoordinatesProvider: () -> LayoutCoordinates?,
+    onStartArrowDrag: (String, Offset) -> Unit,
+    onUpdateArrowDrag: (Offset) -> Unit,
+    onEndArrowDrag: (String, Offset) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val seatAccent = seatAccentColor(opponent.seatColorIndex)
+    val cmdTotal = opponent.commanderDamageReceived.values.sum()
+
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = Color(0xFF101827).copy(alpha = if (isConceded) 0.50f else 0.88f),
+        border = BorderStroke(
+            width = if (isActiveTurn) 1.8.dp else 1.dp,
+            color = when {
+                isConceded -> ArenaOutlineVariantDark
+                hasPriorityAlert -> ArenaGold
+                isActiveTurn -> seatAccent
+                else -> seatAccent.copy(alpha = 0.40f)
+            }
+        ),
+        modifier = modifier
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 4.dp, vertical = 3.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            // Compact Pod Mini-Header: Seat Dot + Name + Life (Targetable) + Zoom Focus Button
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(7.dp)
+                            .clip(CircleShape)
+                            .background(if (isConceded) ArenaOutlineDark else seatAccent)
+                    )
+                    Text(
+                        text = opponent.name,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        color = if (isConceded) ArenaOnSurfaceVariantDark else Color.White,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
+                    if (isActiveTurn && !isConceded) {
+                        Text(
+                            text = "TURN",
+                            fontSize = 7.5.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = seatAccent
+                        )
+                    } else if (isConceded) {
+                        Text(
+                            text = "OUT",
+                            fontSize = 7.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = ArenaOnSurfaceVariantDark
+                        )
+                    } else if (hasPriorityAlert) {
+                        Text(
+                            text = "⚡",
+                            fontSize = 9.sp,
+                            color = ArenaGold
+                        )
+                    } else if (isAway) {
+                        Text(
+                            text = "⏳",
+                            fontSize = 8.5.sp,
+                            color = ArenaGold
+                        )
+                    }
+                }
+
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    // Targetable Life Pill
+                    Surface(
+                        shape = RoundedCornerShape(7.dp),
+                        color = if (isTargetSelectionActive) ArenaCrimsonContainer else ArenaSurfaceContainerDark,
+                        border = BorderStroke(
+                            width = if (isTargetSelectionActive) 1.4.dp else 1.dp,
+                            color = if (isTargetSelectionActive) ArenaGold else seatAccent.copy(alpha = 0.65f)
+                        ),
+                        modifier = Modifier
+                            .onGloballyPositioned(onLifeBadgePositioned)
+                            .combinedClickable(
+                                onClick = onLifeBadgeTapped,
+                                onLongClick = onOpenCountersModal
+                            )
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(3.dp),
+                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.5.dp)
+                        ) {
+                            if (!isMultiplayer) {
+                                Text(
+                                    text = "−",
+                                    fontSize = 10.sp,
+                                    color = ArenaCrimson,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    modifier = Modifier.clickable { onLifeDelta(-1) }
+                                )
+                            }
+                            Icon(
+                                imageVector = ArenaIcons.Heart,
+                                contentDescription = null,
+                                tint = ArenaCrimson,
+                                modifier = Modifier.size(9.dp)
+                            )
+                            Text(
+                                text = opponent.life.toString(),
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                color = Color.White
+                            )
+                            if (!isMultiplayer) {
+                                Text(
+                                    text = "+",
+                                    fontSize = 10.sp,
+                                    color = ArenaEmerald,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    modifier = Modifier.clickable { onLifeDelta(1) }
+                                )
+                            }
+                        }
+                    }
+
+                    // Tap-to-Focus Zoom Button (keeps targeting active!)
+                    Surface(
+                        onClick = onZoomFocus,
+                        shape = RoundedCornerShape(6.dp),
+                        color = seatAccent.copy(alpha = 0.18f),
+                        border = BorderStroke(1.dp, seatAccent.copy(alpha = 0.65f))
+                    ) {
+                        Text(
+                            text = "⤢",
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = seatAccent,
+                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                        )
+                    }
+                }
+            }
+
+            // Ultra-compact Zone & Counter Ticker Row
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScrollWithIndicator(rememberScrollState(), thickness = 1.5.dp),
+                horizontalArrangement = Arrangement.spacedBy(3.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                if (topLibraryCard != null) {
+                    HudCompactChip(
+                        label = "Top:${topLibraryCard.name.take(8)}",
+                        accent = ArenaGold,
+                        onClick = { onInspectRevealedTopCard(topLibraryCard) }
+                    )
+                }
+                if (opponent.poisonCounters > 0 || cmdTotal > 0) {
+                    HudCompactChip(
+                        label = buildString {
+                            if (opponent.poisonCounters > 0) append("P:${opponent.poisonCounters} ")
+                            if (cmdTotal > 0) append("C:$cmdTotal")
+                        }.trim(),
+                        accent = ArenaGold,
+                        onClick = onOpenCountersModal
+                    )
+                }
+                HudCompactChip("CMD $commandCount", ArenaGold, onClick = { onOpenZone(GameZone.COMMAND) })
+                HudCompactChip("H $handCount", ArenaOnSurfaceVariantDark, onClick = { onOpenZone(GameZone.HAND) })
+                HudCompactChip("L $libraryCount", ArenaCyan, onClick = { onOpenZone(GameZone.LIBRARY) })
+                HudCompactChip("GY $graveyardCount", ArenaOnSurfaceVariantDark, onClick = { onOpenZone(GameZone.GRAVEYARD) })
+                HudCompactChip("Ex $exileCount", Color(0xFFC084FC), onClick = { onOpenZone(GameZone.EXILE) })
+            }
+
+            // Compact 2-Lane Opponent Battlefield (Backline + Frontline)
+            PlaymatBattlefieldLane(
+                laneTitle = "LANDS",
+                cards = battlefieldCards.filter { it.row == BattlefieldRow.BACKLINE },
+                allControllerBattlefield = battlefieldCards,
+                arrowCardIds = arrowCardIds,
+                splitLandsAndOthers = true,
+                isSelectionHighlight = isSelectionHighlight,
+                cardHeight = 44.dp,
+                onTapCard = onTapCard,
+                onLongPressCard = onLongPressCard,
+                onCardPositioned = onCardPositioned,
+                rootCoordinatesProvider = rootCoordinatesProvider,
+                onStartArrowDrag = onStartArrowDrag,
+                onUpdateArrowDrag = onUpdateArrowDrag,
+                onEndArrowDrag = onEndArrowDrag,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+            )
+
+            PlaymatBattlefieldLane(
+                laneTitle = "FRONT",
+                cards = battlefieldCards.filter { it.row == BattlefieldRow.FRONTLINE },
+                allControllerBattlefield = battlefieldCards,
+                arrowCardIds = arrowCardIds,
+                splitLandsAndOthers = false,
+                isSelectionHighlight = isSelectionHighlight,
+                cardHeight = 46.dp,
+                onTapCard = onTapCard,
+                onLongPressCard = onLongPressCard,
+                onCardPositioned = onCardPositioned,
+                rootCoordinatesProvider = rootCoordinatesProvider,
+                onStartArrowDrag = onStartArrowDrag,
+                onUpdateArrowDrag = onUpdateArrowDrag,
+                onEndArrowDrag = onEndArrowDrag,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+            )
+        }
+    }
+}
+
 @Composable
 private fun TargetingArrowsCanvasOverlay(
     arrows: List<TargetingArrow>,
     targetBoundsInRoot: Map<String, Rect>,
+    visibleCardIds: Set<String>,
+    cardControllerById: Map<String, String>,
     activeDragSourceId: String?,
     activeDragEndOffset: Offset?,
     activeDragColor: Color,
     modifier: Modifier = Modifier
 ) {
+    fun resolveEndpointRect(endpointId: String): Rect? {
+        if (endpointId.startsWith("PLAYER_")) {
+            return targetBoundsInRoot[endpointId]
+        }
+        if (endpointId in visibleCardIds) {
+            return targetBoundsInRoot[endpointId]
+        }
+        // Fallback: card belongs to a currently non-focused opponent — anchor arrow to their Pod Switcher pill
+        val controllerId = cardControllerById[endpointId] ?: return null
+        return targetBoundsInRoot["PLAYER_$controllerId"]
+    }
+
     Canvas(modifier = modifier) {
         for (arrow in arrows) {
-            val startRect = targetBoundsInRoot[arrow.sourceCardId] ?: continue
-            val endRect = targetBoundsInRoot[arrow.targetId] ?: continue
+            val startRect = resolveEndpointRect(arrow.sourceCardId) ?: continue
+            val endRect = resolveEndpointRect(arrow.targetId) ?: continue
             drawCurvedTargetingArrow(
                 start = startRect.center,
                 end = endRect.center,
@@ -4475,7 +5298,7 @@ private fun TargetingArrowsCanvasOverlay(
         }
 
         if (activeDragSourceId != null && activeDragEndOffset != null) {
-            val startRect = targetBoundsInRoot[activeDragSourceId]
+            val startRect = resolveEndpointRect(activeDragSourceId)
             if (startRect != null) {
                 drawCurvedTargetingArrow(
                     start = startRect.center,

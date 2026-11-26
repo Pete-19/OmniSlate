@@ -245,7 +245,9 @@ data class RoomSeatInfo(
     val isConnected: Boolean = false,
     val isReady: Boolean = false,
     val highRollResult: Int? = null,
-    val deckSummary: PublicDeckSummary? = null
+    val deckSummary: PublicDeckSummary? = null,
+    val transportLabel: String? = null,
+    val seatColorIndex: Int = 0
 )
 
 @Serializable

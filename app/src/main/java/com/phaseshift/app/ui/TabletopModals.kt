@@ -2923,6 +2923,8 @@ internal fun ZoneBrowserModal(
 internal fun PlayerCountersAndCommanderModal(
     player: PlayerState,
     commanderSeats: List<Pair<String, String>>,
+    legacyNameBySeatId: Map<String, String> = emptyMap(),
+    seatColorBySeatId: Map<String, Color> = emptyMap(),
     readOnly: Boolean = false,
     onPoisonDelta: (Int) -> Unit,
     onEnergyDelta: (Int) -> Unit,
@@ -2969,7 +2971,13 @@ internal fun PlayerCountersAndCommanderModal(
                     }
                 }
 
-                CounterAdjustRow("Poison Counters (10 = Loss)", player.poisonCounters, ArenaEmerald, readOnly, onPoisonDelta)
+                CounterAdjustRow(
+                    label = if (player.poisonCounters >= 10) "Poison Counters (10+ LETHAL)" else "Poison Counters (10 = Lethal)",
+                    value = player.poisonCounters,
+                    accent = if (player.poisonCounters >= 10) ArenaCrimson else ArenaEmerald,
+                    readOnly = readOnly,
+                    onDelta = onPoisonDelta
+                )
                 CounterAdjustRow("Commander Cast Tax (+${player.commanderTax} mana)", player.commanderCastCount, ArenaGold, readOnly, onCommanderCastDelta)
                 CounterAdjustRow("Energy Counters {E}", player.energyCounters, ArenaCyan, readOnly, onEnergyDelta)
                 CounterAdjustRow("Experience Counters", player.experienceCounters, Color(0xFFC084FC), readOnly, onExperienceDelta)
@@ -2984,11 +2992,15 @@ internal fun PlayerCountersAndCommanderModal(
                     color = ArenaOnSurfaceVariantDark
                 )
                 commanderSeats.forEach { (seatKey, displayLabel) ->
-                    val currentDamage = player.commanderDamageReceived[seatKey] ?: 0
+                    val legacyName = legacyNameBySeatId[seatKey]
+                    val currentDamage = player.commanderDamageReceived[seatKey]
+                        ?: legacyName?.let { player.commanderDamageReceived[it] }
+                        ?: 0
+                    val seatAccent = seatColorBySeatId[seatKey] ?: ArenaGold
                     CounterAdjustRow(
-                        label = displayLabel,
+                        label = if (currentDamage >= 21) "$displayLabel (21+ LETHAL)" else displayLabel,
                         value = currentDamage,
-                        accent = if (currentDamage >= 21) ArenaCrimson else ArenaGold,
+                        accent = if (currentDamage >= 21) ArenaCrimson else seatAccent,
                         readOnly = readOnly,
                         onDelta = { delta -> onCommanderDamageDelta(seatKey, delta) }
                     )
@@ -3404,6 +3416,7 @@ internal fun MatchToolsAndLogModal(
     onSelectTab: (MatchToolsTab) -> Unit,
     localPlayer: PlayerState,
     opponentPlayer: PlayerState,
+    allPlayers: List<PlayerState> = listOf(localPlayer, opponentPlayer),
     isMultiplayer: Boolean = false,
     matchElapsedSeconds: Long = 0L,
     actionLog: List<GameLogEntry>,
@@ -3412,6 +3425,12 @@ internal fun MatchToolsAndLogModal(
     onExitToHome: () -> Unit,
     onDismiss: () -> Unit
 ) {
+    val playersList = remember(allPlayers, localPlayer, opponentPlayer) {
+        allPlayers.ifEmpty { listOf(localPlayer, opponentPlayer) }
+    }
+    val seatColorByName = remember(playersList) {
+        playersList.associate { it.name to seatAccentColor(it.seatColorIndex) }
+    }
     var rollingPlayerId by remember(localPlayer.playerId, isMultiplayer) {
         mutableStateOf(localPlayer.playerId)
     }
@@ -3503,21 +3522,23 @@ internal fun MatchToolsAndLogModal(
                                 .verticalScrollWithIndicator(rememberScrollState()),
                             verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
-                                Text("Rolling as:", style = MaterialTheme.typography.labelMedium, color = ArenaOnSurfaceVariantDark)
-                                ArenaStatusPill(
-                                    text = localPlayer.name,
-                                    color = if (rollingPlayerId == localPlayer.playerId) ArenaCyan else ArenaOnSurfaceVariantDark,
-                                    onClick = { rollingPlayerId = localPlayer.playerId }
+                                Text(
+                                    text = "Rolling as:",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = ArenaOnSurfaceVariantDark,
+                                    modifier = Modifier.align(Alignment.CenterVertically)
                                 )
-                                if (!isMultiplayer) {
+                                val selectableSeats = if (isMultiplayer) listOf(localPlayer) else playersList
+                                selectableSeats.forEach { seat ->
+                                    val accent = seatAccentColor(seat.seatColorIndex)
                                     ArenaStatusPill(
-                                        text = opponentPlayer.name,
-                                        color = if (rollingPlayerId == opponentPlayer.playerId) ArenaCrimson else ArenaOnSurfaceVariantDark,
-                                        onClick = { rollingPlayerId = opponentPlayer.playerId }
+                                        text = if (seat.playerId == localPlayer.playerId) "${seat.name} (You)" else seat.name,
+                                        color = if (rollingPlayerId == seat.playerId) accent else ArenaOnSurfaceVariantDark,
+                                        onClick = { rollingPlayerId = seat.playerId }
                                     )
                                 }
                             }
@@ -3552,12 +3573,18 @@ internal fun MatchToolsAndLogModal(
                                 if (!isMultiplayer) {
                                     FilledTonalButton(
                                         onClick = {
-                                            onRollDie(localPlayer.playerId, 20)
-                                            onRollDie(opponentPlayer.playerId, 20)
+                                            playersList.forEach { seat ->
+                                                onRollDie(seat.playerId, 20)
+                                            }
                                         },
                                         modifier = Modifier.height(38.dp)
                                     ) {
-                                        Text("High Roll (Both Roll d20)", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                        val label = if (playersList.size > 2) {
+                                            "Pod High Roll (All ${playersList.size} Roll d20)"
+                                        } else {
+                                            "High Roll (Both Roll d20)"
+                                        }
+                                        Text(label, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                                     }
                                 }
                             }
@@ -3642,30 +3669,42 @@ internal fun MatchToolsAndLogModal(
                         }
                     }
                 } else {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(5.dp)
                     ) {
-                        listOf(
-                            "ALL" to "All (${actionLog.size})",
-                            "YOU" to localPlayer.name,
-                            "OPP" to opponentPlayer.name,
-                            "DICE" to "Dice / Coins"
-                        ).forEach { (key, label) ->
+                        ArenaStatusPill(
+                            text = "All (${actionLog.size})",
+                            color = if (logFilter == "ALL") ArenaCyan else ArenaOnSurfaceVariantDark,
+                            onClick = { logFilter = "ALL" }
+                        )
+                        playersList.forEach { seat ->
+                            val filterKey = "PLAYER:${seat.playerId}"
+                            val accent = seatAccentColor(seat.seatColorIndex)
                             ArenaStatusPill(
-                                text = label,
-                                color = if (logFilter == key) ArenaCyan else ArenaOnSurfaceVariantDark,
-                                onClick = { logFilter = key }
+                                text = if (seat.playerId == localPlayer.playerId) "${seat.name} (You)" else seat.name,
+                                color = if (logFilter == filterKey) accent else ArenaOnSurfaceVariantDark,
+                                onClick = { logFilter = filterKey }
                             )
                         }
+                        ArenaStatusPill(
+                            text = "Dice / Coins",
+                            color = if (logFilter == "DICE") ArenaGold else ArenaOnSurfaceVariantDark,
+                            onClick = { logFilter = "DICE" }
+                        )
                     }
 
-                    val filteredLog = remember(actionLog, logFilter, localPlayer.name, opponentPlayer.name) {
+                    val filteredLog = remember(actionLog, logFilter, playersList) {
+                        val selectedSeatName = if (logFilter.startsWith("PLAYER:")) {
+                            val pid = logFilter.removePrefix("PLAYER:")
+                            playersList.firstOrNull { it.playerId == pid }?.name
+                        } else {
+                            null
+                        }
                         actionLog.filter { entry ->
-                            when (logFilter) {
-                                "YOU" -> entry.actorName == localPlayer.name
-                                "OPP" -> entry.actorName == opponentPlayer.name
-                                "DICE" -> entry.message.startsWith("Rolled d") || entry.message.startsWith("Flipped a coin")
+                            when {
+                                selectedSeatName != null -> entry.actorName == selectedSeatName
+                                logFilter == "DICE" -> entry.message.startsWith("Rolled d") || entry.message.startsWith("Flipped a coin")
                                 else -> true
                             }
                         }.asReversed()
@@ -3692,6 +3731,8 @@ internal fun MatchToolsAndLogModal(
                         ) {
                             items(filteredLog, key = { it.id }) { entry ->
                                 val isLocalActor = entry.actorName == localPlayer.name
+                                val actorColor = seatColorByName[entry.actorName]
+                                    ?: if (isLocalActor) ArenaCyan else ArenaCrimson
                                 Surface(
                                     shape = RoundedCornerShape(10.dp),
                                     color = ArenaSurfaceContainerDark,
@@ -3721,7 +3762,7 @@ internal fun MatchToolsAndLogModal(
                                             )
                                             ArenaStatusPill(
                                                 text = entry.actorName,
-                                                color = if (isLocalActor) ArenaCyan else ArenaCrimson
+                                                color = actorColor
                                             )
                                             Text(
                                                 text = entry.message,

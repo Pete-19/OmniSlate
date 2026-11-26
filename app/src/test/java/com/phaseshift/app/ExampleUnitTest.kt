@@ -626,6 +626,72 @@ class ExampleUnitTest {
         assertEquals(1, reparsed.commanderCount)
         assertEquals(1, reparsed.mainboardCount)
         assertEquals(2, reparsed.sideboardCount)
+
+        // Verify all additional export formats round-trip cleanly through DeckParser
+        for (format in com.phaseshift.app.domain.deck.DeckExportFormat.entries) {
+            val exported = com.phaseshift.app.domain.deck.DeckSerializer.export(
+                format = format,
+                deckName = "Studio Test Deck",
+                entries = editorEntries
+            )
+            val parsedBack = parser.parse(exported)
+            assertEquals("Commander count mismatch for $format", 1, parsedBack.commanderCount)
+            assertEquals("Mainboard count mismatch for $format", 1, parsedBack.mainboardCount)
+            assertEquals("Sideboard count mismatch for $format", 2, parsedBack.sideboardCount)
+        }
+
+        // Verify SavedDeck custom cover card fallback & persistence
+        val tempRoot = java.nio.file.Files.createTempDirectory("phaseshift_cover_test").toFile()
+        try {
+            val repo = com.phaseshift.app.data.persistence.MatchPersistenceRepository(tempRoot)
+            val defaultDeck = com.phaseshift.app.data.persistence.SavedDeck(
+                deckId = "d1",
+                name = "Studio Test Deck",
+                commanderName = atraxa.name,
+                rawContent = codXml,
+                commanderImageUri = "https://img.example/cmdr.jpg"
+            )
+            assertEquals("https://img.example/cmdr.jpg", defaultDeck.effectiveCoverImageUri)
+
+            val customCoverDeck = defaultDeck.copy(
+                coverCardName = solRing.name,
+                coverCardImageUri = "https://img.example/sol_ring.jpg"
+            )
+            assertEquals("https://img.example/sol_ring.jpg", customCoverDeck.effectiveCoverImageUri)
+            repo.saveDeck(customCoverDeck)
+            val loaded = repo.listSavedDecks().first()
+            assertEquals(solRing.name, loaded.coverCardName)
+            assertEquals("https://img.example/sol_ring.jpg", loaded.effectiveCoverImageUri)
+
+            // Verify UserDeckBackupManager filename sanitization & # @COVER metadata round-trip
+            assertEquals(
+                "Urza_s Saga _ EDH.txt",
+                com.phaseshift.app.data.persistence.UserDeckBackupManager.buildDeckFileName(
+                    deckName = "Urza:s Saga / EDH",
+                    rawContent = "1 Sol Ring"
+                )
+            )
+            assertEquals(
+                "Studio Test Deck.cod",
+                com.phaseshift.app.data.persistence.UserDeckBackupManager.buildDeckFileName(
+                    deckName = "Studio Test Deck",
+                    rawContent = codXml
+                )
+            )
+            val plainTextWithCover = com.phaseshift.app.data.persistence.UserDeckBackupManager.prepareBackupContent(
+                customCoverDeck.copy(rawContent = com.phaseshift.app.domain.deck.DeckSerializer.toPlaintext("Studio Test Deck", editorEntries))
+            )
+            val (extractedName, extractedUri) =
+                com.phaseshift.app.data.persistence.UserDeckBackupManager.extractCoverCardMetadata(plainTextWithCover)
+            assertEquals(solRing.name, extractedName)
+            assertEquals("https://img.example/sol_ring.jpg", extractedUri)
+            val parsedWithCover = parser.parse(plainTextWithCover)
+            assertEquals(1, parsedWithCover.commanderCount)
+            assertEquals(1, parsedWithCover.mainboardCount)
+            assertEquals(2, parsedWithCover.sideboardCount)
+        } finally {
+            tempRoot.deleteRecursively()
+        }
     }
 
     @Test
@@ -763,13 +829,19 @@ class ExampleUnitTest {
         assertTrue(state.cards.first { it.instanceId == "art_1" }.isTapped)
         assertFalse(state.cards.first { it.instanceId == "isl_3" }.isTapped)
 
-        // 6. Floating Mana Pool + Direct Phase Jump clears mana pool without passing turn
+        // 6. Floating Mana Pool (+/-, lock across phases & turns, manual clear)
         state = GameReducer.reduce(
             state,
             GameAction.UpdateManaPool(playerId = "p1", symbol = "U", delta = 3)
         )
         assertEquals(3, state.playerById("p1")?.totalFloatingMana)
+        state = GameReducer.reduce(
+            state,
+            GameAction.UpdateManaPool(playerId = "p1", symbol = "U", delta = -1)
+        )
+        assertEquals(2, state.playerById("p1")?.manaPool?.get("U"))
 
+        // Unlocked pool clears on phase jump
         state = GameReducer.reduce(
             state,
             GameAction.AdvancePhase(passTurn = false, targetPhase = TurnPhase.MAIN_2)
@@ -778,11 +850,40 @@ class ExampleUnitTest {
         assertEquals(1, state.turnNumber)
         assertEquals(0, state.playerById("p1")?.totalFloatingMana)
 
-        // 7. Passing turn resets temporary P/T mods and Storm count, but preserves permanent annotation
+        // Locked pool persists across both phase advances and turn passes
+        state = GameReducer.reduce(
+            state,
+            GameAction.UpdateManaPool(playerId = "p1", symbol = "G", delta = 4)
+        )
+        state = GameReducer.reduce(
+            state,
+            GameAction.UpdateManaPool(playerId = "p1", toggleLock = true)
+        )
+        assertEquals(true, state.playerById("p1")?.manaPoolLocked)
+        state = GameReducer.reduce(
+            state,
+            GameAction.AdvancePhase(passTurn = false, targetPhase = TurnPhase.END)
+        )
+        assertEquals(4, state.playerById("p1")?.manaPool?.get("G"))
+
+        // 7. Passing turn resets temporary P/T mods and Storm count, preserves locked mana & permanent annotation
         state = GameReducer.reduce(state, GameAction.AdvancePhase(passTurn = true))
         assertEquals(2, state.turnNumber)
         assertEquals("p2", state.activePlayerId)
         assertEquals(0, state.playerById("p1")?.stormCount)
+        assertEquals(4, state.playerById("p1")?.manaPool?.get("G"))
+
+        // Manual clear still empties a locked pool, and unlocking restores auto-clearing
+        state = GameReducer.reduce(
+            state,
+            GameAction.UpdateManaPool(playerId = "p1", clearAll = true)
+        )
+        assertEquals(0, state.playerById("p1")?.totalFloatingMana)
+        state = GameReducer.reduce(
+            state,
+            GameAction.UpdateManaPool(playerId = "p1", toggleLock = true)
+        )
+        assertEquals(false, state.playerById("p1")?.manaPoolLocked)
         val cmdNextTurn = state.cards.first { it.instanceId == "cmd_1" }
         assertEquals("4/4", cmdNextTurn.formattedPowerToughness())
         assertEquals("Hexproof / Haste", cmdNextTurn.annotation)

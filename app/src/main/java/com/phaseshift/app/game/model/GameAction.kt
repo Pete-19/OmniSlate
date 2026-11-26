@@ -151,6 +151,7 @@ sealed interface GameAction {
         val symbol: String = "C",
         val delta: Int = 0,
         val clearAll: Boolean = false,
+        val toggleLock: Boolean = false,
         override val timestamp: Long = System.currentTimeMillis()
     ) : GameAction
 
@@ -233,6 +234,8 @@ sealed interface GameAction {
 
     @Serializable
     data class DismissPriorityAlert(
+        val alertId: String? = null,
+        val senderPlayerId: String? = null,
         override val timestamp: Long = System.currentTimeMillis()
     ) : GameAction
 
@@ -247,12 +250,20 @@ sealed interface GameAction {
     data class RespondControlRequest(
         val responderId: String,
         val accept: Boolean,
+        val requestId: String? = null,
         override val timestamp: Long = System.currentTimeMillis()
     ) : GameAction
 
     @Serializable
     data class ConcedePlayer(
         val playerId: String,
+        override val timestamp: Long = System.currentTimeMillis()
+    ) : GameAction
+
+    @Serializable
+    data class SetPlayerAbsentExempt(
+        val playerId: String,
+        val exempt: Boolean,
         override val timestamp: Long = System.currentTimeMillis()
     ) : GameAction
 
@@ -300,6 +311,7 @@ sealed interface GameAction {
         val startingHandSize: Int = 7,
         val replaceDeckIfFreshSeat: Boolean = true,
         val randomSeed: Long = System.currentTimeMillis(),
+        val friendCode: String? = null,
         override val timestamp: Long = System.currentTimeMillis()
     ) : GameAction
 }

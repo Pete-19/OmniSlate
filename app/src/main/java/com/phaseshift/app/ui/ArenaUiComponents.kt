@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.InlineTextContent
@@ -698,6 +699,31 @@ object ArenaIcons {
         }.build()
     }
 
+    val Unlock: ImageVector by lazy {
+        ImageVector.Builder("Unlock", 24.dp, 24.dp, 24f, 24f).apply {
+            path(
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 2f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(5f, 11f)
+                horizontalLineTo(19f)
+                arcTo(2f, 2f, 0f, false, true, 21f, 13f)
+                verticalLineTo(20f)
+                arcTo(2f, 2f, 0f, false, true, 19f, 22f)
+                horizontalLineTo(5f)
+                arcTo(2f, 2f, 0f, false, true, 3f, 20f)
+                verticalLineTo(13f)
+                arcTo(2f, 2f, 0f, false, true, 5f, 11f)
+                close()
+                moveTo(7f, 11f)
+                verticalLineTo(7f)
+                arcTo(5f, 5f, 0f, false, true, 16.9f, 6f)
+            }
+        }.build()
+    }
+
     val Eye: ImageVector by lazy {
         ImageVector.Builder("Eye", 24.dp, 24.dp, 24f, 24f).apply {
             path(
@@ -855,6 +881,148 @@ object ArenaIcons {
             }
         }.build()
     }
+
+    val Settings: ImageVector by lazy {
+        ImageVector.Builder("Settings", 24.dp, 24.dp, 24f, 24f).apply {
+            path(
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 2f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                // Center circle
+                moveTo(15f, 12f)
+                arcTo(3f, 3f, 0f, true, true, 9f, 12f)
+                arcTo(3f, 3f, 0f, true, true, 15f, 12f)
+                close()
+                // Outer gear contour
+                moveTo(19.4f, 15f)
+                arcTo(1.65f, 1.65f, 0f, false, false, 19.73f, 16.82f)
+                lineTo(19.79f, 16.88f)
+                arcTo(2f, 2f, 0f, true, true, 16.96f, 19.71f)
+                lineTo(16.9f, 19.65f)
+                arcTo(1.65f, 1.65f, 0f, false, false, 15.08f, 19.32f)
+                arcTo(1.65f, 1.65f, 0f, false, false, 14.08f, 20.83f)
+                verticalLineTo(21f)
+                arcTo(2f, 2f, 0f, true, true, 10.08f, 21f)
+                verticalLineTo(20.91f)
+                arcTo(1.65f, 1.65f, 0f, false, false, 9f, 19.4f)
+                arcTo(1.65f, 1.65f, 0f, false, false, 7.18f, 19.73f)
+                lineTo(7.12f, 19.79f)
+                arcTo(2f, 2f, 0f, true, true, 4.29f, 16.96f)
+                lineTo(4.35f, 16.9f)
+                arcTo(1.65f, 1.65f, 0f, false, false, 4.68f, 15.08f)
+                arcTo(1.65f, 1.65f, 0f, false, false, 3.17f, 14.08f)
+                horizontalLineTo(3f)
+                arcTo(2f, 2f, 0f, true, true, 3f, 10.08f)
+                horizontalLineTo(3.09f)
+                arcTo(1.65f, 1.65f, 0f, false, false, 4.6f, 9f)
+                arcTo(1.65f, 1.65f, 0f, false, false, 4.27f, 7.18f)
+                lineTo(4.21f, 7.12f)
+                arcTo(2f, 2f, 0f, true, true, 7.04f, 4.29f)
+                lineTo(7.1f, 4.35f)
+                arcTo(1.65f, 1.65f, 0f, false, false, 8.92f, 4.68f)
+                horizontalLineTo(9f)
+                arcTo(1.65f, 1.65f, 0f, false, false, 10f, 3.17f)
+                verticalLineTo(3f)
+                arcTo(2f, 2f, 0f, true, true, 14f, 3f)
+                verticalLineTo(3.09f)
+                arcTo(1.65f, 1.65f, 0f, false, false, 15f, 4.6f)
+                arcTo(1.65f, 1.65f, 0f, false, false, 16.82f, 4.27f)
+                lineTo(16.88f, 4.21f)
+                arcTo(2f, 2f, 0f, true, true, 19.71f, 7.04f)
+                lineTo(19.65f, 7.1f)
+                arcTo(1.65f, 1.65f, 0f, false, false, 19.32f, 8.92f)
+                verticalLineTo(9f)
+                arcTo(1.65f, 1.65f, 0f, false, false, 20.83f, 10f)
+                horizontalLineTo(21f)
+                arcTo(2f, 2f, 0f, true, true, 21f, 14f)
+                horizontalLineTo(20.91f)
+                arcTo(1.65f, 1.65f, 0f, false, false, 19.4f, 15f)
+                close()
+            }
+        }.build()
+    }
+
+    val Share: ImageVector by lazy {
+        ImageVector.Builder("Share", 24.dp, 24.dp, 24f, 24f).apply {
+            path(
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 2f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(21f, 5f)
+                arcTo(3f, 3f, 0f, true, true, 15f, 5f)
+                arcTo(3f, 3f, 0f, true, true, 21f, 5f)
+                close()
+                moveTo(9f, 12f)
+                arcTo(3f, 3f, 0f, true, true, 3f, 12f)
+                arcTo(3f, 3f, 0f, true, true, 9f, 12f)
+                close()
+                moveTo(21f, 19f)
+                arcTo(3f, 3f, 0f, true, true, 15f, 19f)
+                arcTo(3f, 3f, 0f, true, true, 21f, 19f)
+                close()
+                moveTo(8.59f, 13.51f)
+                lineTo(15.42f, 17.49f)
+                moveTo(15.41f, 6.51f)
+                lineTo(8.59f, 10.49f)
+            }
+        }.build()
+    }
+
+    val Download: ImageVector by lazy {
+        ImageVector.Builder("Download", 24.dp, 24.dp, 24f, 24f).apply {
+            path(
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 2f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(21f, 15f)
+                verticalLineTo(19f)
+                arcTo(2f, 2f, 0f, false, true, 19f, 21f)
+                horizontalLineTo(5f)
+                arcTo(2f, 2f, 0f, false, true, 3f, 19f)
+                verticalLineTo(15f)
+                moveTo(7f, 10f)
+                lineTo(12f, 15f)
+                lineTo(17f, 10f)
+                moveTo(12f, 15f)
+                verticalLineTo(3f)
+            }
+        }.build()
+    }
+
+    val Image: ImageVector by lazy {
+        ImageVector.Builder("Image", 24.dp, 24.dp, 24f, 24f).apply {
+            path(
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 2f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(5f, 3f)
+                horizontalLineTo(19f)
+                arcTo(2f, 2f, 0f, false, true, 21f, 5f)
+                verticalLineTo(19f)
+                arcTo(2f, 2f, 0f, false, true, 19f, 21f)
+                horizontalLineTo(5f)
+                arcTo(2f, 2f, 0f, false, true, 3f, 19f)
+                verticalLineTo(5f)
+                arcTo(2f, 2f, 0f, false, true, 5f, 3f)
+                close()
+                moveTo(10.5f, 9f)
+                arcTo(1.5f, 1.5f, 0f, true, true, 7.5f, 9f)
+                arcTo(1.5f, 1.5f, 0f, true, true, 10.5f, 9f)
+                close()
+                moveTo(21f, 15f)
+                lineTo(16f, 10f)
+                lineTo(5f, 21f)
+            }
+        }.build()
+    }
 }
 
 // ============================================================================
@@ -978,6 +1146,64 @@ fun Modifier.arenaLazyVerticalScrollbar(
     val estimatedTotalH = (avgItemSize * totalItems).coerceAtLeast(viewportH + 1f)
     val first = visibleItems.first()
     val estimatedScrollY = (first.index * avgItemSize - first.offset).coerceAtLeast(0f)
+    val maxScrollY = (estimatedTotalH - viewportH).coerceAtLeast(1f)
+    val progress = if (!state.canScrollForward) {
+        1f
+    } else {
+        (estimatedScrollY / maxScrollY).coerceIn(0f, 1f)
+    }
+
+    val thicknessPx = thickness.toPx()
+    val edgePx = edgePadding.toPx()
+    val marginPx = 2.dp.toPx()
+    val trackLen = (viewportH - marginPx * 2f).coerceAtLeast(8f)
+    val minThumbPx = 20.dp.toPx().coerceAtMost(trackLen * 0.55f)
+    val thumbLen = (trackLen * (viewportH / estimatedTotalH)).coerceIn(minThumbPx, trackLen)
+    val thumbTop = marginPx + (trackLen - thumbLen) * progress
+    val barX = (size.width - thicknessPx - edgePx).coerceAtLeast(0f)
+    val radius = CornerRadius(thicknessPx / 2f, thicknessPx / 2f)
+
+    drawRoundRect(
+        color = trackColor,
+        topLeft = Offset(barX, marginPx),
+        size = Size(thicknessPx, trackLen),
+        cornerRadius = radius
+    )
+    drawRoundRect(
+        color = thumbColor,
+        topLeft = Offset(barX, thumbTop),
+        size = Size(thicknessPx, thumbLen),
+        cornerRadius = radius
+    )
+}
+
+fun Modifier.arenaLazyGridVerticalScrollbar(
+    state: LazyGridState,
+    columns: Int,
+    thickness: Dp = 3.dp,
+    edgePadding: Dp = 1.5.dp,
+    thumbColor: Color = Color(0xFF38BDF8).copy(alpha = 0.68f),
+    trackColor: Color = Color.White.copy(alpha = 0.10f)
+): Modifier = this.drawWithContent {
+    drawContent()
+    val layoutInfo = state.layoutInfo
+    val visibleItems = layoutInfo.visibleItemsInfo
+    val totalItems = layoutInfo.totalItemsCount
+    if (totalItems <= 0 || visibleItems.isEmpty() || (!state.canScrollForward && !state.canScrollBackward)) {
+        return@drawWithContent
+    }
+
+    val viewportH = size.height
+    if (viewportH <= 0f) return@drawWithContent
+
+    val safeCols = columns.coerceAtLeast(1)
+    val totalRows = ((totalItems + safeCols - 1) / safeCols).coerceAtLeast(1)
+    val avgRowHeight = (visibleItems.sumOf { it.size.height }.toFloat() / visibleItems.size.coerceAtLeast(1))
+        .coerceAtLeast(1f)
+    val estimatedTotalH = (avgRowHeight * totalRows).coerceAtLeast(viewportH + 1f)
+    val first = visibleItems.first()
+    val firstRow = first.index / safeCols
+    val estimatedScrollY = (firstRow * avgRowHeight - first.offset.y).coerceAtLeast(0f)
     val maxScrollY = (estimatedTotalH - viewportH).coerceAtLeast(1f)
     val progress = if (!state.canScrollForward) {
         1f
@@ -2430,11 +2656,15 @@ private class TapFlashBurst(
 @Composable
 fun ArenaGlobalTouchFeedbackWrapper(
     modifier: Modifier = Modifier,
+    enableHapticFeedback: Boolean = true,
+    enableVisualTapFlash: Boolean = true,
     content: @Composable BoxScope.() -> Unit
 ) {
     val view = LocalView.current
     val scope = rememberCoroutineScope()
     val activeBursts = remember { mutableStateListOf<TapFlashBurst>() }
+    val latestHapticEnabled by androidx.compose.runtime.rememberUpdatedState(enableHapticFeedback)
+    val latestFlashEnabled by androidx.compose.runtime.rememberUpdatedState(enableVisualTapFlash)
 
     Box(
         modifier = modifier
@@ -2459,15 +2689,19 @@ fun ArenaGlobalTouchFeedbackWrapper(
                                     change.position.y - start.y
                                 )
                                 if (dist <= 28.dp.toPx()) {
-                                    performArenaClickHaptic(view)
-                                    val burst = TapFlashBurst(position = change.position)
-                                    activeBursts.add(burst)
-                                    scope.launch {
-                                        burst.progress.animateTo(
-                                            targetValue = 1f,
-                                            animationSpec = tween(durationMillis = 240)
-                                        )
-                                        activeBursts.remove(burst)
+                                    if (latestHapticEnabled) {
+                                        performArenaClickHaptic(view)
+                                    }
+                                    if (latestFlashEnabled) {
+                                        val burst = TapFlashBurst(position = change.position)
+                                        activeBursts.add(burst)
+                                        scope.launch {
+                                            burst.progress.animateTo(
+                                                targetValue = 1f,
+                                                animationSpec = tween(durationMillis = 240)
+                                            )
+                                            activeBursts.remove(burst)
+                                        }
                                     }
                                 }
                             }

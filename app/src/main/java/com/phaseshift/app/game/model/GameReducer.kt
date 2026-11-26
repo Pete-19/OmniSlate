@@ -50,6 +50,9 @@ object GameReducer {
             is GameAction.SendPriorityAlert -> action.playerId == actorPlayerId
             is GameAction.DismissPriorityAlert -> true
             is GameAction.ConcedePlayer -> action.playerId == actorPlayerId
+            is GameAction.SetPlayerAbsentExempt -> {
+                state.players.firstOrNull()?.playerId == actorPlayerId
+            }
             is GameAction.LogEffect -> action.playerId == actorPlayerId
             is GameAction.RollDie -> action.playerId == actorPlayerId
             is GameAction.AdvancePhase -> state.activePlayerId == actorPlayerId
@@ -76,7 +79,12 @@ object GameReducer {
                     target.controllerId != actorPlayerId
             }
             is GameAction.RespondControlRequest -> {
-                val pending = state.pendingControlRequest ?: return false
+                val requests = state.effectiveControlRequests()
+                val pending = if (action.requestId != null) {
+                    requests.firstOrNull { it.requestId == action.requestId }
+                } else {
+                    requests.firstOrNull { it.currentControllerId == actorPlayerId }
+                } ?: return false
                 action.responderId == actorPlayerId && pending.currentControllerId == actorPlayerId
             }
             is GameAction.AddArrow -> ownsOrControlsCard(action.sourceCardId)
@@ -118,13 +126,11 @@ object GameReducer {
             is GameAction.RevealCards -> handleRevealCards(state, action)
             is GameAction.DismissReveal -> handleDismissReveal(state, action)
             is GameAction.SendPriorityAlert -> handleSendPriorityAlert(state, action)
-            is GameAction.DismissPriorityAlert -> state.copy(
-                activePriorityAlert = null,
-                lastUpdatedTimestamp = action.timestamp
-            )
+            is GameAction.DismissPriorityAlert -> handleDismissPriorityAlert(state, action)
             is GameAction.RequestCardControl -> handleRequestCardControl(state, action)
             is GameAction.RespondControlRequest -> handleRespondControlRequest(state, action)
             is GameAction.ConcedePlayer -> handleConcedePlayer(state, action)
+            is GameAction.SetPlayerAbsentExempt -> handleSetPlayerAbsentExempt(state, action)
             is GameAction.LogEffect -> state.copy(lastUpdatedTimestamp = action.timestamp)
             is GameAction.AddArrow -> handleAddArrow(state, action)
             is GameAction.RemoveArrowsFromCard -> handleRemoveArrowsFromCard(state, action)
@@ -356,20 +362,27 @@ object GameReducer {
             is GameAction.UpdateCommanderDamage -> {
                 val playerAfter = after.playerById(action.playerId) ?: return null
                 val totalCmd = playerAfter.commanderDamageReceived[action.commanderName] ?: 0
+                val sourceDisplay = after.playerById(action.commanderName)?.name ?: action.commanderName
                 val sign = if (action.delta > 0) "+${action.delta}" else "${action.delta}"
                 LogSpec(
                     playerAfter.name,
-                    "Commander dmg from ${action.commanderName} $sign (total $totalCmd, Life ${playerAfter.life})"
+                    "Commander dmg from $sourceDisplay $sign (total $totalCmd, Life ${playerAfter.life})"
                 )
             }
             is GameAction.UpdateManaPool -> {
                 val playerAfter = after.playerById(action.playerId) ?: return null
-                if (action.clearAll) {
-                    LogSpec(playerAfter.name, "Emptied mana pool")
-                } else {
-                    val count = playerAfter.manaPool[action.symbol] ?: 0
-                    val sign = if (action.delta >= 0) "+${action.delta}" else "${action.delta}"
-                    LogSpec(playerAfter.name, "Mana {${action.symbol}} $sign (pool: $count)")
+                when {
+                    action.toggleLock -> LogSpec(
+                        playerAfter.name,
+                        if (playerAfter.manaPoolLocked) "Locked mana pool (persists across phases & turns)"
+                        else "Unlocked mana pool"
+                    )
+                    action.clearAll -> LogSpec(playerAfter.name, "Emptied mana pool")
+                    else -> {
+                        val count = playerAfter.manaPool[action.symbol] ?: 0
+                        val sign = if (action.delta >= 0) "+${action.delta}" else "${action.delta}"
+                        LogSpec(playerAfter.name, "Mana {${action.symbol}} $sign (pool: $count)")
+                    }
                 }
             }
             is GameAction.UpdatePlayerCounters -> {
@@ -484,7 +497,12 @@ object GameReducer {
                 LogSpec(playerName(action.requesterId), "Requested control of $shown", refs)
             }
             is GameAction.RespondControlRequest -> {
-                val req = before.pendingControlRequest ?: return null
+                val requests = before.effectiveControlRequests()
+                val req = if (action.requestId != null) {
+                    requests.firstOrNull { it.requestId == action.requestId }
+                } else {
+                    requests.firstOrNull { it.currentControllerId == action.responderId }
+                } ?: return null
                 val card = after.cards.firstOrNull { it.instanceId == req.cardInstanceId }
                 val refs = if (card != null && !card.isFaceDown) listOf(card.toLogCardRef()) else emptyList()
                 val verb = if (action.accept) {
@@ -496,6 +514,15 @@ object GameReducer {
             }
             is GameAction.ConcedePlayer -> {
                 LogSpec(playerName(action.playerId), "Conceded the game")
+            }
+            is GameAction.SetPlayerAbsentExempt -> {
+                val targetName = playerName(action.playerId)
+                val msg = if (action.exempt) {
+                    "Continued match while $targetName is away"
+                } else {
+                    "Re-enabled presence check for $targetName"
+                }
+                LogSpec("Host", msg)
             }
             is GameAction.LogEffect -> {
                 LogSpec(playerName(action.playerId), action.effectMessage)
@@ -604,12 +631,15 @@ object GameReducer {
             processedCards.addAll(remainingLibrary)
         }
 
-        val resetPlayers = action.players.map {
-            it.copy(
+        val allDefaultColors = action.players.all { it.seatColorIndex == 0 }
+        val resetPlayers = action.players.mapIndexed { idx, p ->
+            p.copy(
                 manaPool = emptyMap(),
+                manaPoolLocked = false,
                 stormCount = 0,
                 commanderCastCount = 0,
-                revealTopOfLibrary = false
+                revealTopOfLibrary = false,
+                seatColorIndex = if (allDefaultColors) idx % 4 else p.seatColorIndex
             )
         }
         val firstPlayerId = action.startingPlayerId
@@ -625,8 +655,12 @@ object GameReducer {
             arrows = emptyList(),
             activeReveal = null,
             pendingControlRequest = null,
+            pendingControlRequests = emptyList(),
             activePriorityAlert = null,
+            activePriorityAlerts = emptyList(),
             concededPlayerIds = emptySet(),
+            eliminationOrder = emptyList(),
+            absentExemptPlayerIds = emptySet(),
             isMultiplayerMatch = action.isMultiplayerMatch,
             lastUpdatedTimestamp = action.timestamp
         )
@@ -637,7 +671,10 @@ object GameReducer {
         val updatedPlayers = if (existingPlayer != null) {
             state.players.map { player ->
                 if (player.playerId == action.playerId) {
-                    player.copy(name = action.playerName)
+                    player.copy(
+                        name = action.playerName,
+                        friendCode = action.friendCode ?: player.friendCode
+                    )
                 } else {
                     player
                 }
@@ -646,7 +683,9 @@ object GameReducer {
             state.players + PlayerState(
                 playerId = action.playerId,
                 name = action.playerName,
-                life = action.startingLife
+                life = action.startingLife,
+                friendCode = action.friendCode,
+                seatColorIndex = state.players.size % 4
             )
         }
 
@@ -791,11 +830,9 @@ object GameReducer {
             state.arrows
         }
 
-        val clearedControlRequest = if (state.pendingControlRequest?.cardInstanceId == action.instanceId) {
-            null
-        } else {
-            state.pendingControlRequest
-        }
+        val remainingControlRequests = state.effectiveControlRequests()
+            .filterNot { it.cardInstanceId == action.instanceId }
+        val clearedControlRequest = remainingControlRequests.lastOrNull()
 
         val castingCommander = targetCard.zone == GameZone.COMMAND &&
             (action.targetZone == GameZone.BATTLEFIELD || action.targetZone == GameZone.STACK)
@@ -835,6 +872,7 @@ object GameReducer {
                 cards = remaining,
                 arrows = filteredArrows,
                 pendingControlRequest = clearedControlRequest,
+                pendingControlRequests = remainingControlRequests,
                 lastUpdatedTimestamp = action.timestamp
             )
         }
@@ -919,6 +957,7 @@ object GameReducer {
             cards = newCards,
             arrows = filteredArrows,
             pendingControlRequest = clearedControlRequest,
+            pendingControlRequests = remainingControlRequests,
             lastUpdatedTimestamp = action.timestamp
         )
     }
@@ -1202,17 +1241,19 @@ object GameReducer {
     ): MatchState {
         val updatedPlayers = state.players.map { player ->
             if (player.playerId == action.playerId) {
-                if (action.clearAll) {
-                    player.copy(manaPool = emptyMap())
-                } else {
-                    val pool = player.manaPool.toMutableMap()
-                    val next = ((pool[action.symbol] ?: 0) + action.delta).coerceAtLeast(0)
-                    if (next == 0) {
-                        pool.remove(action.symbol)
-                    } else {
-                        pool[action.symbol] = next
+                when {
+                    action.toggleLock -> player.copy(manaPoolLocked = !player.manaPoolLocked)
+                    action.clearAll -> player.copy(manaPool = emptyMap())
+                    else -> {
+                        val pool = player.manaPool.toMutableMap()
+                        val next = ((pool[action.symbol] ?: 0) + action.delta).coerceAtLeast(0)
+                        if (next == 0) {
+                            pool.remove(action.symbol)
+                        } else {
+                            pool[action.symbol] = next
+                        }
+                        player.copy(manaPool = pool)
                     }
-                    player.copy(manaPool = pool)
                 }
             } else {
                 player
@@ -1254,6 +1295,7 @@ object GameReducer {
             activePlayerId = action.targetPlayerId,
             currentPhase = TurnPhase.MAIN_1,
             activePriorityAlert = null,
+            activePriorityAlerts = emptyList(),
             lastUpdatedTimestamp = action.timestamp
         )
     }
@@ -1285,12 +1327,15 @@ object GameReducer {
                     )
                 )
             }
-            val clearedPoolPlayers = workingState.players.map { it.copy(manaPool = emptyMap()) }
+            val clearedPoolPlayers = workingState.players.map {
+                if (it.manaPoolLocked) it else it.copy(manaPool = emptyMap())
+            }
             return workingState.copy(
                 players = clearedPoolPlayers,
                 currentPhase = nextPhase,
                 arrows = emptyList(),
                 activePriorityAlert = null,
+                activePriorityAlerts = emptyList(),
                 lastUpdatedTimestamp = action.timestamp
             )
         }
@@ -1298,8 +1343,21 @@ object GameReducer {
         val activeSeats = state.players.filter { it.playerId !in state.concededPlayerIds }
             .ifEmpty { state.players }
         val currentIdx = activeSeats.indexOfFirst { it.playerId == state.activePlayerId }
-            .coerceAtLeast(0)
-        val nextPlayer = activeSeats[(currentIdx + 1) % activeSeats.size]
+        val nextPlayer = if (currentIdx >= 0) {
+            activeSeats[(currentIdx + 1) % activeSeats.size]
+        } else {
+            // Active player just conceded; find the next non-conceded seat clockwise from their original slot
+            val fullIdx = state.players.indexOfFirst { it.playerId == state.activePlayerId }.coerceAtLeast(0)
+            var found: PlayerState? = null
+            for (step in 1..state.players.size) {
+                val candidate = state.players[(fullIdx + step) % state.players.size]
+                if (candidate.playerId !in state.concededPlayerIds) {
+                    found = candidate
+                    break
+                }
+            }
+            found ?: activeSeats.first()
+        }
         val nextTurnNumber = state.turnNumber + 1
 
         val cleanedAndUntappedCards = state.cards.map { card ->
@@ -1314,7 +1372,10 @@ object GameReducer {
         }
 
         val resetTurnPlayers = state.players.map {
-            it.copy(manaPool = emptyMap(), stormCount = 0)
+            it.copy(
+                manaPool = if (it.manaPoolLocked) it.manaPool else emptyMap(),
+                stormCount = 0
+            )
         }
 
         return state.copy(
@@ -1325,6 +1386,7 @@ object GameReducer {
             cards = cleanedAndUntappedCards,
             arrows = emptyList(),
             activePriorityAlert = null,
+            activePriorityAlerts = emptyList(),
             lastUpdatedTimestamp = action.timestamp
         )
     }
@@ -1497,8 +1559,9 @@ object GameReducer {
     ): MatchState {
         val active = state.activeReveal ?: return state
         val nextDismissed = active.dismissedByPlayerIds + action.playerId
-        val allPlayerIds = state.players.map { it.playerId }.toSet()
-        val nextReveal = if (nextDismissed.containsAll(allPlayerIds)) {
+        val activePlayerIds = state.activeNonConcededPlayers().map { it.playerId }.toSet()
+            .ifEmpty { state.players.map { it.playerId }.toSet() }
+        val nextReveal = if (nextDismissed.containsAll(activePlayerIds)) {
             null
         } else {
             active.copy(dismissedByPlayerIds = nextDismissed)
@@ -1514,14 +1577,35 @@ object GameReducer {
         action: GameAction.SendPriorityAlert
     ): MatchState {
         val senderName = state.playerById(action.playerId)?.name ?: "Opponent"
+        val alert = PriorityAlert(
+            alertId = "prio_${action.playerId}_${action.timestamp}",
+            senderPlayerId = action.playerId,
+            senderName = senderName,
+            message = action.message,
+            timestamp = action.timestamp
+        )
+        val nextAlerts = state.effectivePriorityAlerts()
+            .filterNot { it.senderPlayerId == action.playerId } + alert
         return state.copy(
-            activePriorityAlert = PriorityAlert(
-                alertId = "prio_${action.timestamp}",
-                senderPlayerId = action.playerId,
-                senderName = senderName,
-                message = action.message,
-                timestamp = action.timestamp
-            ),
+            activePriorityAlert = nextAlerts.lastOrNull(),
+            activePriorityAlerts = nextAlerts,
+            lastUpdatedTimestamp = action.timestamp
+        )
+    }
+
+    private fun handleDismissPriorityAlert(
+        state: MatchState,
+        action: GameAction.DismissPriorityAlert
+    ): MatchState {
+        val current = state.effectivePriorityAlerts()
+        val remaining = when {
+            action.alertId != null -> current.filterNot { it.alertId == action.alertId }
+            action.senderPlayerId != null -> current.filterNot { it.senderPlayerId == action.senderPlayerId }
+            else -> emptyList()
+        }
+        return state.copy(
+            activePriorityAlert = remaining.lastOrNull(),
+            activePriorityAlerts = remaining,
             lastUpdatedTimestamp = action.timestamp
         )
     }
@@ -1533,16 +1617,21 @@ object GameReducer {
         val card = state.cards.firstOrNull { it.instanceId == action.cardId } ?: return state
         if (card.zone != GameZone.BATTLEFIELD || card.controllerId == action.requesterId) return state
         val requesterName = state.playerById(action.requesterId)?.name ?: "Opponent"
+        val request = ControlRequest(
+            requestId = "ctrl_${action.requesterId}_${action.timestamp}",
+            requesterPlayerId = action.requesterId,
+            requesterName = requesterName,
+            cardInstanceId = card.instanceId,
+            cardName = if (card.isFaceDown) "Face-Down Permanent" else card.name,
+            currentControllerId = card.controllerId,
+            timestamp = action.timestamp
+        )
+        val nextRequests = state.effectiveControlRequests().filterNot {
+            it.cardInstanceId == card.instanceId && it.requesterPlayerId == action.requesterId
+        } + request
         return state.copy(
-            pendingControlRequest = ControlRequest(
-                requestId = "ctrl_${action.timestamp}",
-                requesterPlayerId = action.requesterId,
-                requesterName = requesterName,
-                cardInstanceId = card.instanceId,
-                cardName = if (card.isFaceDown) "Face-Down Permanent" else card.name,
-                currentControllerId = card.controllerId,
-                timestamp = action.timestamp
-            ),
+            pendingControlRequest = nextRequests.lastOrNull(),
+            pendingControlRequests = nextRequests,
             lastUpdatedTimestamp = action.timestamp
         )
     }
@@ -1551,16 +1640,25 @@ object GameReducer {
         state: MatchState,
         action: GameAction.RespondControlRequest
     ): MatchState {
-        val req = state.pendingControlRequest ?: return state
+        val currentRequests = state.effectiveControlRequests()
+        val req = if (action.requestId != null) {
+            currentRequests.firstOrNull { it.requestId == action.requestId }
+        } else {
+            currentRequests.firstOrNull { it.currentControllerId == action.responderId }
+        } ?: return state
         if (req.currentControllerId != action.responderId) return state
+
+        val remainingRequests = currentRequests.filterNot { it.requestId == req.requestId }
+        val baseWithoutReq = state.copy(
+            pendingControlRequest = remainingRequests.lastOrNull(),
+            pendingControlRequests = remainingRequests,
+            lastUpdatedTimestamp = action.timestamp
+        )
         if (!action.accept) {
-            return state.copy(
-                pendingControlRequest = null,
-                lastUpdatedTimestamp = action.timestamp
-            )
+            return baseWithoutReq
         }
         val moved = handleMoveCard(
-            state.copy(pendingControlRequest = null),
+            baseWithoutReq,
             GameAction.MoveCard(
                 instanceId = req.cardInstanceId,
                 targetZone = GameZone.BATTLEFIELD,
@@ -1568,20 +1666,104 @@ object GameReducer {
                 timestamp = action.timestamp
             )
         )
-        return moved.copy(pendingControlRequest = null, lastUpdatedTimestamp = action.timestamp)
+        val postMoveRequests = moved.effectiveControlRequests().filterNot {
+            it.requestId == req.requestId || it.cardInstanceId == req.cardInstanceId
+        }
+        return moved.copy(
+            pendingControlRequest = postMoveRequests.lastOrNull(),
+            pendingControlRequests = postMoveRequests,
+            lastUpdatedTimestamp = action.timestamp
+        )
     }
 
     private fun handleConcedePlayer(
         state: MatchState,
         action: GameAction.ConcedePlayer
     ): MatchState {
-        val updatedConceded = state.concededPlayerIds + action.playerId
+        val concededId = action.playerId
+        val updatedConceded = state.concededPlayerIds + concededId
+        val updatedOrder = if (concededId in state.eliminationOrder) {
+            state.eliminationOrder
+        } else {
+            state.eliminationOrder + concededId
+        }
+
+        // MTG Rule 800.4a cleanup for multiplayer pods:
+        // - Remove tokens owned by the conceded player
+        // - Move permanents/spells owned by the conceded player off the battlefield/stack to EXILE
+        // - Return stolen permanents controlled by the conceded player back to their owner's control
+        val removedOrLeavingIds = state.cards
+            .filter {
+                it.ownerId == concededId &&
+                    (it.zone == GameZone.BATTLEFIELD || it.zone == GameZone.STACK)
+            }
+            .map { it.instanceId }
+            .toSet()
+
+        val cleanedCards = state.cards.mapNotNull { card ->
+            when {
+                card.ownerId == concededId && card.isToken &&
+                    (card.zone == GameZone.BATTLEFIELD || card.zone == GameZone.STACK) -> null
+                card.ownerId == concededId &&
+                    (card.zone == GameZone.BATTLEFIELD || card.zone == GameZone.STACK) -> {
+                    card.copy(
+                        zone = GameZone.EXILE,
+                        controllerId = concededId,
+                        isTapped = false,
+                        isFaceDown = false,
+                        isTransformed = false,
+                        counters = emptyMap(),
+                        powerMod = 0,
+                        toughnessMod = 0,
+                        doesNotUntap = false,
+                        annotation = null,
+                        attachedToCardId = null
+                    )
+                }
+                card.controllerId == concededId && card.ownerId != concededId &&
+                    card.zone == GameZone.BATTLEFIELD -> {
+                    card.copy(
+                        controllerId = card.ownerId,
+                        attachedToCardId = card.attachedToCardId?.takeUnless { it in removedOrLeavingIds }
+                    )
+                }
+                card.attachedToCardId != null && card.attachedToCardId in removedOrLeavingIds -> {
+                    card.copy(attachedToCardId = null)
+                }
+                else -> card
+            }
+        }
+
+        val cleanedArrows = state.arrows.filterNot { arrow ->
+            arrow.sourceCardId in removedOrLeavingIds ||
+                arrow.targetId in removedOrLeavingIds ||
+                arrow.targetId == "PLAYER_$concededId"
+        }
+
+        val cleanedControlRequests = state.effectiveControlRequests().filterNot { req ->
+            req.requesterPlayerId == concededId ||
+                req.currentControllerId == concededId ||
+                req.cardInstanceId in removedOrLeavingIds
+        }
+
+        val cleanedPriorityAlerts = state.effectivePriorityAlerts().filterNot { alert ->
+            alert.senderPlayerId == concededId
+        }
+
         val nextState = state.copy(
+            cards = cleanedCards,
+            arrows = cleanedArrows,
+            pendingControlRequest = cleanedControlRequests.lastOrNull(),
+            pendingControlRequests = cleanedControlRequests,
+            activePriorityAlert = cleanedPriorityAlerts.lastOrNull(),
+            activePriorityAlerts = cleanedPriorityAlerts,
             concededPlayerIds = updatedConceded,
+            eliminationOrder = updatedOrder,
+            absentExemptPlayerIds = state.absentExemptPlayerIds - concededId,
             lastUpdatedTimestamp = action.timestamp
         )
         val remainingPlayers = state.players.filter { it.playerId !in updatedConceded }
-        return if (state.activePlayerId == action.playerId && remainingPlayers.size > 1) {
+        return if (state.activePlayerId == concededId && remainingPlayers.isNotEmpty()) {
             handleAdvancePhase(
                 nextState,
                 GameAction.AdvancePhase(passTurn = true, timestamp = action.timestamp)
@@ -1589,6 +1771,21 @@ object GameReducer {
         } else {
             nextState
         }
+    }
+
+    private fun handleSetPlayerAbsentExempt(
+        state: MatchState,
+        action: GameAction.SetPlayerAbsentExempt
+    ): MatchState {
+        val nextExempt = if (action.exempt) {
+            state.absentExemptPlayerIds + action.playerId
+        } else {
+            state.absentExemptPlayerIds - action.playerId
+        }
+        return state.copy(
+            absentExemptPlayerIds = nextExempt,
+            lastUpdatedTimestamp = action.timestamp
+        )
     }
 
     private fun handleAddArrow(state: MatchState, action: GameAction.AddArrow): MatchState {
