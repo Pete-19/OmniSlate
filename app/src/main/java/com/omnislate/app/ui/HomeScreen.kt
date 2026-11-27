@@ -1,5 +1,6 @@
 package com.omnislate.app.ui
 
+import com.omnislate.app.ads.OmniSlateAdPrivacySettingsRow
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
@@ -83,7 +84,9 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.LocalView
+import com.omnislate.app.BuildConfig
 import kotlin.math.roundToInt
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
@@ -3768,6 +3771,9 @@ private fun AppSettingsDialog(
     var themesExpanded by rememberSaveable { mutableStateOf(false) }
     var matchPrefsExpanded by rememberSaveable { mutableStateOf(false) }
     var cacheExpanded by rememberSaveable { mutableStateOf(false) }
+    var legalExpanded by rememberSaveable { mutableStateOf(false) }
+    var showLicensesDialog by rememberSaveable { mutableStateOf(false) }
+    val uriHandler = LocalUriHandler.current
 
     LaunchedEffect(copiedFriendCode) {
         if (copiedFriendCode) {
@@ -3786,7 +3792,7 @@ private fun AppSettingsDialog(
         PlayFormat.fromStoredName(appSettings.defaultDeckFormat)
     }
     val allExpanded = backupExpanded && profileExpanded && oracleExpanded &&
-        themesExpanded && matchPrefsExpanded && cacheExpanded
+        themesExpanded && matchPrefsExpanded && cacheExpanded && legalExpanded
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -3850,6 +3856,7 @@ private fun AppSettingsDialog(
                                 themesExpanded = next
                                 matchPrefsExpanded = next
                                 cacheExpanded = next
+                                legalExpanded = next
                             },
                             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
                             modifier = Modifier.height(34.dp)
@@ -4536,9 +4543,82 @@ private fun AppSettingsDialog(
                             )
                         }
                     }
+
+                    // 7. About, Privacy & Open-Source Licenses
+                    val editionLabel = if (BuildConfig.ADS_ENABLED) {
+                        "Play Store Edition"
+                    } else {
+                        "GitHub Edition (Ad-Free)"
+                    }
+                    CollapsibleSettingsSection(
+                        title = "About, Privacy & Licenses",
+                        summary = "v${BuildConfig.VERSION_NAME} • $editionLabel",
+                        icon = ArenaIcons.Shield,
+                        iconTint = MaterialTheme.colorScheme.secondary,
+                        expanded = legalExpanded,
+                        onToggle = { legalExpanded = !legalExpanded }
+                    ) {
+                        Text(
+                            text = "OmniSlate v${BuildConfig.VERSION_NAME} ($editionLabel). Copyright (c) 2026 Pete-19. All Rights Reserved.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = { showLicensesDialog = true },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(38.dp),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                            ) {
+                                Text(
+                                    text = "Open-Source Licenses",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    runCatching {
+                                        uriHandler.openUri(
+                                            "https://github.com/Pete-19/OmniSlate/blob/master/PRIVACY.md"
+                                        )
+                                    }
+                                },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(38.dp),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                            ) {
+                                Icon(
+                                    imageVector = ArenaIcons.Link,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    text = "Privacy Policy",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                        OmniSlateAdPrivacySettingsRow()
+                    }
                 }
             }
         }
+    }
+
+    if (showLicensesDialog) {
+        OpenSourceLicensesDialog(onDismiss = { showLicensesDialog = false })
     }
 }
 

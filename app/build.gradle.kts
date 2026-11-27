@@ -55,6 +55,30 @@ android {
         }
     }
 
+    flavorDimensions += "distribution"
+    productFlavors {
+        create("github") {
+            dimension = "distribution"
+            isDefault = true
+            buildConfigField("boolean", "ADS_ENABLED", "false")
+        }
+        create("play") {
+            dimension = "distribution"
+            buildConfigField("boolean", "ADS_ENABLED", "true")
+            // Defaults to Google's official test AdMob IDs until real IDs are set in local.properties / CI env
+            val admobAppId = signingProp("OMNISLATE_ADMOB_APP_ID")
+                ?: "ca-app-pub-3940256099942544~3347511713"
+            val admobBannerUnitId = signingProp("OMNISLATE_ADMOB_BANNER_AD_UNIT_ID")
+                ?: "ca-app-pub-3940256099942544/9214589741"
+            manifestPlaceholders["admobAppId"] = admobAppId
+            buildConfigField(
+                "String",
+                "ADMOB_BANNER_AD_UNIT_ID",
+                "\"$admobBannerUnitId\""
+            )
+        }
+    }
+
     buildTypes {
         release {
             if (hasReleaseSigning) {
@@ -72,6 +96,7 @@ android {
     }
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 }
 
@@ -102,6 +127,9 @@ dependencies {
     implementation(libs.coil.network.okhttp)
 
     implementation(libs.stream.webrtc.android)
+
+    "playImplementation"(libs.play.services.ads)
+    "playImplementation"(libs.user.messaging.platform)
 
     testImplementation(libs.junit)
     androidTestImplementation(platform(libs.androidx.compose.bom))

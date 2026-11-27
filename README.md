@@ -103,14 +103,25 @@ app/src/main/java/com/omnislate/app/
    ```
 2. Open the project in Android Studio and run the `:app` configuration, or build from the command line:
    ```bash
-   ./gradlew :app:assembleDebug
+   # Ad-free GitHub edition (default flavor)
+   ./gradlew :app:assembleGithubDebug
+   ./gradlew :app:assembleGithubRelease
+
+   # Play Store edition (AdMob + UMP consent; uses Google test ad IDs in debug)
+   ./gradlew :app:assemblePlayDebug
+   ./gradlew :app:bundlePlayRelease
    ```
 3. Run the unit test suite:
    ```bash
-   ./gradlew :app:testDebugUnitTest
+   ./gradlew :app:testGithubDebugUnitTest :app:testPlayDebugUnitTest
    ```
 
 ---
+
+## Privacy Policy & License
+
+- **Privacy Policy:** See [PRIVACY.md](PRIVACY.md) for details on local storage, Scryfall & WebRTC requests, and Google Play ad consent.
+- **License:** Copyright © 2026 Pete-19 — **All Rights Reserved** (see [LICENSE](LICENSE)). Third-party open-source library notices are available in-app under **Settings → About, Privacy & Licenses**.
 
 ## Attribution & Disclaimer
 

@@ -6,8 +6,9 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.runtime.Composable
@@ -29,6 +30,8 @@ import coil3.disk.DiskCache
 import coil3.disk.directory
 import coil3.network.okhttp.OkHttpNetworkFetcherFactory
 import coil3.request.crossfade
+import com.omnislate.app.ads.OmniSlateAdsManager
+import com.omnislate.app.ads.OmniSlateBannerAdSlot
 import com.omnislate.app.data.network.MultiplayerRole
 import com.omnislate.app.ui.AppDestination
 import com.omnislate.app.ui.ArenaBottomNavigationBar
@@ -50,6 +53,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         configureCoilImageLoader()
+        OmniSlateAdsManager.initializeAndGatherConsent(this)
         enableEdgeToEdge()
         setContent {
             val mainViewModel: MainViewModel = viewModel()
@@ -187,14 +191,17 @@ class MainActivity : ComponentActivity() {
                         }
 
                         val navBar: @Composable () -> Unit = {
-                            ArenaBottomNavigationBar(
-                                currentDestination = effectiveTab,
-                                onlineFriendCount = onlineFriendCount,
-                                hasPendingInvite = incomingInvite != null,
-                                onSelectHome = { mainViewModel.selectTabDestination(AppDestination.HOME) },
-                                onSelectMultiplayer = { mainViewModel.selectTabDestination(AppDestination.MULTIPLAYER_LOBBY) },
-                                onSelectOracle = { mainViewModel.selectTabDestination(AppDestination.ORACLE_TOOLS) }
-                            )
+                            Column(modifier = Modifier.fillMaxWidth()) {
+                                OmniSlateBannerAdSlot(modifier = Modifier.fillMaxWidth())
+                                ArenaBottomNavigationBar(
+                                    currentDestination = effectiveTab,
+                                    onlineFriendCount = onlineFriendCount,
+                                    hasPendingInvite = incomingInvite != null,
+                                    onSelectHome = { mainViewModel.selectTabDestination(AppDestination.HOME) },
+                                    onSelectMultiplayer = { mainViewModel.selectTabDestination(AppDestination.MULTIPLAYER_LOBBY) },
+                                    onSelectOracle = { mainViewModel.selectTabDestination(AppDestination.ORACLE_TOOLS) }
+                                )
+                            }
                         }
 
                         Crossfade(
