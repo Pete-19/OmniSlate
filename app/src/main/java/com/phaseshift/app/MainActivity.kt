@@ -11,12 +11,16 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import coil3.ImageLoader
@@ -47,6 +51,18 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         setContent {
             val mainViewModel: MainViewModel = viewModel()
+            val lifecycleOwner = LocalLifecycleOwner.current
+            DisposableEffect(lifecycleOwner) {
+                val observer = LifecycleEventObserver { _, event ->
+                    if (event == Lifecycle.Event.ON_START) {
+                        mainViewModel.checkOracleDatabaseUpToDateOnAppOpen()
+                    }
+                }
+                lifecycleOwner.lifecycle.addObserver(observer)
+                onDispose {
+                    lifecycleOwner.lifecycle.removeObserver(observer)
+                }
+            }
             val appSettings by mainViewModel.appSettings.collectAsStateWithLifecycle()
             val savedDecks by mainViewModel.savedDecks.collectAsStateWithLifecycle()
             val deckNameInput by mainViewModel.deckNameInput.collectAsStateWithLifecycle()
@@ -82,6 +98,7 @@ class MainActivity : ComponentActivity() {
                 val onlineFriends by mainViewModel.onlineFriends.collectAsStateWithLifecycle()
                 val incomingInvite by mainViewModel.incomingInvite.collectAsStateWithLifecycle()
                 val incomingRoomMessagePopup by mainViewModel.incomingRoomMessagePopup.collectAsStateWithLifecycle()
+                val matchChatMessages by mainViewModel.matchChatMessages.collectAsStateWithLifecycle()
                 val matchElapsedSeconds by mainViewModel.matchElapsedSeconds.collectAsStateWithLifecycle()
 
                 val onlineFriendCount = remember(savedFriends, onlineFriends) {
@@ -136,7 +153,11 @@ class MainActivity : ComponentActivity() {
                             onDispatchAction = mainViewModel::dispatchAction,
                             onSpawnLinkedToken = mainViewModel::spawnLinkedTokenForCard,
                             onSpawnCustomTokens = mainViewModel::spawnCustomTokens,
+                            onSearchTokens = mainViewModel::searchTokens,
+                            onSpawnOracleToken = mainViewModel::spawnOracleToken,
                             onUndo = mainViewModel::undoLastAction,
+                            chatMessages = matchChatMessages,
+                            onSendChatMessage = mainViewModel::sendRoomChatMessage,
                             onRestartMatch = { mainViewModel.restartCurrentMatch() },
                             onReturnToRoom = mainViewModel::returnAllPlayersToPostMatchRoom,
                             onRequestSync = mainViewModel::requestBoardSyncFromHost,

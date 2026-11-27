@@ -15,6 +15,8 @@ sealed interface GameAction {
         val randomSeed: Long = 1337L,
         val isMultiplayerMatch: Boolean = false,
         val startingPlayerId: String? = null,
+        val allowUndo: Boolean = true,
+        val allowUndoDuringOtherTurns: Boolean = true,
         override val timestamp: Long = System.currentTimeMillis()
     ) : GameAction
 

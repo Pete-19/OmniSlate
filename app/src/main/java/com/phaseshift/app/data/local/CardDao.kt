@@ -85,6 +85,29 @@ interface CardDao {
     )
     suspend fun findCardByName(name: String): OracleCard?
 
+    @Query(
+        """
+        SELECT * FROM oracle_cards
+        WHERE (typeLine LIKE '%Token%' COLLATE NOCASE OR typeLine LIKE '%Emblem%' COLLATE NOCASE)
+          AND (
+            :query = ''
+            OR name LIKE '%' || :query || '%' COLLATE NOCASE
+            OR typeLine LIKE '%' || :query || '%' COLLATE NOCASE
+            OR oracleText LIKE '%' || :query || '%' COLLATE NOCASE
+          )
+        ORDER BY
+            CASE
+                WHEN :query != '' AND LOWER(name) = LOWER(:query) THEN 0
+                WHEN :query != '' AND LOWER(name) LIKE LOWER(:query) || '%' THEN 1
+                ELSE 2
+            END,
+            CASE WHEN imageUriNormal IS NOT NULL THEN 0 ELSE 1 END,
+            name ASC
+        LIMIT :limit
+        """
+    )
+    suspend fun searchTokens(query: String, limit: Int = 80): List<OracleCard>
+
     @Query("SELECT * FROM oracle_cards WHERE oracleId = :oracleId LIMIT 1")
     suspend fun getCardByOracleId(oracleId: String): OracleCard?
 

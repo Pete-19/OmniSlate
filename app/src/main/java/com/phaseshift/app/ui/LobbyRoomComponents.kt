@@ -1,5 +1,6 @@
 package com.phaseshift.app.ui
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -52,6 +53,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -71,7 +73,6 @@ import androidx.compose.ui.window.DialogProperties
 import coil3.compose.AsyncImage
 import com.phaseshift.app.data.network.FriendOnlineStatus
 import com.phaseshift.app.data.network.LobbyRoomState
-import com.phaseshift.app.data.network.MultiplayerRole
 import com.phaseshift.app.data.network.PeerSeatState
 import com.phaseshift.app.data.network.PeerSeatStatus
 import com.phaseshift.app.data.network.PublicDeckSummary
@@ -83,6 +84,7 @@ import com.phaseshift.app.data.persistence.FriendRelationStatus
 import com.phaseshift.app.data.persistence.SavedFriend
 import com.phaseshift.app.domain.deck.DeckEditorEntry
 import com.phaseshift.app.domain.deck.DeckZone
+import com.phaseshift.app.game.model.formatMatchTimer
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -174,193 +176,307 @@ internal fun RoomRulesConfigCard(
     onSelectStartingHandSize: (Int) -> Unit,
     onSelectStartingPlayer: (StartingPlayerRule, String?) -> Unit,
     onToggleOpenDecklists: () -> Unit,
+    onToggleAllowUndo: () -> Unit,
+    onToggleAllowUndoDuringOtherTurns: () -> Unit,
     onRollHighDie: () -> Unit
 ) {
+    var rulesExpanded by rememberSaveable { mutableStateOf(false) }
     var showCustomLifeDialog by remember { mutableStateOf(false) }
     var customLifeText by remember(roomState.startingLife) {
         mutableStateOf(roomState.startingLife.toString())
     }
 
+    val undoRuleSummary = when {
+        !roomState.allowUndo -> "Undo Off"
+        roomState.allowUndoDuringOtherTurns -> "Undo Any Turn"
+        else -> "Undo Own Turn"
+    }
+    val resolvedFirstLabel = when (roomState.startingPlayerRule) {
+        StartingPlayerRule.RANDOM -> "Random"
+        StartingPlayerRule.HOST -> {
+            val hostName = roomState.seats.firstOrNull { it.isHost }?.displayName ?: "Host"
+            "$hostName (Host)"
+        }
+        StartingPlayerRule.SEAT -> {
+            roomState.seats.firstOrNull { it.seatPlayerId == roomState.designatedFirstPlayerId }?.displayName
+                ?: "Selected Seat"
+        }
+        StartingPlayerRule.LAST_LOSER -> {
+            val loserName = roomState.seats.firstOrNull { it.seatPlayerId == roomState.lastLoserSeatId }?.displayName
+            if (loserName != null) "$loserName (Loser)" else "Last Loser"
+        }
+    }
+
     ArenaSectionCard(accentColor = MaterialTheme.colorScheme.secondary) {
-        ArenaSectionHeader(
-            title = "Room Match Rules",
-            subtitle = if (isHost) {
-                "Configure life, starting player, and deck visibility for everyone"
-            } else {
-                "Synced live from Host • Tap Roll d20 to roll for Turn 1"
-            },
-            icon = ArenaIcons.Shield,
-            accentColor = MaterialTheme.colorScheme.secondary,
-            trailing = {
-                FilledTonalButton(
-                    onClick = onRollHighDie,
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-                    modifier = Modifier.height(32.dp)
-                ) {
-                    Icon(
-                        imageVector = ArenaIcons.Dice,
-                        contentDescription = null,
-                        modifier = Modifier.size(14.dp)
-                    )
-                    Spacer(modifier = Modifier.width(5.dp))
-                    Text("Roll d20", style = MaterialTheme.typography.labelMedium)
-                }
-            }
-        )
-
-        // 1. Starting Life Total
-        Text(
-            text = "STARTING LIFE: ${roomState.startingLife}",
-            style = MaterialTheme.typography.labelSmall,
-            fontWeight = FontWeight.Bold,
-            color = MaterialTheme.colorScheme.secondary
-        )
-        if (isHost) {
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                listOf(
-                    40 to "40 (EDH)",
-                    20 to "20 (60-Card)",
-                    25 to "25 (Brawl)",
-                    30 to "30 (2HG)"
-                ).forEach { (lifeVal, label) ->
-                    FilterChip(
-                        selected = roomState.startingLife == lifeVal,
-                        onClick = { onSelectStartingLife(lifeVal) },
-                        label = { Text(label, style = MaterialTheme.typography.labelSmall) }
-                    )
-                }
-                val isCustomLife = roomState.startingLife !in setOf(20, 25, 30, 40)
-                FilterChip(
-                    selected = isCustomLife,
-                    onClick = {
-                        customLifeText = roomState.startingLife.toString()
-                        showCustomLifeDialog = true
-                    },
-                    label = {
-                        Text(
-                            text = if (isCustomLife) "Custom (${roomState.startingLife})" else "Custom...",
-                            style = MaterialTheme.typography.labelSmall
-                        )
-                    }
-                )
-            }
-        }
-
-        // 2. Who Goes First
-        val resolvedFirstLabel = when (roomState.startingPlayerRule) {
-            StartingPlayerRule.RANDOM -> "Random Roll on Launch"
-            StartingPlayerRule.HOST -> {
-                val hostName = roomState.seats.firstOrNull { it.isHost }?.displayName ?: "Host"
-                "$hostName (Host)"
-            }
-            StartingPlayerRule.SEAT -> {
-                roomState.seats.firstOrNull { it.seatPlayerId == roomState.designatedFirstPlayerId }?.displayName
-                    ?: "Selected Seat"
-            }
-            StartingPlayerRule.LAST_LOSER -> {
-                val loserName = roomState.seats.firstOrNull { it.seatPlayerId == roomState.lastLoserSeatId }?.displayName
-                if (loserName != null) "$loserName (Last Game's Loser)" else "Last Game's Loser"
-            }
-        }
-        Text(
-            text = "WHO GOES FIRST: $resolvedFirstLabel",
-            style = MaterialTheme.typography.labelSmall,
-            fontWeight = FontWeight.Bold,
-            color = MaterialTheme.colorScheme.primary
-        )
-        if (isHost) {
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                FilterChip(
-                    selected = roomState.startingPlayerRule == StartingPlayerRule.RANDOM,
-                    onClick = { onSelectStartingPlayer(StartingPlayerRule.RANDOM, null) },
-                    label = { Text("Random", style = MaterialTheme.typography.labelSmall) }
-                )
-                if (roomState.lastLoserSeatId != null) {
-                    FilterChip(
-                        selected = roomState.startingPlayerRule == StartingPlayerRule.LAST_LOSER,
-                        onClick = {
-                            onSelectStartingPlayer(StartingPlayerRule.LAST_LOSER, roomState.lastLoserSeatId)
-                        },
-                        label = { Text("Last Game's Loser", style = MaterialTheme.typography.labelSmall) }
-                    )
-                }
-                roomState.seats.forEach { seat ->
-                    val isSelectedSeat = (seat.isHost && roomState.startingPlayerRule == StartingPlayerRule.HOST) ||
-                        (roomState.startingPlayerRule == StartingPlayerRule.SEAT &&
-                            roomState.designatedFirstPlayerId == seat.seatPlayerId)
-                    FilterChip(
-                        selected = isSelectedSeat,
-                        onClick = {
-                            if (seat.isHost) {
-                                onSelectStartingPlayer(StartingPlayerRule.HOST, seat.seatPlayerId)
-                            } else {
-                                onSelectStartingPlayer(StartingPlayerRule.SEAT, seat.seatPlayerId)
-                            }
-                        },
-                        label = {
-                            val rollSuffix = seat.highRollResult?.let { " (d20: $it)" } ?: ""
-                            Text("${seat.displayName}$rollSuffix", style = MaterialTheme.typography.labelSmall)
-                        }
-                    )
-                }
-            }
-        }
-
-        // 3. Hand Size & Decklist Visibility Row
-        FlowRow(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .clickable { rulesExpanded = !rulesExpanded }
+                .padding(vertical = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            Box(modifier = Modifier.weight(1f)) {
+                ArenaSectionHeader(
+                    title = "Room Match Rules",
+                    subtitle = if (rulesExpanded) {
+                        if (isHost) {
+                            "Configure life, starting player, decklists, and undo rules"
+                        } else {
+                            "Synced live from Host • Tap Roll d20 to roll for Turn 1"
+                        }
+                    } else {
+                        "${roomState.startingLife} Life • Hand ${roomState.startingHandSize} • $resolvedFirstLabel • $undoRuleSummary"
+                    },
+                    icon = ArenaIcons.Shield,
+                    accentColor = MaterialTheme.colorScheme.secondary
+                )
+            }
+            FilledTonalButton(
+                onClick = onRollHighDie,
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                modifier = Modifier.height(32.dp)
             ) {
+                Icon(
+                    imageVector = ArenaIcons.Dice,
+                    contentDescription = null,
+                    modifier = Modifier.size(14.dp)
+                )
+                Spacer(modifier = Modifier.width(5.dp))
+                Text("Roll d20", style = MaterialTheme.typography.labelMedium)
+            }
+            Icon(
+                imageVector = if (rulesExpanded) ArenaIcons.ChevronUp else ArenaIcons.ChevronDown,
+                contentDescription = if (rulesExpanded) "Collapse match rules" else "Expand match rules",
+                tint = MaterialTheme.colorScheme.secondary,
+                modifier = Modifier.size(18.dp)
+            )
+        }
+
+        AnimatedVisibility(visible = rulesExpanded) {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
+
+                // 1. Starting Life Total
                 Text(
-                    text = "Hand Size: ${roomState.startingHandSize}",
-                    style = MaterialTheme.typography.labelMedium,
-                    fontWeight = FontWeight.SemiBold
+                    text = "STARTING LIFE: ${roomState.startingLife}",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.secondary
                 )
                 if (isHost) {
-                    OutlinedButton(
-                        onClick = { onSelectStartingHandSize(roomState.startingHandSize - 1) },
-                        contentPadding = PaddingValues(0.dp),
-                        modifier = Modifier.size(26.dp)
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        Text("−", fontWeight = FontWeight.Bold)
-                    }
-                    OutlinedButton(
-                        onClick = { onSelectStartingHandSize(roomState.startingHandSize + 1) },
-                        contentPadding = PaddingValues(0.dp),
-                        modifier = Modifier.size(26.dp)
-                    ) {
-                        Text("+", fontWeight = FontWeight.Bold)
-                    }
-                }
-            }
-
-            if (isHost) {
-                FilterChip(
-                    selected = roomState.openDecklists,
-                    onClick = onToggleOpenDecklists,
-                    label = {
-                        Text(
-                            text = if (roomState.openDecklists) "✓ Open Decklists" else "Deck Summary Only",
-                            style = MaterialTheme.typography.labelSmall
+                        listOf(
+                            40 to "40 (EDH)",
+                            20 to "20 (60-Card)",
+                            25 to "25 (Brawl)",
+                            30 to "30 (2HG)"
+                        ).forEach { (lifeVal, label) ->
+                            FilterChip(
+                                selected = roomState.startingLife == lifeVal,
+                                onClick = { onSelectStartingLife(lifeVal) },
+                                label = { Text(label, style = MaterialTheme.typography.labelSmall) }
+                            )
+                        }
+                        val isCustomLife = roomState.startingLife !in setOf(20, 25, 30, 40)
+                        FilterChip(
+                            selected = isCustomLife,
+                            onClick = {
+                                customLifeText = roomState.startingLife.toString()
+                                showCustomLifeDialog = true
+                            },
+                            label = {
+                                Text(
+                                    text = if (isCustomLife) "Custom (${roomState.startingLife})" else "Custom...",
+                                    style = MaterialTheme.typography.labelSmall
+                                )
+                            }
                         )
                     }
+                }
+
+                // 2. Who Goes First
+                val detailedFirstLabel = when (roomState.startingPlayerRule) {
+                    StartingPlayerRule.RANDOM -> "Random Roll on Launch"
+                    StartingPlayerRule.HOST -> {
+                        val hostName = roomState.seats.firstOrNull { it.isHost }?.displayName ?: "Host"
+                        "$hostName (Host)"
+                    }
+                    StartingPlayerRule.SEAT -> {
+                        roomState.seats.firstOrNull { it.seatPlayerId == roomState.designatedFirstPlayerId }?.displayName
+                            ?: "Selected Seat"
+                    }
+                    StartingPlayerRule.LAST_LOSER -> {
+                        val loserName = roomState.seats.firstOrNull { it.seatPlayerId == roomState.lastLoserSeatId }?.displayName
+                        if (loserName != null) "$loserName (Last Game's Loser)" else "Last Game's Loser"
+                    }
+                }
+                Text(
+                    text = "WHO GOES FIRST: $detailedFirstLabel",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.primary
                 )
-            } else {
-                ArenaStatusPill(
-                    text = if (roomState.openDecklists) "Open Decklists" else "Hidden Maindecks",
-                    color = if (roomState.openDecklists) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant
+                if (isHost) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        FilterChip(
+                            selected = roomState.startingPlayerRule == StartingPlayerRule.RANDOM,
+                            onClick = { onSelectStartingPlayer(StartingPlayerRule.RANDOM, null) },
+                            label = { Text("Random", style = MaterialTheme.typography.labelSmall) }
+                        )
+                        if (roomState.lastLoserSeatId != null) {
+                            FilterChip(
+                                selected = roomState.startingPlayerRule == StartingPlayerRule.LAST_LOSER,
+                                onClick = {
+                                    onSelectStartingPlayer(StartingPlayerRule.LAST_LOSER, roomState.lastLoserSeatId)
+                                },
+                                label = { Text("Last Game's Loser", style = MaterialTheme.typography.labelSmall) }
+                            )
+                        }
+                        roomState.seats.forEach { seat ->
+                            val isSelectedSeat = (seat.isHost && roomState.startingPlayerRule == StartingPlayerRule.HOST) ||
+                                (roomState.startingPlayerRule == StartingPlayerRule.SEAT &&
+                                    roomState.designatedFirstPlayerId == seat.seatPlayerId)
+                            FilterChip(
+                                selected = isSelectedSeat,
+                                onClick = {
+                                    if (seat.isHost) {
+                                        onSelectStartingPlayer(StartingPlayerRule.HOST, seat.seatPlayerId)
+                                    } else {
+                                        onSelectStartingPlayer(StartingPlayerRule.SEAT, seat.seatPlayerId)
+                                    }
+                                },
+                                label = {
+                                    val rollSuffix = seat.highRollResult?.let { " (d20: $it)" } ?: ""
+                                    Text("${seat.displayName}$rollSuffix", style = MaterialTheme.typography.labelSmall)
+                                }
+                            )
+                        }
+                    }
+                }
+
+                // 3. Hand Size & Decklist Visibility Row
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = "Hand Size: ${roomState.startingHandSize}",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        if (isHost) {
+                            OutlinedButton(
+                                onClick = { onSelectStartingHandSize(roomState.startingHandSize - 1) },
+                                contentPadding = PaddingValues(0.dp),
+                                modifier = Modifier.size(26.dp)
+                            ) {
+                                Text("−", fontWeight = FontWeight.Bold)
+                            }
+                            OutlinedButton(
+                                onClick = { onSelectStartingHandSize(roomState.startingHandSize + 1) },
+                                contentPadding = PaddingValues(0.dp),
+                                modifier = Modifier.size(26.dp)
+                            ) {
+                                Text("+", fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+
+                    if (isHost) {
+                        FilterChip(
+                            selected = roomState.openDecklists,
+                            onClick = onToggleOpenDecklists,
+                            label = {
+                                Text(
+                                    text = if (roomState.openDecklists) "✓ Open Decklists" else "Deck Summary Only",
+                                    style = MaterialTheme.typography.labelSmall
+                                )
+                            }
+                        )
+                    } else {
+                        ArenaStatusPill(
+                            text = if (roomState.openDecklists) "Open Decklists" else "Hidden Maindecks",
+                            color = if (roomState.openDecklists) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+
+                // 4. Sandbox Undo Rules
+                Text(
+                    text = "UNDO RULES",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.secondary
                 )
+                if (isHost) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        FilterChip(
+                            selected = roomState.allowUndo,
+                            onClick = onToggleAllowUndo,
+                            label = {
+                                Text(
+                                    text = if (roomState.allowUndo) "✓ Undos Enabled" else "Undos Disabled",
+                                    style = MaterialTheme.typography.labelSmall
+                                )
+                            }
+                        )
+                        if (roomState.allowUndo) {
+                            FilterChip(
+                                selected = roomState.allowUndoDuringOtherTurns,
+                                onClick = onToggleAllowUndoDuringOtherTurns,
+                                label = {
+                                    Text(
+                                        text = if (roomState.allowUndoDuringOtherTurns) {
+                                            "✓ Allow Undo on Other Players' Turns"
+                                        } else {
+                                            "Active Player's Turn Only"
+                                        },
+                                        style = MaterialTheme.typography.labelSmall
+                                    )
+                                }
+                            )
+                        }
+                    }
+                } else {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        ArenaStatusPill(
+                            text = if (roomState.allowUndo) "Undos Enabled" else "Undos Disabled",
+                            color = if (roomState.allowUndo) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        if (roomState.allowUndo) {
+                            ArenaStatusPill(
+                                text = if (roomState.allowUndoDuringOtherTurns) {
+                                    "Any Player's Turn"
+                                } else {
+                                    "Own Turn Only"
+                                },
+                                color = MaterialTheme.colorScheme.secondary
+                            )
+                        }
+                    }
+                }
             }
         }
     }
@@ -413,12 +529,15 @@ internal fun RoomSeatCard(
     seatOrderNumber: Int = 1,
     isLocalSeat: Boolean,
     isDesignatedFirst: Boolean,
+    isResumingMatch: Boolean = false,
     canManageSeat: Boolean = false,
+    canReinviteSeat: Boolean = false,
     canMoveUp: Boolean = false,
     canMoveDown: Boolean = false,
     onMoveUp: () -> Unit = {},
     onMoveDown: () -> Unit = {},
     onRemoveOrKick: () -> Unit = {},
+    onReinviteSeat: () -> Unit = {},
     onInspectDeck: (RoomSeatInfo) -> Unit
 ) {
     val summary = seat.deckSummary
@@ -520,16 +639,46 @@ internal fun RoomSeatCard(
                     ArenaStatusPill(
                         text = when {
                             !seat.isConnected -> "Waiting..."
+                            isResumingMatch && seat.isHost -> "Host ✓"
+                            isResumingMatch -> when (seat.resumeVerification) {
+                                com.phaseshift.app.data.network.ResumeSeatVerification.VERIFIED -> "✓ Verified"
+                                com.phaseshift.app.data.network.ResumeSeatVerification.HOST_NEWER -> "✓ Will Sync"
+                                com.phaseshift.app.data.network.ResumeSeatVerification.GUEST_NEWER -> "⚠ Newer Save"
+                                com.phaseshift.app.data.network.ResumeSeatVerification.MATCH_MISMATCH -> "⚠ Wrong Match"
+                                com.phaseshift.app.data.network.ResumeSeatVerification.IDENTITY_CONFLICT -> "⛔ Conflict"
+                                com.phaseshift.app.data.network.ResumeSeatVerification.NONE -> "Connected"
+                            }
                             seat.isHost && summary != null -> "Host Ready"
                             seat.isReady -> "✓ Ready"
                             else -> "Selecting Deck"
                         },
                         color = when {
                             !seat.isConnected -> MaterialTheme.colorScheme.onSurfaceVariant
+                            isResumingMatch && seat.resumeVerification == com.phaseshift.app.data.network.ResumeSeatVerification.IDENTITY_CONFLICT -> MaterialTheme.colorScheme.error
+                            isResumingMatch && (seat.resumeVerification == com.phaseshift.app.data.network.ResumeSeatVerification.GUEST_NEWER ||
+                                seat.resumeVerification == com.phaseshift.app.data.network.ResumeSeatVerification.MATCH_MISMATCH) -> MaterialTheme.colorScheme.secondary
+                            isResumingMatch -> MaterialTheme.colorScheme.tertiary
                             seat.isReady || (seat.isHost && summary != null) -> MaterialTheme.colorScheme.tertiary
                             else -> MaterialTheme.colorScheme.secondary
                         }
                     )
+                    if (canReinviteSeat && !seat.isHost && !seat.isConnected && !seat.friendCode.isNullOrBlank()) {
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = MaterialTheme.colorScheme.primaryContainer,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable(onClick = onReinviteSeat)
+                        ) {
+                            Text(
+                                text = "Ping",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                            )
+                        }
+                    }
                     if (canManageSeat && !seat.isHost) {
                         if (canMoveUp) {
                             Surface(
@@ -1969,8 +2118,11 @@ internal fun RoomRollAndChatCard(
                     verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     items(reversed, key = { it.id }) { msg ->
+                        val timestampPrefix = msg.matchElapsedSeconds?.let {
+                            "[${formatMatchTimer(it)}] "
+                        }.orEmpty()
                         Text(
-                            text = "${msg.senderName}: ${msg.text}",
+                            text = "$timestampPrefix${msg.senderName}: ${msg.text}",
                             style = MaterialTheme.typography.bodySmall,
                             color = if (msg.isSystemEvent) {
                                 MaterialTheme.colorScheme.primary
@@ -2013,13 +2165,10 @@ internal fun RoomRollAndChatCard(
 
 @Composable
 internal fun RoomInviteFriendsDialog(
-    role: MultiplayerRole,
     localFriendCode: String,
     savedFriends: List<SavedFriend>,
     onlineFriends: Map<String, FriendOnlineStatus>,
     hostSeats: List<PeerSeatState>,
-    guestAnswerCode: String?,
-    guestError: String?,
     onScanFriends: () -> Unit,
     onAddFriendByCode: (String) -> Unit,
     onConfirmFriendRequest: (String) -> Unit = {},
@@ -2027,15 +2176,10 @@ internal fun RoomInviteFriendsDialog(
     onInviteAndConnectFriend: (SavedFriend) -> Unit,
     onRemoveFriend: (String) -> Unit,
     onCopyCode: (String) -> Unit,
-    onReadClipboard: () -> String,
-    onGenerateHostOffer: (String) -> Unit,
-    onAcceptGuestAnswer: (seatPlayerId: String, answerCode: String) -> Unit,
-    onAcceptHostOffer: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
     var newFriendCodeInput by remember { mutableStateOf("") }
     var copiedMyCode by remember { mutableStateOf(false) }
-    var showManualSignaling by remember { mutableStateOf(false) }
     val scrollState = rememberScrollState()
 
     Dialog(
@@ -2236,119 +2380,6 @@ internal fun RoomInviteFriendsDialog(
                                         onInviteAndConnect = { onInviteAndConnectFriend(friend) },
                                         onRemove = { onRemoveFriend(friend.friendCode) }
                                     )
-                                }
-                            }
-                        }
-                    }
-
-                    // 4. Collapsible Manual Offline Signaling Fallback
-                    ArenaSectionCard(contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp)) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = "Manual Offline Code Fallback",
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                                Text(
-                                    text = "Exchange ARENA1:... SDP codes manually without internet signaling",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                            TextButton(onClick = { showManualSignaling = !showManualSignaling }) {
-                                Text(if (showManualSignaling) "Hide" else "Show")
-                            }
-                        }
-
-                        if (showManualSignaling) {
-                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                            if (role == MultiplayerRole.HOST) {
-                                hostSeats.forEach { seat ->
-                                    var answerInput by remember(seat.seatPlayerId) { mutableStateOf("") }
-                                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                            OutlinedButton(
-                                                onClick = { onGenerateHostOffer(seat.seatPlayerId) },
-                                                modifier = Modifier.weight(1f)
-                                            ) {
-                                                Text("Generate Offer (${seat.seatPlayerId})")
-                                            }
-                                            if (seat.offerCode != null) {
-                                                FilledTonalButton(
-                                                    onClick = { onCopyCode(seat.offerCode) },
-                                                    modifier = Modifier.weight(1f)
-                                                ) {
-                                                    Text("Copy Offer Code")
-                                                }
-                                            }
-                                        }
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                        ) {
-                                            OutlinedTextField(
-                                                value = answerInput,
-                                                onValueChange = { answerInput = it },
-                                                label = { Text("Paste Answer Code") },
-                                                singleLine = true,
-                                                modifier = Modifier.weight(1f)
-                                            )
-                                            OutlinedButton(onClick = { answerInput = onReadClipboard().trim() }) {
-                                                Text("Paste")
-                                            }
-                                            Button(
-                                                onClick = { onAcceptGuestAnswer(seat.seatPlayerId, answerInput) },
-                                                enabled = answerInput.isNotBlank()
-                                            ) {
-                                                Text("Connect")
-                                            }
-                                        }
-                                    }
-                                }
-                            } else {
-                                var offerInput by remember { mutableStateOf("") }
-                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    if (!guestError.isNullOrBlank()) {
-                                        Text(
-                                            text = guestError,
-                                            color = MaterialTheme.colorScheme.error,
-                                            style = MaterialTheme.typography.labelSmall
-                                        )
-                                    }
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                    ) {
-                                        OutlinedTextField(
-                                            value = offerInput,
-                                            onValueChange = { offerInput = it },
-                                            label = { Text("Paste Host Offer Code") },
-                                            singleLine = true,
-                                            modifier = Modifier.weight(1f)
-                                        )
-                                        OutlinedButton(onClick = { offerInput = onReadClipboard().trim() }) {
-                                            Text("Paste")
-                                        }
-                                        Button(
-                                            onClick = { onAcceptHostOffer(offerInput) },
-                                            enabled = offerInput.isNotBlank()
-                                        ) {
-                                            Text("Answer")
-                                        }
-                                    }
-                                    if (guestAnswerCode != null) {
-                                        FilledTonalButton(
-                                            onClick = { onCopyCode(guestAnswerCode) },
-                                            modifier = Modifier.fillMaxWidth()
-                                        ) {
-                                            Text("Copy Generated Answer Code")
-                                        }
-                                    }
                                 }
                             }
                         }

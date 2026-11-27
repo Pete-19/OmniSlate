@@ -43,12 +43,14 @@ sealed interface NetworkEnvelope {
         val action: GameAction,
         val clientActionId: String? = null,
         val elapsedMatchSeconds: Long = 0L,
+        /** Number of undo snapshots currently available on the authoritative Host. */
+        val undoDepth: Int = 0,
         override val envelopeId: String = UUID.randomUUID().toString()
     ) : NetworkEnvelope
 
     /**
      * Broadcast by the authoritative Host to all connected Guest peers whenever a full state sync
-     * is required (`StartMatch`, `JoinSeat`, `SyncRequest`, or saved match resume).
+     * is required (`StartMatch`, `JoinSeat`, `SyncRequest`, undo revert, or saved match resume).
      */
     @Serializable
     data class StateSnapshot(
@@ -57,6 +59,19 @@ sealed interface NetworkEnvelope {
         val seq: Long = 0L,
         /** Map of seatPlayerId -> most recently applied clientActionId from that Guest. */
         val lastAckedClientActionIds: Map<String, String> = emptyMap(),
+        /** Number of undo snapshots currently available on the authoritative Host. */
+        val undoDepth: Int = 0,
+        /** When true (e.g. after an undo revert), Guests discard optimistic in-flight actions. */
+        val clearPendingActions: Boolean = false,
+        override val envelopeId: String = UUID.randomUUID().toString()
+    ) : NetworkEnvelope
+
+    /**
+     * Sent by a Guest peer to the authoritative Host to undo the last action in the match.
+     */
+    @Serializable
+    data class UndoRequest(
+        val senderPlayerId: String,
         override val envelopeId: String = UUID.randomUUID().toString()
     ) : NetworkEnvelope
 
@@ -67,6 +82,8 @@ sealed interface NetworkEnvelope {
     @Serializable
     data class SyncRequest(
         val senderPlayerId: String,
+        val senderFriendCode: String? = null,
+        val matchId: String? = null,
         override val envelopeId: String = UUID.randomUUID().toString()
     ) : NetworkEnvelope
 
@@ -113,6 +130,11 @@ sealed interface NetworkEnvelope {
         val rollResult: Int? = null,
         val chatMessage: String? = null,
         val leaveRoom: Boolean = false,
+        val senderFriendCode: String? = null,
+        val localSavedMatchId: String? = null,
+        val localSavedStateVersion: Long? = null,
+        val localSavedTurnNumber: Int? = null,
+        val localSavedTimestamp: Long? = null,
         override val envelopeId: String = UUID.randomUUID().toString()
     ) : NetworkEnvelope
 }

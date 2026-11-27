@@ -264,8 +264,80 @@ fun HomeScreen(
                 )
             }
 
-            // Quick DB Sync Prompt if Room DB is empty
-            if (cardCount == 0) {
+            // Quick DB Sync Banner (auto-updating progress OR empty DB prompt)
+            val isSyncingOracleHome = syncProgress is SyncProgress.FetchingMetadata ||
+                syncProgress is SyncProgress.Streaming ||
+                syncProgress is SyncProgress.RebuildingSearchIndex
+            if (isSyncingOracleHome) {
+                val streamingProgress = syncProgress as? SyncProgress.Streaming
+                val statusLine = when (val prog = syncProgress) {
+                    is SyncProgress.FetchingMetadata -> "Checking Scryfall Oracle catalog..."
+                    is SyncProgress.Streaming -> String.format(
+                        Locale.US,
+                        "Updating card database — %,d cards synced...",
+                        prog.cardsSynced
+                    )
+                    is SyncProgress.RebuildingSearchIndex -> "Finishing search index rebuild..."
+                    else -> "Updating Oracle card database..."
+                }
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f),
+                    border = BorderStroke(
+                        1.dp,
+                        MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .clickable { viewModel.navigateTo(AppDestination.ORACLE_TOOLS) }
+                ) {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(
+                                imageVector = ArenaIcons.Database,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Updating Oracle Card Database",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                                )
+                                Text(
+                                    text = statusLine,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f)
+                                )
+                            }
+                        }
+                        val fraction = streamingProgress?.fraction
+                        if (fraction != null) {
+                            LinearProgressIndicator(
+                                progress = { fraction },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(4.dp))
+                            )
+                        } else {
+                            LinearProgressIndicator(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(4.dp))
+                            )
+                        }
+                    }
+                }
+            } else if (cardCount == 0) {
                 Surface(
                     shape = RoundedCornerShape(14.dp),
                     color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f),
@@ -1332,112 +1404,202 @@ private fun HeroPlayAndDeckCard(
                     }
                 }
 
-                // Commander Designation Bar
+                // Collapsible Active Deck / Test Deck Options (Commander, Format, Pod Size, Opponent Deck)
+                var testOptionsExpanded by rememberSaveable { mutableStateOf(false) }
+                val formatShort = if (soloFormatIndex == 0) "40 Life" else "20 Life"
+                val podShort = when (soloPodSizeIndex) {
+                    0 -> "1v1"
+                    1 -> "3P Pod"
+                    else -> "4P Pod"
+                }
+                val optionsSummary = buildString {
+                    append("$formatShort • $podShort")
+                    if (!selectedCommanderName.isNullOrBlank()) {
+                        append(" • ${selectedCommanderName.take(20)}")
+                    } else if (!opponentDeckName.isNullOrBlank()) {
+                        append(" • vs $opponentDeckName")
+                    }
+                }
+
                 Surface(
                     shape = RoundedCornerShape(12.dp),
                     color = MaterialTheme.colorScheme.surfaceContainerLowest.copy(alpha = 0.65f),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
-                        .clickable { onOpenCommanderPicker() }
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Row(
-                            modifier = Modifier.weight(1f),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            Icon(
-                                imageVector = ArenaIcons.Crown,
-                                contentDescription = null,
-                                tint = if (selectedCommanderName != null) {
-                                    MaterialTheme.colorScheme.primary
-                                } else {
-                                    MaterialTheme.colorScheme.onSurfaceVariant
-                                },
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = "Commander (Command Zone)",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                                Text(
-                                    text = selectedCommanderName ?: "None — Standard 60-Card Mode",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    fontWeight = FontWeight.Bold,
-                                    color = if (selectedCommanderName != null) {
-                                        MaterialTheme.colorScheme.primary
-                                    } else {
-                                        MaterialTheme.colorScheme.onSurface
-                                    },
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
+                    border = BorderStroke(
+                        1.dp,
+                        if (testOptionsExpanded) {
+                            MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)
+                        } else {
+                            MaterialTheme.colorScheme.outlineVariant
                         }
-
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
                         Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable { testOptionsExpanded = !testOptionsExpanded }
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            horizontalArrangement = Arrangement.SpaceBetween
                         ) {
-                            if (selectedCommanderName != null) {
-                                TextButton(
-                                    onClick = onClearCommander,
-                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                                    modifier = Modifier.height(30.dp)
-                                ) {
-                                    Text("Clear", style = MaterialTheme.typography.labelSmall)
+                            Row(
+                                modifier = Modifier.weight(1f),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = ArenaIcons.Settings,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "Test Deck Options",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.Bold,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                    Text(
+                                        text = optionsSummary,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
                                 }
                             }
-                            FilledTonalButton(
-                                onClick = onOpenCommanderPicker,
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-                                modifier = Modifier.height(30.dp)
+                            Icon(
+                                imageVector = if (testOptionsExpanded) ArenaIcons.ChevronUp else ArenaIcons.ChevronDown,
+                                contentDescription = if (testOptionsExpanded) "Collapse test deck options" else "Expand test deck options",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+
+                        AnimatedVisibility(visible = testOptionsExpanded) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = 10.dp, end = 10.dp, bottom = 10.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
-                                Text("Change", style = MaterialTheme.typography.labelSmall)
+                                HorizontalDivider(
+                                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)
+                                )
+
+                                // Commander Designation Bar
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = MaterialTheme.colorScheme.surfaceContainer.copy(alpha = 0.65f),
+                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .clickable { onOpenCommanderPicker() }
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.weight(1f),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = ArenaIcons.Crown,
+                                                contentDescription = null,
+                                                tint = if (selectedCommanderName != null) {
+                                                    MaterialTheme.colorScheme.primary
+                                                } else {
+                                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                                },
+                                                modifier = Modifier.size(17.dp)
+                                            )
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    text = "Commander (Command Zone)",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                )
+                                                Text(
+                                                    text = selectedCommanderName ?: "None — Standard 60-Card Mode",
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = if (selectedCommanderName != null) {
+                                                        MaterialTheme.colorScheme.primary
+                                                    } else {
+                                                        MaterialTheme.colorScheme.onSurface
+                                                    },
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                        }
+
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                        ) {
+                                            if (selectedCommanderName != null) {
+                                                TextButton(
+                                                    onClick = onClearCommander,
+                                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                                    modifier = Modifier.height(28.dp)
+                                                ) {
+                                                    Text("Clear", style = MaterialTheme.typography.labelSmall)
+                                                }
+                                            }
+                                            FilledTonalButton(
+                                                onClick = onOpenCommanderPicker,
+                                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                                modifier = Modifier.height(28.dp)
+                                            ) {
+                                                Text("Change", style = MaterialTheme.typography.labelSmall)
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Starting Life / Format Segmented Selector
+                                ArenaSegmentedSelector(
+                                    options = listOf("Commander • 40 Life", "Constructed • 20 Life"),
+                                    selectedIndex = soloFormatIndex,
+                                    onSelect = onSelectSoloFormat
+                                )
+
+                                // Solo Goldfish Pod Size Selector (1v1, 3P Pod, 4P Pod)
+                                ArenaSegmentedSelector(
+                                    options = listOf("1v1 (2P)", "3P Pod", "4P Pod"),
+                                    selectedIndex = soloPodSizeIndex,
+                                    onSelect = onSelectSoloPodSize
+                                )
+
+                                Text(
+                                    text = if (opponentDeckName != null) {
+                                        "Solo Opponent Deck: $opponentDeckName"
+                                    } else {
+                                        "Solo Opponent Deck: Random (from saved decks)"
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (opponentDeckName != null) {
+                                        MaterialTheme.colorScheme.secondary
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
+                                    fontWeight = if (opponentDeckName != null) FontWeight.SemiBold else FontWeight.Normal
+                                )
                             }
                         }
                     }
                 }
             }
-
-            // Starting Life / Format Segmented Selector
-            ArenaSegmentedSelector(
-                options = listOf("Commander • 40 Life", "Constructed • 20 Life"),
-                selectedIndex = soloFormatIndex,
-                onSelect = onSelectSoloFormat
-            )
-
-            // Solo Goldfish Pod Size Selector (1v1, 3P Pod, 4P Pod)
-            ArenaSegmentedSelector(
-                options = listOf("1v1 (2P)", "3P Pod", "4P Pod"),
-                selectedIndex = soloPodSizeIndex,
-                onSelect = onSelectSoloPodSize
-            )
-
-            Text(
-                text = if (opponentDeckName != null) {
-                    "Solo Opponent Deck: $opponentDeckName"
-                } else {
-                    "Solo Opponent Deck: Random (from saved decks)"
-                },
-                style = MaterialTheme.typography.labelSmall,
-                color = if (opponentDeckName != null) {
-                    MaterialTheme.colorScheme.secondary
-                } else {
-                    MaterialTheme.colorScheme.onSurfaceVariant
-                },
-                fontWeight = if (opponentDeckName != null) FontWeight.SemiBold else FontWeight.Normal
-            )
 
             // Primary Launch Actions: Test Deck + Resume Saved Goldfish Test
             Row(

@@ -99,7 +99,13 @@ data class FriendOnlineStatus(
     val isSameWifiLan: Boolean = false,
     val lanIp: String? = null,
     val lanTcpPort: Int? = null,
-    val lastSeenMs: Long = 0L
+    val lastSeenMs: Long = 0L,
+    val hostingResumedMatchId: String? = null,
+    val hostingRoomId: String? = null,
+    val hostingSeatPlayerId: String? = null,
+    val hostingStateVersion: Long = 0L,
+    val hostingTurnNumber: Int = 0,
+    val hostingLastUpdatedMs: Long = 0L
 )
 
 @Serializable
@@ -111,13 +117,18 @@ data class IncomingMatchInvite(
     val assignedSeatPlayerId: String,
     val offerCode: String? = null,
     val hostLanIp: String? = null,
-    val hostLanPort: Int? = null
+    val hostLanPort: Int? = null,
+    val hostSeatPlayerId: String = "player_1",
+    val resumedMatchId: String? = null,
+    val resumedStateVersion: Long = 0L,
+    val resumedTurnNumber: Int = 0,
+    val resumedLastUpdatedMs: Long = 0L
 )
 
 @Serializable
 private data class FriendSignalPacket(
     val packetId: String,
-    val type: String, // "HELLO", "HELLO_ACK", "INVITE", "AUTO_OFFER", "AUTO_ANSWER", "ICE_CANDIDATE", "ENVELOPE", "CHUNK"
+    val type: String, // "HELLO", "HELLO_ACK", "INVITE", "AUTO_OFFER", "AUTO_ANSWER", "ICE_CANDIDATE", "ENVELOPE", "CHUNK", "RESUME_JOIN_REQUEST"
     val senderCode: String,
     val senderName: String,
     val targetCode: String = "",
@@ -131,7 +142,12 @@ private data class FriendSignalPacket(
     val chunkGroupId: String? = null,
     val chunkIndex: Int = 0,
     val totalChunks: Int = 1,
-    val chunkData: String? = null
+    val chunkData: String? = null,
+    val hostSeatPlayerId: String? = null,
+    val resumedMatchId: String? = null,
+    val resumedStateVersion: Long = 0L,
+    val resumedTurnNumber: Int = 0,
+    val resumedLastUpdatedMs: Long = 0L
 )
 
 class WebRtcMultiplayerManager(
@@ -141,13 +157,16 @@ class WebRtcMultiplayerManager(
     private val onFriendRequestAccepted: (friendCode: String, displayName: String, lanIp: String?) -> Unit = { _, _, _ -> },
     private val onFriendRequestDenied: (friendCode: String) -> Unit = {},
     private val onHostReceivedActionRequest: (senderPlayerId: String, action: GameAction, clientActionId: String?) -> Unit,
-    private val onHostReceivedGuestRoomUpdate: (senderPlayerId: String, update: NetworkEnvelope.GuestRoomUpdate) -> Unit = { _, _ -> },
+    private val onHostReceivedUndoRequest: (senderPlayerId: String) -> Unit = {},
+    private val onHostReceivedGuestRoomUpdate: (senderPlayerId: String, senderFriendCode: String?, update: NetworkEnvelope.GuestRoomUpdate) -> Unit = { _, _, _ -> },
     private val onHostPeerConnected: (seatPlayerId: String) -> Unit,
-    private val onGuestReceivedStateSnapshot: (MatchState, Map<String, String>) -> Unit,
+    private val onGuestReceivedStateSnapshot: (MatchState, Map<String, String>, undoDepth: Int, clearPendingActions: Boolean) -> Unit,
     private val onGuestReceivedAppliedAction: (NetworkEnvelope.AppliedAction) -> Unit = {},
     private val onGuestReceivedRoomSnapshot: (roomState: LobbyRoomState, returnToRoomScreen: Boolean, roomClosed: Boolean) -> Unit = { _, _, _ -> },
     private val onGuestConnectedToHost: (assignedSeatPlayerId: String) -> Unit,
-    private val onPeerElapsedTimeSynced: (elapsedSeconds: Long) -> Unit = {}
+    private val onPeerElapsedTimeSynced: (elapsedSeconds: Long) -> Unit = {},
+    private val onAutoYieldedResumeHostToPeer: (IncomingMatchInvite) -> Unit = {},
+    private val onHostResumeJoinRequested: (friendCode: String, displayName: String, matchId: String) -> Unit = { _, _, _ -> }
 ) {
     private val appContext = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -210,6 +229,16 @@ class WebRtcMultiplayerManager(
     private var guestDataChannel: DataChannel? = null
     private val guestChunkReassembler = DataChannelChunkCodec.Reassembler()
     private var connectedHostFriendCode: String? = null
+    @Volatile private var connectedHostSeatPlayerId: String = "player_1"
+
+    // Saved-match resume tracking (advertised in HELLO/INVITE so peers can join or resolve simultaneous host attempts)
+    @Volatile private var activeResumedMatchId: String? = null
+    @Volatile private var activeResumedStateVersion: Long = 0L
+    @Volatile private var activeResumedTurnNumber: Int = 0
+    @Volatile private var activeResumedLastUpdatedMs: Long = 0L
+
+    private val _waitingToJoinResumedMatchId = MutableStateFlow<String?>(null)
+    val waitingToJoinResumedMatchId: StateFlow<String?> = _waitingToJoinResumedMatchId.asStateFlow()
 
     // Inbox WebSocket + Room WebSocket + Unified Bi-Directional LAN TCP sockets
     private var inboxWebSocket: WebSocket? = null
@@ -321,6 +350,7 @@ class WebRtcMultiplayerManager(
         val myCode = _localFriendCode.value
         if (myCode.isEmpty()) return
         val myIp = getLocalIpv4Address()
+        val isHostingResume = _role.value == MultiplayerRole.HOST && !activeResumedMatchId.isNullOrBlank()
         scope.launch {
             sendLanPresenceBroadcast()
             for (friend in savedFriends) {
@@ -334,13 +364,109 @@ class WebRtcMultiplayerManager(
                             senderCode = myCode,
                             senderName = _localDisplayName.value,
                             targetCode = targetCode,
+                            roomId = if (isHostingResume) activeRoomId else null,
                             lanIp = myIp,
-                            lanPort = lanServerPort.takeIf { it > 0 }
+                            lanPort = lanServerPort.takeIf { it > 0 },
+                            hostSeatPlayerId = if (isHostingResume) _localSeatPlayerId.value else null,
+                            resumedMatchId = if (isHostingResume) activeResumedMatchId else null,
+                            resumedStateVersion = if (isHostingResume) activeResumedStateVersion else 0L,
+                            resumedTurnNumber = if (isHostingResume) activeResumedTurnNumber else 0,
+                            resumedLastUpdatedMs = if (isHostingResume) activeResumedLastUpdatedMs else 0L
                         )
                     )
                 }
             }
         }
+    }
+
+    /**
+     * Puts this device into Client "Waiting to Join Resume" mode for [matchId], pinging all pod peers
+     * so any peer currently hosting (or about to host) [matchId] automatically invites us into our saved seat.
+     */
+    fun startWaitingToJoinResumedMatch(
+        matchId: String,
+        peerFriendCodes: Collection<String>,
+        localStateVersion: Long = 0L,
+        localTurnNumber: Int = 0,
+        localLastUpdatedMs: Long = 0L
+    ) {
+        disconnectAllAndResetToSolo()
+        _waitingToJoinResumedMatchId.value = matchId
+        sendResumeJoinRequestToPeers(
+            matchId = matchId,
+            peerFriendCodes = peerFriendCodes,
+            localStateVersion = localStateVersion,
+            localTurnNumber = localTurnNumber,
+            localLastUpdatedMs = localLastUpdatedMs
+        )
+    }
+
+    fun sendResumeJoinRequestToPeers(
+        matchId: String,
+        peerFriendCodes: Collection<String>,
+        localStateVersion: Long = 0L,
+        localTurnNumber: Int = 0,
+        localLastUpdatedMs: Long = 0L
+    ) {
+        val myCode = _localFriendCode.value
+        if (myCode.isEmpty()) return
+        val myIp = getLocalIpv4Address()
+        val cleanTargets = peerFriendCodes
+            .map { FriendsRepository.normalizeFriendCode(it) }
+            .filter { it.isNotEmpty() && !it.equals(myCode, ignoreCase = true) }
+            .distinct()
+        scope.launch {
+            // Also broadcast on LAN UDP so same-Wi-Fi hosts respond immediately
+            runCatching {
+                val lanPacket = FriendSignalPacket(
+                    packetId = UUID.randomUUID().toString(),
+                    type = "RESUME_JOIN_REQUEST",
+                    senderCode = myCode,
+                    senderName = _localDisplayName.value,
+                    lanIp = myIp,
+                    lanPort = lanServerPort.takeIf { it > 0 },
+                    resumedMatchId = matchId,
+                    resumedStateVersion = localStateVersion,
+                    resumedTurnNumber = localTurnNumber,
+                    resumedLastUpdatedMs = localLastUpdatedMs
+                )
+                val bytes = signalJson.encodeToString(FriendSignalPacket.serializer(), lanPacket)
+                    .toByteArray(Charsets.UTF_8)
+                DatagramSocket().use { udp ->
+                    udp.broadcast = true
+                    udp.send(
+                        DatagramPacket(
+                            bytes,
+                            bytes.size,
+                            InetAddress.getByName("255.255.255.255"),
+                            LAN_UDP_PORT
+                        )
+                    )
+                }
+            }
+            for (targetCode in cleanTargets) {
+                sendSignalPacketToFriend(
+                    targetFriendCode = targetCode,
+                    packet = FriendSignalPacket(
+                        packetId = UUID.randomUUID().toString(),
+                        type = "RESUME_JOIN_REQUEST",
+                        senderCode = myCode,
+                        senderName = _localDisplayName.value,
+                        targetCode = targetCode,
+                        lanIp = myIp,
+                        lanPort = lanServerPort.takeIf { it > 0 },
+                        resumedMatchId = matchId,
+                        resumedStateVersion = localStateVersion,
+                        resumedTurnNumber = localTurnNumber,
+                        resumedLastUpdatedMs = localLastUpdatedMs
+                    )
+                )
+            }
+        }
+    }
+
+    fun cancelWaitingToJoinResumedMatch() {
+        _waitingToJoinResumedMatchId.value = null
     }
 
     fun sendFriendRequestAndPing(friendCode: String) {
@@ -404,22 +530,42 @@ class WebRtcMultiplayerManager(
     /**
      * 1-Tap Instant Friend Invite & Connect!
      * Uses one stable Host room ID so up to 3 guests (4 players total) share the same room.
+     * Preserves the Host's current seat ID (supports host-swap on resumed matches).
      */
-    fun inviteAndConnectFriend(friendCode: String, friendName: String, matchId: String? = null) {
+    fun inviteAndConnectFriend(
+        friendCode: String,
+        friendName: String,
+        matchId: String? = null,
+        preferredSeatPlayerId: String? = null
+    ) {
         val cleanFriendCode = FriendsRepository.normalizeFriendCode(friendCode)
-        if (cleanFriendCode.isEmpty()) return
+        if (cleanFriendCode.isEmpty() || cleanFriendCode.equals(_localFriendCode.value, ignoreCase = true)) return
 
-        _role.value = MultiplayerRole.HOST
-        _localSeatPlayerId.value = "player_1"
+        if (_role.value == MultiplayerRole.SOLO) {
+            _role.value = MultiplayerRole.HOST
+            _localSeatPlayerId.value = "player_1"
+        } else {
+            _role.value = MultiplayerRole.HOST
+        }
+        _waitingToJoinResumedMatchId.value = null
 
+        val hostSeatId = _localSeatPlayerId.value
         val existingSeat = _hostSeats.value.firstOrNull {
             it.friendCode.equals(cleanFriendCode, ignoreCase = true)
+        } ?: preferredSeatPlayerId?.takeIf { it != hostSeatId }?.let { prefId ->
+            _hostSeats.value.firstOrNull {
+                it.seatPlayerId == prefId &&
+                    (it.friendCode == null || it.friendCode.equals(cleanFriendCode, ignoreCase = true))
+            }
         } ?: _hostSeats.value.firstOrNull {
             it.status == PeerSeatStatus.IDLE && it.friendCode == null
         }
 
         val targetSeatId = if (existingSeat != null) {
             existingSeat.seatPlayerId
+        } else if (activeResumedMatchId != null) {
+            // In a resumed match, never invent an extra phantom seat outside the saved pod
+            return
         } else {
             val added = addGuestSeat() ?: return
             added.seatPlayerId
@@ -431,14 +577,14 @@ class WebRtcMultiplayerManager(
             it.copy(
                 seatName = "$friendName ($cleanFriendCode)",
                 friendCode = cleanFriendCode,
-                status = PeerSeatStatus.GATHERING_ICE,
+                status = if (it.status == PeerSeatStatus.CONNECTED) PeerSeatStatus.CONNECTED else PeerSeatStatus.GATHERING_ICE,
                 errorMessage = null
             )
         }
 
         // Reuse the Host's active stable room so inviting Guest #2 / #3 never drops Guest #1!
-        val roomId = matchId
-            ?: activeRoomId
+        val roomId = activeRoomId
+            ?: matchId?.let { "room_$it" }
             ?: "room_${_localFriendCode.value.ifEmpty { "host" }}_${UUID.randomUUID().toString().take(6)}"
         joinSharedRoomWebSocket(roomId)
 
@@ -462,13 +608,39 @@ class WebRtcMultiplayerManager(
     }
 
     /**
-     * Called when the Guest taps "Accept & Join Match" on an incoming Friend Match Invite.
+     * Called when the Guest taps "Accept & Join Match" on an incoming Friend Match Invite
+     * (or automatically when yielding from a simultaneous Host Resume collision).
      */
     fun acceptIncomingFriendInvite(invite: IncomingMatchInvite) {
+        // If we were previously hosting (e.g. simultaneous resume tie-break), close host sockets first
+        if (_role.value == MultiplayerRole.HOST) {
+            for (seatId in hostPeerConnections.keys.toList()) {
+                closeHostSeat(seatId)
+            }
+            for ((_, writer) in activeLanWriters) {
+                runCatching { writer.close() }
+            }
+            activeLanWriters.clear()
+            lanWriterFriendCodes.clear()
+            lanWriterSeatIds.clear()
+            seatToFriendCode.clear()
+            remotePresentGuestSeats.clear()
+            guestPresenceLeaseMs.clear()
+            hostLaunchedMatchId = null
+            hostSnapshotSeq = 0L
+        }
+
         _incomingInvite.value = null
+        _waitingToJoinResumedMatchId.value = null
+        activeResumedMatchId = null
+        activeResumedStateVersion = 0L
+        activeResumedTurnNumber = 0
+        activeResumedLastUpdatedMs = 0L
+
         _role.value = MultiplayerRole.GUEST
         _localSeatPlayerId.value = invite.assignedSeatPlayerId
         connectedHostFriendCode = invite.hostFriendCode
+        connectedHostSeatPlayerId = invite.hostSeatPlayerId
         _guestStatus.value = PeerSeatStatus.CONNECTING
         _guestError.value = null
 
@@ -497,7 +669,8 @@ class WebRtcMultiplayerManager(
                 targetCode = invite.hostFriendCode,
                 seatPlayerId = invite.assignedSeatPlayerId,
                 roomId = invite.roomId,
-                signalingCode = null
+                signalingCode = null,
+                resumedMatchId = invite.resumedMatchId
             )
         )
 
@@ -510,7 +683,7 @@ class WebRtcMultiplayerManager(
             )
         }
 
-        // 4. Mark Guest connected and immediately send Guest's deck (`JoinSeat`) to the Host!
+        // 4. Mark Guest connected and immediately send Guest's room status / deck to the Host!
         _guestStatus.value = PeerSeatStatus.CONNECTED
         onGuestConnectedToHost(invite.assignedSeatPlayerId)
     }
@@ -519,27 +692,62 @@ class WebRtcMultiplayerManager(
         _incomingInvite.value = null
     }
 
-    fun startHostSession(existingSeats: List<Pair<String, String>>? = null, explicitRoomId: String? = null) {
+    fun startHostSession(
+        existingSeats: List<PeerSeatState>? = null,
+        explicitRoomId: String? = null,
+        hostSeatPlayerId: String = "player_1",
+        resumedMatchId: String? = null,
+        resumedStateVersion: Long = 0L,
+        resumedTurnNumber: Int = 0,
+        resumedLastUpdatedMs: Long = 0L
+    ) {
+        _waitingToJoinResumedMatchId.value = null
         _role.value = MultiplayerRole.HOST
-        _localSeatPlayerId.value = "player_1"
+        _localSeatPlayerId.value = hostSeatPlayerId
+        connectedHostSeatPlayerId = hostSeatPlayerId
+        activeResumedMatchId = resumedMatchId
+        activeResumedStateVersion = resumedStateVersion
+        activeResumedTurnNumber = resumedTurnNumber
+        activeResumedLastUpdatedMs = resumedLastUpdatedMs
         hostLaunchedMatchId = null
         hostSnapshotSeq = 0L
         refreshTransportLabel()
         val roomId = explicitRoomId
+            ?: resumedMatchId?.let { "room_$it" }
             ?: activeRoomId
             ?: "room_${_localFriendCode.value.ifEmpty { "host" }}_${UUID.randomUUID().toString().take(6)}"
         joinSharedRoomWebSocket(roomId)
 
         if (existingSeats != null && existingSeats.isNotEmpty()) {
             val currentMap = _hostSeats.value.associateBy { it.seatPlayerId }
-            _hostSeats.value = existingSeats.take(MAX_GUEST_SEATS).map { (playerId, playerName) ->
-                currentMap[playerId]?.copy(seatName = playerName)
-                    ?: PeerSeatState(seatPlayerId = playerId, seatName = playerName)
+            val filtered = existingSeats
+                .filter { it.seatPlayerId != hostSeatPlayerId }
+                .take(MAX_GUEST_SEATS)
+            seatToFriendCode.clear()
+            _hostSeats.value = filtered.map { template ->
+                val normCode = template.friendCode?.let { FriendsRepository.normalizeFriendCode(it) }
+                    ?.takeIf { it.isNotEmpty() }
+                if (normCode != null) {
+                    seatToFriendCode[template.seatPlayerId] = normCode
+                }
+                val prev = currentMap[template.seatPlayerId]
+                if (prev != null && (normCode == null || prev.friendCode.equals(normCode, ignoreCase = true))) {
+                    prev.copy(
+                        seatName = template.seatName,
+                        friendCode = normCode ?: prev.friendCode
+                    )
+                } else {
+                    template.copy(friendCode = normCode)
+                }
             }
-        } else if (_hostSeats.value.isEmpty()) {
+        } else if (_hostSeats.value.isEmpty() || _hostSeats.value.any { it.seatPlayerId == hostSeatPlayerId }) {
+            val defaultGuestSeatId = if (hostSeatPlayerId == "opponent_1") "player_1" else "opponent_1"
             _hostSeats.value = listOf(
-                PeerSeatState(seatPlayerId = "opponent_1", seatName = "Seat 2 (Friend 1)")
+                PeerSeatState(seatPlayerId = defaultGuestSeatId, seatName = "Seat 2 (Friend 1)")
             )
+        }
+        if (resumedMatchId != null) {
+            sendLanPresenceBroadcast()
         }
     }
 
@@ -555,8 +763,9 @@ class WebRtcMultiplayerManager(
     fun addGuestSeat(): PeerSeatState? {
         val current = _hostSeats.value
         if (current.size >= MAX_GUEST_SEATS) return null
-        val usedIds = current.map { it.seatPlayerId }.toSet()
-        val candidateIds = listOf("opponent_1", "player_3", "player_4")
+        val hostSeatId = _localSeatPlayerId.value
+        val usedIds = current.map { it.seatPlayerId }.toSet() + hostSeatId
+        val candidateIds = listOf("player_1", "opponent_1", "player_3", "player_4")
         val newPlayerId = candidateIds.firstOrNull { it !in usedIds }
             ?: "player_${current.size + 2}"
         val nextSeatNum = current.size + 2
@@ -621,7 +830,12 @@ class WebRtcMultiplayerManager(
                         seatPlayerId = seatPlayerId,
                         roomId = effectiveRoomId,
                         lanIp = getLocalIpv4Address(),
-                        lanPort = lanServerPort.takeIf { it > 0 }
+                        lanPort = lanServerPort.takeIf { it > 0 },
+                        hostSeatPlayerId = _localSeatPlayerId.value,
+                        resumedMatchId = activeResumedMatchId,
+                        resumedStateVersion = activeResumedStateVersion,
+                        resumedTurnNumber = activeResumedTurnNumber,
+                        resumedLastUpdatedMs = activeResumedLastUpdatedMs
                     )
                 )
             }
@@ -715,7 +929,12 @@ class WebRtcMultiplayerManager(
                             roomId = effectiveRoomId,
                             signalingCode = encodedOffer,
                             lanIp = getLocalIpv4Address(),
-                            lanPort = lanServerPort.takeIf { it > 0 }
+                            lanPort = lanServerPort.takeIf { it > 0 },
+                            hostSeatPlayerId = _localSeatPlayerId.value,
+                            resumedMatchId = activeResumedMatchId,
+                            resumedStateVersion = activeResumedStateVersion,
+                            resumedTurnNumber = activeResumedTurnNumber,
+                            resumedLastUpdatedMs = activeResumedLastUpdatedMs
                         )
                     )
                 }
@@ -896,10 +1115,10 @@ class WebRtcMultiplayerManager(
         actorPlayerId: String,
         action: GameAction,
         clientActionId: String? = null,
-        elapsedMatchSeconds: Long = 0L
+        elapsedMatchSeconds: Long = 0L,
+        undoDepth: Int = 0
     ) {
         _role.value = MultiplayerRole.HOST
-        _localSeatPlayerId.value = "player_1"
         localMatchElapsedSeconds = maxOf(localMatchElapsedSeconds, elapsedMatchSeconds)
         val compactAction = if (action is GameAction.JoinSeat) {
             action.copy(deckCards = action.deckCards.map { it.copy(allPartsJson = null) })
@@ -922,7 +1141,8 @@ class WebRtcMultiplayerManager(
                 actorPlayerId = actorPlayerId,
                 action = compactAction,
                 clientActionId = clientActionId,
-                elapsedMatchSeconds = localMatchElapsedSeconds
+                elapsedMatchSeconds = localMatchElapsedSeconds,
+                undoDepth = undoDepth
             )
             processedEnvelopeIds.add(envelope.envelopeId)
             val (gzipBytes, base64Gzip) = runCatching {
@@ -958,10 +1178,17 @@ class WebRtcMultiplayerManager(
     fun broadcastStateSnapshot(
         matchState: MatchState,
         lastAckedClientActionIds: Map<String, String> = emptyMap(),
-        targetSeatIdOnly: String? = null
+        targetSeatIdOnly: String? = null,
+        undoDepth: Int = 0,
+        clearPendingActions: Boolean = false
     ) {
         _role.value = MultiplayerRole.HOST
-        _localSeatPlayerId.value = "player_1"
+        matchState.effectiveHostPlayerId()?.let { hostId ->
+            if (hostId.isNotBlank()) {
+                _localSeatPlayerId.value = hostId
+                connectedHostSeatPlayerId = hostId
+            }
+        }
         localMatchElapsedSeconds = maxOf(localMatchElapsedSeconds, matchState.elapsedMatchSeconds)
         val seq = synchronized(relayLock) {
             if (hostLaunchedMatchId != matchState.matchId) {
@@ -979,7 +1206,9 @@ class WebRtcMultiplayerManager(
             val envelope = NetworkEnvelope.StateSnapshot(
                 matchState = compactState,
                 seq = seq,
-                lastAckedClientActionIds = lastAckedClientActionIds
+                lastAckedClientActionIds = lastAckedClientActionIds,
+                undoDepth = undoDepth,
+                clearPendingActions = clearPendingActions
             )
             processedEnvelopeIds.add(envelope.envelopeId)
 
@@ -1088,13 +1317,18 @@ class WebRtcMultiplayerManager(
     fun sendGuestRoomUpdateToHost(update: NetworkEnvelope.GuestRoomUpdate) {
         if (_role.value != MultiplayerRole.GUEST) return
         val senderId = _localSeatPlayerId.value
+        val myCode = _localFriendCode.value.takeIf { it.isNotEmpty() }
         val compactUpdate = if (update.deckCards.isNotEmpty()) {
             update.copy(
                 senderPlayerId = senderId,
+                senderFriendCode = update.senderFriendCode ?: myCode,
                 deckCards = update.deckCards.map { it.copy(allPartsJson = null) }
             )
         } else {
-            update.copy(senderPlayerId = senderId)
+            update.copy(
+                senderPlayerId = senderId,
+                senderFriendCode = update.senderFriendCode ?: myCode
+            )
         }
         sendEnvelopeToHost(
             envelope = compactUpdate,
@@ -1123,6 +1357,18 @@ class WebRtcMultiplayerManager(
     }
 
     /**
+     * Sends a sandbox undo request from a Guest to the authoritative Host.
+     */
+    fun sendUndoRequestToHost() {
+        if (_role.value != MultiplayerRole.GUEST) return
+        val senderId = _localSeatPlayerId.value
+        sendEnvelopeToHost(
+            envelope = NetworkEnvelope.UndoRequest(senderPlayerId = senderId),
+            senderSeatId = senderId
+        )
+    }
+
+    /**
      * Guest asks the Host to re-send the complete current board.
      */
     fun requestFullSyncFromHost() {
@@ -1130,7 +1376,11 @@ class WebRtcMultiplayerManager(
         val seatId = _localSeatPlayerId.value
         healTransportsIfNeeded()
         sendEnvelopeToHost(
-            envelope = NetworkEnvelope.SyncRequest(senderPlayerId = seatId),
+            envelope = NetworkEnvelope.SyncRequest(
+                senderPlayerId = seatId,
+                senderFriendCode = _localFriendCode.value.takeIf { it.isNotEmpty() },
+                matchId = localTabletopMatchId ?: guestLastMatchId
+            ),
             senderSeatId = seatId,
             forceRelay = true
         )
@@ -1170,7 +1420,7 @@ class WebRtcMultiplayerManager(
                     forceRelay = isPresent != wasPresent
                 )
                 if (isPresent && !wasPresent) {
-                    onHostPeerConnected("player_1")
+                    onHostPeerConnected(_localSeatPlayerId.value)
                 }
             }
             MultiplayerRole.GUEST -> {
@@ -1225,10 +1475,11 @@ class WebRtcMultiplayerManager(
                         }
                     }
                     MultiplayerRole.GUEST -> {
-                        val hostExpired = "player_1" in _presentTabletopPlayerIds.value &&
+                        val hostSeat = connectedHostSeatPlayerId
+                        val hostExpired = hostSeat in _presentTabletopPlayerIds.value &&
                             (now - hostPresenceLeaseMs > PRESENCE_LEASE_TIMEOUT_MS)
                         if (hostExpired) {
-                            _presentTabletopPlayerIds.update { it - "player_1" }
+                            _presentTabletopPlayerIds.update { it - hostSeat }
                         }
                         if (localAtTabletop) {
                             val seatId = _localSeatPlayerId.value
@@ -1304,20 +1555,21 @@ class WebRtcMultiplayerManager(
         forceRelay: Boolean = false
     ) {
         if (_role.value != MultiplayerRole.HOST) return
+        val hostSeatId = _localSeatPlayerId.value
         val connectedGuestSeatIds = _hostSeats.value
             .filter { it.status == PeerSeatStatus.CONNECTED }
             .map { it.seatPlayerId }
             .toSet()
         val activeGuests = remotePresentGuestSeats.intersect(connectedGuestSeatIds)
         val presentSet = buildSet {
-            if (localAtTabletop) add("player_1")
+            if (localAtTabletop) add(hostSeatId)
             addAll(activeGuests)
         }
         _presentTabletopPlayerIds.value = presentSet
 
         val currentSeq = synchronized(relayLock) { hostSnapshotSeq }
         val envelope = NetworkEnvelope.PeerPresenceUpdate(
-            senderPlayerId = "player_1",
+            senderPlayerId = hostSeatId,
             matchId = matchIdHint ?: localTabletopMatchId ?: hostLaunchedMatchId,
             isPresentAtTable = localAtTabletop,
             knownPresentPlayerIds = presentSet,
@@ -1719,6 +1971,8 @@ class WebRtcMultiplayerManager(
 
         val senderCode = FriendsRepository.normalizeFriendCode(packet.senderCode)
         if (senderCode.isNotEmpty()) {
+            val isPresencePacket = packet.type == "HELLO" || packet.type == "HELLO_ACK" ||
+                packet.type == "INVITE" || packet.type == "AUTO_OFFER"
             _onlineFriends.update { current ->
                 val existing = current[senderCode]
                 current + (senderCode to FriendOnlineStatus(
@@ -1728,19 +1982,26 @@ class WebRtcMultiplayerManager(
                     isSameWifiLan = packet.lanIp != null && existing?.isSameWifiLan == true,
                     lanIp = packet.lanIp ?: existing?.lanIp,
                     lanTcpPort = packet.lanPort ?: existing?.lanTcpPort,
-                    lastSeenMs = System.currentTimeMillis()
+                    lastSeenMs = System.currentTimeMillis(),
+                    hostingResumedMatchId = if (isPresencePacket) packet.resumedMatchId else existing?.hostingResumedMatchId,
+                    hostingRoomId = if (isPresencePacket) (packet.roomId ?: existing?.hostingRoomId) else existing?.hostingRoomId,
+                    hostingSeatPlayerId = if (isPresencePacket) packet.hostSeatPlayerId else existing?.hostingSeatPlayerId,
+                    hostingStateVersion = if (isPresencePacket) packet.resumedStateVersion else (existing?.hostingStateVersion ?: 0L),
+                    hostingTurnNumber = if (isPresencePacket) packet.resumedTurnNumber else (existing?.hostingTurnNumber ?: 0),
+                    hostingLastUpdatedMs = if (isPresencePacket) packet.resumedLastUpdatedMs else (existing?.hostingLastUpdatedMs ?: 0L)
                 ))
             }
             onFriendDiscoveredOrUpdated(senderCode, packet.senderName, packet.lanIp)
         }
 
-        if (!packet.roomId.isNullOrBlank() && activeRoomId == null) {
+        if (!packet.roomId.isNullOrBlank() && activeRoomId == null && packet.type != "HELLO" && packet.type != "HELLO_ACK") {
             joinSharedRoomWebSocket(packet.roomId)
         }
 
         when (packet.type) {
             "HELLO" -> {
                 val myCode = _localFriendCode.value
+                val isHostingResume = _role.value == MultiplayerRole.HOST && !activeResumedMatchId.isNullOrBlank()
                 if (myCode.isNotEmpty()) {
                     scope.launch {
                         sendSignalPacketToFriend(
@@ -1751,14 +2012,33 @@ class WebRtcMultiplayerManager(
                                 senderCode = myCode,
                                 senderName = _localDisplayName.value,
                                 targetCode = senderCode,
+                                roomId = if (isHostingResume) activeRoomId else null,
                                 lanIp = getLocalIpv4Address(),
-                                lanPort = lanServerPort.takeIf { it > 0 }
+                                lanPort = lanServerPort.takeIf { it > 0 },
+                                hostSeatPlayerId = if (isHostingResume) _localSeatPlayerId.value else null,
+                                resumedMatchId = if (isHostingResume) activeResumedMatchId else null,
+                                resumedStateVersion = if (isHostingResume) activeResumedStateVersion else 0L,
+                                resumedTurnNumber = if (isHostingResume) activeResumedTurnNumber else 0,
+                                resumedLastUpdatedMs = if (isHostingResume) activeResumedLastUpdatedMs else 0L
                             )
                         )
                     }
                 }
+                handlePeerAdvertisingResumedMatch(senderCode = senderCode, packet = packet)
             }
-            "HELLO_ACK" -> Unit
+            "HELLO_ACK" -> {
+                handlePeerAdvertisingResumedMatch(senderCode = senderCode, packet = packet)
+            }
+            "RESUME_JOIN_REQUEST" -> {
+                val requestedMatchId = packet.resumedMatchId
+                if (!requestedMatchId.isNullOrBlank() &&
+                    _role.value == MultiplayerRole.HOST &&
+                    activeResumedMatchId == requestedMatchId &&
+                    senderCode.isNotEmpty()
+                ) {
+                    onHostResumeJoinRequested(senderCode, packet.senderName, requestedMatchId)
+                }
+            }
             "FRIEND_REQUEST" -> {
                 if (senderCode.isNotEmpty()) {
                     onFriendRequestReceived(senderCode, packet.senderName, packet.lanIp)
@@ -1777,38 +2057,74 @@ class WebRtcMultiplayerManager(
             "INVITE" -> {
                 val roomId = packet.roomId ?: return
                 val seatId = packet.seatPlayerId ?: "opponent_1"
-                joinSharedRoomWebSocket(roomId)
+                val hostSeatId = packet.hostSeatPlayerId ?: "player_1"
+                val inviteObj = IncomingMatchInvite(
+                    inviteId = packet.packetId,
+                    hostFriendCode = senderCode,
+                    hostDisplayName = packet.senderName,
+                    roomId = roomId,
+                    assignedSeatPlayerId = seatId,
+                    hostLanIp = packet.lanIp,
+                    hostLanPort = packet.lanPort,
+                    hostSeatPlayerId = hostSeatId,
+                    resumedMatchId = packet.resumedMatchId,
+                    resumedStateVersion = packet.resumedStateVersion,
+                    resumedTurnNumber = packet.resumedTurnNumber,
+                    resumedLastUpdatedMs = packet.resumedLastUpdatedMs
+                )
 
-                // If both phones tapped Invite on each other simultaneously, auto-connect!
-                val alreadyInvitingSameFriend = _hostSeats.value.any {
-                    it.friendCode.equals(senderCode, ignoreCase = true)
+                // 1. If we explicitly tapped "Join Resume" for this exact matchId, auto-accept immediately!
+                if (!packet.resumedMatchId.isNullOrBlank() &&
+                    _waitingToJoinResumedMatchId.value == packet.resumedMatchId
+                ) {
+                    onAutoYieldedResumeHostToPeer(inviteObj)
+                    return
                 }
-                if (alreadyInvitingSameFriend) {
-                    // Deterministic tie-breaker: smaller friendCode stays HOST, larger becomes GUEST
-                    if (_localFriendCode.value > senderCode) {
-                        acceptIncomingFriendInvite(
-                            IncomingMatchInvite(
-                                inviteId = packet.packetId,
-                                hostFriendCode = senderCode,
-                                hostDisplayName = packet.senderName,
-                                roomId = roomId,
-                                assignedSeatPlayerId = seatId,
-                                hostLanIp = packet.lanIp,
-                                hostLanPort = packet.lanPort
-                            )
-                        )
+
+                // 2. Simultaneous Host Resume collision for the exact same matchId:
+                //    Deterministically yield the staler save (or larger friendCode on tie) to eliminate deadlock!
+                val myResumedMatch = activeResumedMatchId
+                if (_role.value == MultiplayerRole.HOST &&
+                    !myResumedMatch.isNullOrBlank() &&
+                    myResumedMatch == packet.resumedMatchId
+                ) {
+                    val shouldYield = MatchResumeCoordinator.shouldYieldSimultaneousResumeHost(
+                        localFriendCode = _localFriendCode.value,
+                        localVersion = activeResumedStateVersion,
+                        localTurn = activeResumedTurnNumber,
+                        localTimestamp = activeResumedLastUpdatedMs,
+                        peerFriendCode = senderCode,
+                        peerVersion = packet.resumedStateVersion,
+                        peerTurn = packet.resumedTurnNumber,
+                        peerTimestamp = packet.resumedLastUpdatedMs
+                    )
+                    if (shouldYield) {
+                        onAutoYieldedResumeHostToPeer(inviteObj)
+                    } else {
+                        // We stay Host — re-invite them so they yield to our authoritative Resume Room!
+                        onHostResumeJoinRequested(senderCode, packet.senderName, myResumedMatch)
                     }
                     return
                 }
 
+                // 3. Standard simultaneous new-match Invite tie-breaker
+                val alreadyInvitingSameFriend = _role.value == MultiplayerRole.HOST &&
+                    _hostSeats.value.any { it.friendCode.equals(senderCode, ignoreCase = true) }
+                if (alreadyInvitingSameFriend) {
+                    if (_localFriendCode.value > senderCode) {
+                        onAutoYieldedResumeHostToPeer(inviteObj)
+                    }
+                    return
+                }
+
+                joinSharedRoomWebSocket(roomId)
                 _incomingInvite.update { prev ->
-                    IncomingMatchInvite(
-                        inviteId = packet.packetId,
-                        hostFriendCode = senderCode,
-                        hostDisplayName = packet.senderName,
-                        roomId = roomId,
-                        assignedSeatPlayerId = seatId,
-                        offerCode = prev?.offerCode,
+                    inviteObj.copy(
+                        offerCode = if (prev?.hostFriendCode.equals(senderCode, ignoreCase = true) && prev?.roomId == roomId) {
+                            prev.offerCode
+                        } else {
+                            null
+                        },
                         hostLanIp = packet.lanIp ?: prev?.hostLanIp,
                         hostLanPort = packet.lanPort ?: prev?.hostLanPort
                     )
@@ -1817,34 +2133,68 @@ class WebRtcMultiplayerManager(
             "AUTO_OFFER" -> {
                 val roomId = packet.roomId ?: "room_$senderCode"
                 val seatId = packet.seatPlayerId ?: "opponent_1"
+                val hostSeatId = packet.hostSeatPlayerId ?: "player_1"
                 val offerCode = packet.signalingCode ?: return
-                joinSharedRoomWebSocket(roomId)
+                val inviteObj = IncomingMatchInvite(
+                    inviteId = packet.packetId,
+                    hostFriendCode = senderCode,
+                    hostDisplayName = packet.senderName,
+                    roomId = roomId,
+                    assignedSeatPlayerId = seatId,
+                    offerCode = offerCode,
+                    hostLanIp = packet.lanIp,
+                    hostLanPort = packet.lanPort,
+                    hostSeatPlayerId = hostSeatId,
+                    resumedMatchId = packet.resumedMatchId,
+                    resumedStateVersion = packet.resumedStateVersion,
+                    resumedTurnNumber = packet.resumedTurnNumber,
+                    resumedLastUpdatedMs = packet.resumedLastUpdatedMs
+                )
 
                 if (_role.value == MultiplayerRole.GUEST &&
                     connectedHostFriendCode.equals(senderCode, ignoreCase = true)
                 ) {
+                    joinSharedRoomWebSocket(roomId)
                     acceptHostOfferAndGenerateAnswer(
                         rawOfferCode = offerCode,
                         autoSendAnswerToHostCode = senderCode,
                         roomId = roomId
                     )
-                } else {
-                    _incomingInvite.value = IncomingMatchInvite(
-                        inviteId = packet.packetId,
-                        hostFriendCode = senderCode,
-                        hostDisplayName = packet.senderName,
-                        roomId = roomId,
-                        assignedSeatPlayerId = seatId,
-                        offerCode = offerCode,
-                        hostLanIp = packet.lanIp,
-                        hostLanPort = packet.lanPort
+                } else if (!packet.resumedMatchId.isNullOrBlank() &&
+                    _waitingToJoinResumedMatchId.value == packet.resumedMatchId
+                ) {
+                    onAutoYieldedResumeHostToPeer(inviteObj)
+                } else if (_role.value == MultiplayerRole.HOST &&
+                    !activeResumedMatchId.isNullOrBlank() &&
+                    activeResumedMatchId == packet.resumedMatchId
+                ) {
+                    val shouldYield = MatchResumeCoordinator.shouldYieldSimultaneousResumeHost(
+                        localFriendCode = _localFriendCode.value,
+                        localVersion = activeResumedStateVersion,
+                        localTurn = activeResumedTurnNumber,
+                        localTimestamp = activeResumedLastUpdatedMs,
+                        peerFriendCode = senderCode,
+                        peerVersion = packet.resumedStateVersion,
+                        peerTurn = packet.resumedTurnNumber,
+                        peerTimestamp = packet.resumedLastUpdatedMs
                     )
+                    if (shouldYield) {
+                        onAutoYieldedResumeHostToPeer(inviteObj)
+                    }
+                } else {
+                    joinSharedRoomWebSocket(roomId)
+                    _incomingInvite.value = inviteObj
                 }
             }
             "AUTO_ANSWER" -> {
-                val seatId = packet.seatPlayerId
-                    ?: seatToFriendCode.entries.firstOrNull { it.value.equals(senderCode, ignoreCase = true) }?.key
-                    ?: "opponent_1"
+                if (_role.value != MultiplayerRole.HOST) return
+                val hostSeatId = _localSeatPlayerId.value
+                val seatId = seatToFriendCode.entries
+                    .firstOrNull { it.value.equals(senderCode, ignoreCase = true) }?.key
+                    ?: _hostSeats.value.firstOrNull { it.friendCode.equals(senderCode, ignoreCase = true) }?.seatPlayerId
+                    ?: packet.seatPlayerId?.takeIf { it != hostSeatId }
+                    ?: _hostSeats.value.firstOrNull { it.friendCode == null }?.seatPlayerId
+                    ?: return
                 seatToFriendCode[seatId] = senderCode
                 if (!packet.roomId.isNullOrBlank()) {
                     joinSharedRoomWebSocket(packet.roomId)
@@ -1891,6 +2241,50 @@ class WebRtcMultiplayerManager(
         }
     }
 
+    private fun handlePeerAdvertisingResumedMatch(
+        senderCode: String,
+        packet: FriendSignalPacket
+    ) {
+        val advertisedMatchId = packet.resumedMatchId ?: return
+        if (senderCode.isEmpty()) return
+
+        // If we are actively waiting to join this exact match as a Client, ping the Host to invite us!
+        if (_waitingToJoinResumedMatchId.value == advertisedMatchId) {
+            sendResumeJoinRequestToPeers(
+                matchId = advertisedMatchId,
+                peerFriendCodes = listOf(senderCode)
+            )
+            return
+        }
+
+        // If we are ALSO hosting the exact same matchId, break the deadlock automatically!
+        if (_role.value == MultiplayerRole.HOST && activeResumedMatchId == advertisedMatchId) {
+            val shouldYield = MatchResumeCoordinator.shouldYieldSimultaneousResumeHost(
+                localFriendCode = _localFriendCode.value,
+                localVersion = activeResumedStateVersion,
+                localTurn = activeResumedTurnNumber,
+                localTimestamp = activeResumedLastUpdatedMs,
+                peerFriendCode = senderCode,
+                peerVersion = packet.resumedStateVersion,
+                peerTurn = packet.resumedTurnNumber,
+                peerTimestamp = packet.resumedLastUpdatedMs
+            )
+            if (shouldYield) {
+                // Ask the winning Host to send us an invite into our exact saved seat
+                sendResumeJoinRequestToPeers(
+                    matchId = advertisedMatchId,
+                    peerFriendCodes = listOf(senderCode),
+                    localStateVersion = activeResumedStateVersion,
+                    localTurnNumber = activeResumedTurnNumber,
+                    localLastUpdatedMs = activeResumedLastUpdatedMs
+                )
+            } else {
+                // We win Host priority — invite them so they converge into our Resume Room!
+                onHostResumeJoinRequested(senderCode, packet.senderName, advertisedMatchId)
+            }
+        }
+    }
+
     private fun handleDecodedEnvelope(
         envelope: NetworkEnvelope,
         senderFriendCode: String? = null,
@@ -1899,25 +2293,46 @@ class WebRtcMultiplayerManager(
         if (!processedEnvelopeIds.add(envelope.envelopeId)) return
         when (envelope) {
             is NetworkEnvelope.ActionRequest -> {
-                // If an ActionRequest (like JoinSeat or a game move) arrives, we are the authoritative Host!
                 if (_role.value == MultiplayerRole.SOLO) {
                     _role.value = MultiplayerRole.HOST
                     _localSeatPlayerId.value = "player_1"
                 }
                 if (_role.value == MultiplayerRole.HOST) {
-                    val seatId = seatHint ?: envelope.senderPlayerId
+                    val hostSeatId = _localSeatPlayerId.value
+                    val resolvedSeatId = resolveHostGuestSeatId(
+                        senderFriendCode = senderFriendCode,
+                        seatHint = seatHint,
+                        envelopeSeatId = envelope.senderPlayerId,
+                        hostSeatId = hostSeatId
+                    )
                     if (!senderFriendCode.isNullOrBlank()) {
-                        seatToFriendCode[seatId] = senderFriendCode
+                        seatToFriendCode[resolvedSeatId] = senderFriendCode
                     }
-                    guestPresenceLeaseMs[seatId] = System.currentTimeMillis()
-                    updateHostSeat(seatId) { seat ->
+                    guestPresenceLeaseMs[resolvedSeatId] = System.currentTimeMillis()
+                    updateHostSeat(resolvedSeatId) { seat ->
                         seat.copy(
                             status = PeerSeatStatus.CONNECTED,
                             friendCode = senderFriendCode ?: seat.friendCode,
                             errorMessage = null
                         )
                     }
-                    onHostReceivedActionRequest(envelope.senderPlayerId, envelope.action, envelope.clientActionId)
+                    onHostReceivedActionRequest(resolvedSeatId, envelope.action, envelope.clientActionId)
+                }
+            }
+            is NetworkEnvelope.UndoRequest -> {
+                if (_role.value == MultiplayerRole.HOST) {
+                    val hostSeatId = _localSeatPlayerId.value
+                    val resolvedSeatId = resolveHostGuestSeatId(
+                        senderFriendCode = senderFriendCode,
+                        seatHint = seatHint,
+                        envelopeSeatId = envelope.senderPlayerId,
+                        hostSeatId = hostSeatId
+                    )
+                    if (!senderFriendCode.isNullOrBlank()) {
+                        seatToFriendCode[resolvedSeatId] = senderFriendCode
+                    }
+                    guestPresenceLeaseMs[resolvedSeatId] = System.currentTimeMillis()
+                    onHostReceivedUndoRequest(resolvedSeatId)
                 }
             }
             is NetworkEnvelope.AppliedAction -> {
@@ -1948,9 +2363,16 @@ class WebRtcMultiplayerManager(
             }
             is NetworkEnvelope.SyncRequest -> {
                 if (_role.value == MultiplayerRole.HOST) {
-                    val seatId = seatHint ?: envelope.senderPlayerId
-                    if (!senderFriendCode.isNullOrBlank()) {
-                        seatToFriendCode[seatId] = senderFriendCode
+                    val hostSeatId = _localSeatPlayerId.value
+                    val effectiveCode = senderFriendCode ?: envelope.senderFriendCode
+                    val seatId = resolveHostGuestSeatId(
+                        senderFriendCode = effectiveCode,
+                        seatHint = seatHint,
+                        envelopeSeatId = envelope.senderPlayerId,
+                        hostSeatId = hostSeatId
+                    )
+                    if (!effectiveCode.isNullOrBlank()) {
+                        seatToFriendCode[seatId] = effectiveCode
                     }
                     guestPresenceLeaseMs[seatId] = System.currentTimeMillis()
                     onHostPeerConnected(seatId)
@@ -1966,8 +2388,8 @@ class WebRtcMultiplayerManager(
                 if (_role.value == MultiplayerRole.HOST && ownLaunched != null) {
                     if (ownLaunched == incomingMatchId) return
                     if (ownLaunched < incomingMatchId) {
-                        // We win: re-send our board so the other phone joins it as Guest.
-                        onHostPeerConnected(seatHint ?: "opponent_1")
+                        val fallbackSeat = seatHint ?: _hostSeats.value.firstOrNull()?.seatPlayerId ?: "opponent_1"
+                        onHostPeerConnected(fallbackSeat)
                         return
                     }
                     hostLaunchedMatchId = null
@@ -1986,23 +2408,17 @@ class WebRtcMultiplayerManager(
                     onPeerElapsedTimeSynced(envelope.matchState.elapsedMatchSeconds)
                 }
 
-                // Deterministically resolve Guest seat via friendCode first, then current seat, then fallback
-                val myCode = _localFriendCode.value
-                val playerIds = envelope.matchState.players.map { it.playerId }
-                val matchedByFriendCode = if (myCode.isNotEmpty()) {
-                    envelope.matchState.players.firstOrNull {
-                        it.playerId != "player_1" && it.friendCode.equals(myCode, ignoreCase = true)
-                    }?.playerId
-                } else {
-                    null
-                }
-                val currentSeat = _localSeatPlayerId.value
-                val guestSeatId = when {
-                    matchedByFriendCode != null -> matchedByFriendCode
-                    currentSeat != "player_1" && currentSeat in playerIds -> currentSeat
-                    "opponent_1" in playerIds -> "opponent_1"
-                    else -> playerIds.firstOrNull { it != "player_1" } ?: "opponent_1"
-                }
+                // Resolve Host & Guest seat dynamically (supports host-swap where "player_1" can be a Guest!)
+                val snapshotHostSeatId = envelope.matchState.effectiveHostPlayerId() ?: "player_1"
+                connectedHostSeatPlayerId = snapshotHostSeatId
+                val guestSeatId = MatchResumeCoordinator.resolveGuestSeatFromMatchSnapshot(
+                    matchState = envelope.matchState,
+                    localFriendCode = _localFriendCode.value,
+                    currentSeatId = _localSeatPlayerId.value,
+                    localDisplayName = _localDisplayName.value
+                )
+                _waitingToJoinResumedMatchId.value = null
+                activeResumedMatchId = null
                 _role.value = MultiplayerRole.GUEST
                 refreshTransportLabel()
                 _localSeatPlayerId.value = guestSeatId
@@ -2010,9 +2426,14 @@ class WebRtcMultiplayerManager(
                     connectedHostFriendCode = senderFriendCode
                 }
                 _guestStatus.value = PeerSeatStatus.CONNECTED
-                onGuestReceivedStateSnapshot(envelope.matchState, envelope.lastAckedClientActionIds)
+                onGuestReceivedStateSnapshot(
+                    envelope.matchState,
+                    envelope.lastAckedClientActionIds,
+                    envelope.undoDepth,
+                    envelope.clearPendingActions
+                )
 
-                // If we haven't sent our deck (`JoinSeat`) for this matchId yet, send it now so the Host loads our real deck!
+                // If we haven't sent our deck (`JoinSeat`) for this matchId yet, notify ViewModel
                 val matchId = envelope.matchState.matchId
                 if (guestJoinedMatchIds.add(matchId)) {
                     onGuestConnectedToHost(guestSeatId)
@@ -2032,11 +2453,17 @@ class WebRtcMultiplayerManager(
             }
             is NetworkEnvelope.PeerPresenceUpdate -> {
                 if (_role.value == MultiplayerRole.HOST) {
-                    val seatId = seatHint ?: envelope.senderPlayerId
+                    val hostSeatId = _localSeatPlayerId.value
+                    val seatId = resolveHostGuestSeatId(
+                        senderFriendCode = senderFriendCode,
+                        seatHint = seatHint,
+                        envelopeSeatId = envelope.senderPlayerId,
+                        hostSeatId = hostSeatId
+                    )
                     if (!senderFriendCode.isNullOrBlank()) {
                         seatToFriendCode[seatId] = senderFriendCode
                     }
-                    if (seatId != "player_1") {
+                    if (seatId != hostSeatId) {
                         updateHostSeat(seatId) { seat ->
                             seat.copy(
                                 status = PeerSeatStatus.CONNECTED,
@@ -2069,7 +2496,10 @@ class WebRtcMultiplayerManager(
                 } else if (_role.value == MultiplayerRole.GUEST) {
                     _guestStatus.value = PeerSeatStatus.CONNECTED
                     val mySeat = _localSeatPlayerId.value
-                    if (envelope.isPresentAtTable || "player_1" in envelope.knownPresentPlayerIds) {
+                    val hostSeatId = envelope.senderPlayerId.takeIf { it.isNotBlank() && it != mySeat }
+                        ?: connectedHostSeatPlayerId
+                    connectedHostSeatPlayerId = hostSeatId
+                    if (envelope.isPresentAtTable || hostSeatId in envelope.knownPresentPlayerIds) {
                         hostPresenceLeaseMs = System.currentTimeMillis()
                     }
                     if (envelope.elapsedMatchSeconds > 0L) {
@@ -2105,22 +2535,15 @@ class WebRtcMultiplayerManager(
             is NetworkEnvelope.RoomStateSnapshot -> {
                 if (_role.value != MultiplayerRole.HOST) {
                     _role.value = MultiplayerRole.GUEST
+                    _waitingToJoinResumedMatchId.value = null
                     refreshTransportLabel()
-                    val myCode = _localFriendCode.value
-                    val nonHostSeats = envelope.roomState.seats.filter { !it.isHost }
-                    val nonHostIds = nonHostSeats.map { it.seatPlayerId }
-                    val matchedByFriendCode = if (myCode.isNotEmpty()) {
-                        nonHostSeats.firstOrNull { it.friendCode.equals(myCode, ignoreCase = true) }?.seatPlayerId
-                    } else {
-                        null
-                    }
-                    val currentSeat = _localSeatPlayerId.value
-                    val guestSeatId = when {
-                        matchedByFriendCode != null -> matchedByFriendCode
-                        currentSeat != "player_1" && currentSeat in nonHostIds -> currentSeat
-                        "opponent_1" in nonHostIds -> "opponent_1"
-                        else -> nonHostIds.firstOrNull() ?: "opponent_1"
-                    }
+                    connectedHostSeatPlayerId = envelope.roomState.effectiveHostSeatId()
+                    val guestSeatId = MatchResumeCoordinator.resolveGuestSeatFromRoomSnapshot(
+                        roomState = envelope.roomState,
+                        localFriendCode = _localFriendCode.value,
+                        currentSeatId = _localSeatPlayerId.value,
+                        localDisplayName = _localDisplayName.value
+                    )
                     _localSeatPlayerId.value = guestSeatId
                     if (!senderFriendCode.isNullOrBlank()) {
                         connectedHostFriendCode = senderFriendCode
@@ -2139,27 +2562,94 @@ class WebRtcMultiplayerManager(
                     _localSeatPlayerId.value = "player_1"
                 }
                 if (_role.value == MultiplayerRole.HOST) {
-                    val seatId = seatHint ?: envelope.senderPlayerId
+                    val hostSeatId = _localSeatPlayerId.value
+                    val effectiveFriendCode = senderFriendCode ?: envelope.senderFriendCode
+                    val seatId = resolveHostGuestSeatId(
+                        senderFriendCode = effectiveFriendCode,
+                        seatHint = seatHint,
+                        envelopeSeatId = envelope.senderPlayerId,
+                        hostSeatId = hostSeatId
+                    )
                     if (envelope.leaveRoom) {
                         clearHostGuestSeat(seatId)
-                        onHostReceivedGuestRoomUpdate(seatId, envelope)
+                        onHostReceivedGuestRoomUpdate(seatId, effectiveFriendCode, envelope)
                     } else {
-                        if (!senderFriendCode.isNullOrBlank()) {
-                            seatToFriendCode[seatId] = senderFriendCode
+                        val isResumedRoom = !activeResumedMatchId.isNullOrBlank()
+                        // In a resumed room, let MainViewModel verify identity before binding friendCode to a seat
+                        if (!isResumedRoom) {
+                            if (!effectiveFriendCode.isNullOrBlank()) {
+                                seatToFriendCode[seatId] = effectiveFriendCode
+                            }
+                            updateHostSeat(seatId) { seat ->
+                                seat.copy(
+                                    seatName = "${envelope.displayName.ifBlank { "Guest" }}${effectiveFriendCode?.let { " ($it)" } ?: ""}",
+                                    status = PeerSeatStatus.CONNECTED,
+                                    friendCode = effectiveFriendCode ?: seat.friendCode,
+                                    errorMessage = null
+                                )
+                            }
                         }
-                        updateHostSeat(seatId) { seat ->
-                            seat.copy(
-                                seatName = "${envelope.displayName.ifBlank { "Guest" }}${senderFriendCode?.let { " ($it)" } ?: ""}",
-                                status = PeerSeatStatus.CONNECTED,
-                                friendCode = senderFriendCode ?: seat.friendCode,
-                                errorMessage = null
-                            )
-                        }
-                        onHostReceivedGuestRoomUpdate(seatId, envelope)
+                        onHostReceivedGuestRoomUpdate(seatId, effectiveFriendCode, envelope)
                     }
                 }
             }
         }
+    }
+
+    /**
+     * Resolves which non-host seat an incoming Guest packet belongs to, preferring persistent
+     * [senderFriendCode] over socket hints so 3–4P host-swap sessions never collide on seat IDs.
+     */
+    private fun resolveHostGuestSeatId(
+        senderFriendCode: String?,
+        seatHint: String?,
+        envelopeSeatId: String,
+        hostSeatId: String
+    ): String {
+        val normCode = MatchResumeCoordinator.normalizeCode(senderFriendCode)
+        if (normCode.isNotEmpty()) {
+            seatToFriendCode.entries
+                .firstOrNull { MatchResumeCoordinator.normalizeCode(it.value) == normCode && it.key != hostSeatId }
+                ?.key?.let { return it }
+            _hostSeats.value
+                .firstOrNull { MatchResumeCoordinator.normalizeCode(it.friendCode) == normCode && it.seatPlayerId != hostSeatId }
+                ?.seatPlayerId?.let { return it }
+        }
+        val validSeatIds = _hostSeats.value.map { it.seatPlayerId }.toSet()
+        if (!seatHint.isNullOrBlank() && seatHint != hostSeatId && seatHint in validSeatIds) {
+            return seatHint
+        }
+        if (envelopeSeatId.isNotBlank() && envelopeSeatId != hostSeatId && envelopeSeatId in validSeatIds) {
+            return envelopeSeatId
+        }
+        return envelopeSeatId.takeIf { it.isNotBlank() && it != hostSeatId }
+            ?: _hostSeats.value.firstOrNull()?.seatPlayerId
+            ?: "opponent_1"
+    }
+
+    /**
+     * Called by Host after [MatchResumeCoordinator] verifies an incoming Guest's saved seat,
+     * binding the verified friendCode & Connected status to that exact seat.
+     */
+    fun confirmVerifiedResumedGuestSeat(
+        seatPlayerId: String,
+        friendCode: String?,
+        displayName: String
+    ) {
+        if (_role.value != MultiplayerRole.HOST) return
+        val normCode = MatchResumeCoordinator.normalizeCode(friendCode).takeIf { it.isNotEmpty() }
+        if (normCode != null) {
+            seatToFriendCode[seatPlayerId] = normCode
+        }
+        updateHostSeat(seatPlayerId) { seat ->
+            seat.copy(
+                seatName = "$displayName${normCode?.let { " ($it)" } ?: ""}",
+                friendCode = normCode ?: seat.friendCode,
+                status = PeerSeatStatus.CONNECTED,
+                errorMessage = null
+            )
+        }
+        refreshTransportLabel()
     }
 
     private fun sendSignalPacketToFriend(targetFriendCode: String, packet: FriendSignalPacket) {
@@ -2257,6 +2747,7 @@ class WebRtcMultiplayerManager(
                             val senderIp = packet.address?.hostAddress ?: parsed.lanIp
                             val senderCode = FriendsRepository.normalizeFriendCode(parsed.senderCode)
                             _onlineFriends.update { map ->
+                                val prev = map[senderCode]
                                 map + (senderCode to FriendOnlineStatus(
                                     friendCode = senderCode,
                                     displayName = parsed.senderName,
@@ -2264,7 +2755,13 @@ class WebRtcMultiplayerManager(
                                     isSameWifiLan = true,
                                     lanIp = senderIp,
                                     lanTcpPort = parsed.lanPort,
-                                    lastSeenMs = System.currentTimeMillis()
+                                    lastSeenMs = System.currentTimeMillis(),
+                                    hostingResumedMatchId = if (parsed.type == "HELLO") parsed.resumedMatchId else prev?.hostingResumedMatchId,
+                                    hostingRoomId = if (parsed.type == "HELLO") (parsed.roomId ?: prev?.hostingRoomId) else prev?.hostingRoomId,
+                                    hostingSeatPlayerId = if (parsed.type == "HELLO") parsed.hostSeatPlayerId else prev?.hostingSeatPlayerId,
+                                    hostingStateVersion = if (parsed.type == "HELLO") parsed.resumedStateVersion else (prev?.hostingStateVersion ?: 0L),
+                                    hostingTurnNumber = if (parsed.type == "HELLO") parsed.resumedTurnNumber else (prev?.hostingTurnNumber ?: 0),
+                                    hostingLastUpdatedMs = if (parsed.type == "HELLO") parsed.resumedLastUpdatedMs else (prev?.hostingLastUpdatedMs ?: 0L)
                                 ))
                             }
                             handleIncomingSignalPacket(parsed.copy(lanIp = senderIp))
@@ -2278,6 +2775,7 @@ class WebRtcMultiplayerManager(
     private fun sendLanPresenceBroadcast() {
         val myCode = _localFriendCode.value
         if (myCode.isEmpty()) return
+        val isHostingResume = _role.value == MultiplayerRole.HOST && !activeResumedMatchId.isNullOrBlank()
         scope.launch {
             runCatching {
                 val packetObj = FriendSignalPacket(
@@ -2285,8 +2783,14 @@ class WebRtcMultiplayerManager(
                     type = "HELLO",
                     senderCode = myCode,
                     senderName = _localDisplayName.value,
+                    roomId = if (isHostingResume) activeRoomId else null,
                     lanIp = getLocalIpv4Address(),
-                    lanPort = lanServerPort.takeIf { it > 0 }
+                    lanPort = lanServerPort.takeIf { it > 0 },
+                    hostSeatPlayerId = if (isHostingResume) _localSeatPlayerId.value else null,
+                    resumedMatchId = if (isHostingResume) activeResumedMatchId else null,
+                    resumedStateVersion = if (isHostingResume) activeResumedStateVersion else 0L,
+                    resumedTurnNumber = if (isHostingResume) activeResumedTurnNumber else 0,
+                    resumedLastUpdatedMs = if (isHostingResume) activeResumedLastUpdatedMs else 0L
                 )
                 val bytes = signalJson.encodeToString(FriendSignalPacket.serializer(), packetObj)
                     .toByteArray(Charsets.UTF_8)
@@ -2377,33 +2881,33 @@ class WebRtcMultiplayerManager(
                             }
                             if (remoteMode == "HOST") {
                                 connectedHostFriendCode = remoteCode
-                                if (remoteSeat != null && remoteSeat != "player_1") {
+                                if (remoteSeat != null && remoteSeat != connectedHostSeatPlayerId) {
                                     boundSeatId = remoteSeat
                                     lanWriterSeatIds[socketKey] = remoteSeat
                                 }
                             } else if (_role.value == MultiplayerRole.HOST) {
-                                // Match by friendCode first so 3-4P LAN connections never collide on opponent_1!
-                                val resolvedSeat = remoteCode?.let { rc ->
-                                    seatToFriendCode.entries.firstOrNull {
-                                        it.value.equals(rc, ignoreCase = true)
-                                    }?.key ?: _hostSeats.value.firstOrNull {
-                                        it.friendCode.equals(rc, ignoreCase = true)
-                                    }?.seatPlayerId
-                                } ?: remoteSeat?.takeIf { it != "player_1" }
-                                    ?: boundSeatId
-                                    ?: "opponent_1"
+                                val hostSeatId = _localSeatPlayerId.value
+                                // Match by friendCode first so 3-4P host-swap LAN connections never collide!
+                                val resolvedSeat = resolveHostGuestSeatId(
+                                    senderFriendCode = remoteCode,
+                                    seatHint = boundSeatId,
+                                    envelopeSeatId = remoteSeat?.takeIf { it != hostSeatId } ?: "",
+                                    hostSeatId = hostSeatId
+                                )
 
                                 boundSeatId = resolvedSeat
                                 lanWriterSeatIds[socketKey] = resolvedSeat
-                                if (remoteCode != null) {
+                                if (remoteCode != null && activeResumedMatchId == null) {
                                     seatToFriendCode[resolvedSeat] = remoteCode
                                 }
-                                updateHostSeat(resolvedSeat) {
-                                    it.copy(
-                                        status = PeerSeatStatus.CONNECTED,
-                                        friendCode = remoteCode ?: it.friendCode,
-                                        errorMessage = null
-                                    )
+                                if (activeResumedMatchId == null) {
+                                    updateHostSeat(resolvedSeat) {
+                                        it.copy(
+                                            status = PeerSeatStatus.CONNECTED,
+                                            friendCode = remoteCode ?: it.friendCode,
+                                            errorMessage = null
+                                        )
+                                    }
                                 }
                                 refreshTransportLabel()
                                 onHostPeerConnected(resolvedSeat)
@@ -2633,6 +3137,13 @@ class WebRtcMultiplayerManager(
         runCatching { roomWebSocket?.close(1000, "Leaving match") }
         roomWebSocket = null
         activeRoomId = null
+        activeResumedMatchId = null
+        activeResumedStateVersion = 0L
+        activeResumedTurnNumber = 0
+        activeResumedLastUpdatedMs = 0L
+        _waitingToJoinResumedMatchId.value = null
+        connectedHostFriendCode = null
+        connectedHostSeatPlayerId = "player_1"
         _role.value = MultiplayerRole.SOLO
         _localSeatPlayerId.value = "player_1"
         _guestStatus.value = PeerSeatStatus.IDLE

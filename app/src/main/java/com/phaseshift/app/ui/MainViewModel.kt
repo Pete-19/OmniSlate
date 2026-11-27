@@ -8,13 +8,17 @@ import com.phaseshift.app.data.local.ArenaDatabase
 import com.phaseshift.app.data.local.CardDao
 import com.phaseshift.app.data.local.OracleCard
 import com.phaseshift.app.data.network.FriendOnlineStatus
+import com.phaseshift.app.data.network.IncomingGuestSeatResolution
 import com.phaseshift.app.data.network.IncomingMatchInvite
 import com.phaseshift.app.data.network.LobbyRoomState
+import com.phaseshift.app.data.network.LocalSeatResolution
+import com.phaseshift.app.data.network.MatchResumeCoordinator
 import com.phaseshift.app.data.network.MultiplayerRole
 import com.phaseshift.app.data.network.NetworkEnvelope
 import com.phaseshift.app.data.network.PeerSeatState
 import com.phaseshift.app.data.network.PeerSeatStatus
 import com.phaseshift.app.data.network.PublicDeckSummary
+import com.phaseshift.app.data.network.ResumeSeatVerification
 import com.phaseshift.app.data.network.RoomChatMessage
 import com.phaseshift.app.data.network.RoomPhase
 import com.phaseshift.app.data.network.RoomSeatInfo
@@ -30,6 +34,7 @@ import com.phaseshift.app.data.persistence.SavedDeck
 import com.phaseshift.app.data.persistence.SavedFriend
 import com.phaseshift.app.data.persistence.UserDeckBackupManager
 import com.phaseshift.app.data.remote.CardPrintingOption
+import com.phaseshift.app.data.remote.ScryfallBulkDataDto
 import com.phaseshift.app.data.remote.ScryfallOracleSyncer
 import com.phaseshift.app.data.remote.SyncProgress
 import com.phaseshift.app.domain.deck.CardSearchFilter
@@ -44,6 +49,7 @@ import com.phaseshift.app.domain.deck.PlayFormat
 import com.phaseshift.app.game.model.BattlefieldRow
 import com.phaseshift.app.game.model.CardInstance
 import com.phaseshift.app.game.model.GameAction
+import com.phaseshift.app.game.model.GameLogEntry
 import com.phaseshift.app.game.model.GameReducer
 import com.phaseshift.app.game.model.GameZone
 import com.phaseshift.app.game.model.LinkedCardPartDto
@@ -525,6 +531,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val pendingGuestJoinActions = ConcurrentHashMap<String, GameAction.JoinSeat>()
     private val guestRoomDecks = ConcurrentHashMap<String, List<CardInstance>>()
     private val guestRoomSeatMeta = ConcurrentHashMap<String, RoomSeatInfo>()
+    private val resumeSeatVerifications = ConcurrentHashMap<String, ResumeSeatVerification>()
+    private val resumeSeatReportedMeta = ConcurrentHashMap<String, Triple<Long?, Int?, Long?>>()
+    private var resumeConflictMessage: String? = null
+    private var activeResumeTargetMatchId: String? = null
+    private var sentResumeHandshakeForRoomId: String? = null
+
+    private val _pendingResumeSeatSelectionMatch = MutableStateFlow<MatchState?>(null)
+    val pendingResumeSeatSelectionMatch: StateFlow<MatchState?> = _pendingResumeSeatSelectionMatch.asStateFlow()
 
     // Low-latency sync bookkeeping:
     // - Guest tracks in-flight local actions to prevent optimistic rubber-banding on rapid taps
@@ -543,6 +557,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _lobbyRoomState = MutableStateFlow<LobbyRoomState?>(null)
     val lobbyRoomState: StateFlow<LobbyRoomState?> = _lobbyRoomState.asStateFlow()
+
+    private val _soloChatMessages = MutableStateFlow<List<RoomChatMessage>>(emptyList())
+    val matchChatMessages: StateFlow<List<RoomChatMessage>> = combine(
+        _lobbyRoomState,
+        _soloChatMessages
+    ) { room, soloMsgs ->
+        room?.chatLog ?: soloMsgs
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     private val _isLocalGuestReady = MutableStateFlow(false)
     val isLocalGuestReady: StateFlow<Boolean> = _isLocalGuestReady.asStateFlow()
@@ -626,8 +648,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         onHostReceivedActionRequest = { senderPlayerId, action, clientActionId ->
             handleIncomingGuestActionOnHost(senderPlayerId, action, clientActionId)
         },
-        onHostReceivedGuestRoomUpdate = { senderPlayerId, update ->
-            handleIncomingGuestRoomUpdateOnHost(senderPlayerId, update)
+        onHostReceivedUndoRequest = { senderPlayerId ->
+            viewModelScope.launch {
+                performHostUndo(requestedByPlayerId = senderPlayerId)
+            }
+        },
+        onHostReceivedGuestRoomUpdate = { senderPlayerId, senderFriendCode, update ->
+            handleIncomingGuestRoomUpdateOnHost(senderPlayerId, senderFriendCode, update)
         },
         onHostPeerConnected = { seatId ->
             viewModelScope.launch {
@@ -635,11 +662,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val active = _activeMatchState.value
                 if (multiplayerManager.role.value == MultiplayerRole.HOST) {
                     if (active != null && _lobbyRoomState.value?.phase == RoomPhase.IN_MATCH) {
-                        val target = seatId.takeIf { it != LOCAL_PLAYER_ID }
+                        val target = seatId.takeIf { it != localSeatPlayerId.value }
                         multiplayerManager.broadcastStateSnapshot(
                             matchState = active,
                             lastAckedClientActionIds = hostLastAckedClientActionIds.toMap(),
-                            targetSeatIdOnly = target
+                            targetSeatIdOnly = target,
+                            undoDepth = currentUndoDepth()
                         )
                     } else {
                         rebuildAndBroadcastHostRoomState()
@@ -650,9 +678,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
         },
-        onGuestReceivedStateSnapshot = { snapshot, lastAckedClientActionIds ->
+        onGuestReceivedStateSnapshot = { snapshot, lastAckedClientActionIds, undoDepth, clearPendingActions ->
             viewModelScope.launch {
                 clearUndoHistory()
+                _canUndo.value = undoDepth > 0
                 val matchChanged = lastSyncedMatchIdForClock != snapshot.matchId
                 lastSyncedMatchIdForClock = snapshot.matchId
                 val resolvedElapsed = if (matchChanged) {
@@ -665,14 +694,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
                 val authoritative = snapshot.copy(elapsedMatchSeconds = resolvedElapsed)
                 guestAuthoritativeState = authoritative
-                if (matchChanged) {
+                if (matchChanged || clearPendingActions) {
                     pendingGuestActions.clear()
                 } else {
                     val myAcked = lastAckedClientActionIds[localSeatPlayerId.value]
                     pruneAcknowledgedGuestActions(myAcked)
                 }
                 _activeMatchState.value = applyPendingGuestActions(authoritative)
+                _isResumingMultiplayerMatch.value = false
+                activeResumeTargetMatchId = null
                 _lobbyRoomState.update { it?.copy(phase = RoomPhase.IN_MATCH) }
+                // Every player in a 2–4P pod saves an authoritative local copy so ANY player can host a future resume!
+                scheduleDebouncedSaveMatch(authoritative, immediate = true)
                 if (_currentDestination.value != AppDestination.TABLETOP) {
                     _currentDestination.value = AppDestination.TABLETOP
                 }
@@ -695,10 +728,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     applied.action
                 )
                 guestAuthoritativeState = nextAuth
+                _canUndo.value = applied.undoDepth > 0
                 if (applied.actorPlayerId == localSeatPlayerId.value && applied.clientActionId != null) {
                     pruneAcknowledgedGuestActions(applied.clientActionId)
                 }
                 _activeMatchState.value = applyPendingGuestActions(nextAuth)
+                val flushNow = applied.action is GameAction.ConcedePlayer ||
+                    (applied.action is GameAction.AdvancePhase && applied.action.passTurn)
+                scheduleDebouncedSaveMatch(nextAuth, immediate = flushNow)
             }
         },
         onGuestReceivedRoomSnapshot = { roomSnapshot, returnToRoomScreen, roomClosed ->
@@ -730,10 +767,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 if (newestPeerMessage != null) {
                     triggerIncomingRoomMessagePopup(newestPeerMessage)
                 }
+                val resumedId = roomSnapshot.resumedMatchId
+                if (!resumedId.isNullOrBlank() && roomSnapshot.phase != RoomPhase.IN_MATCH) {
+                    _isResumingMultiplayerMatch.value = true
+                    activeResumeTargetMatchId = resumedId
+                    _isLocalGuestReady.value = true
+                }
                 _lobbyRoomState.value = roomSnapshot
                 _lobbyStartingLife.value = roomSnapshot.startingLife
+                if (!resumedId.isNullOrBlank() && sentResumeHandshakeForRoomId != roomSnapshot.roomId) {
+                    sentResumeHandshakeForRoomId = roomSnapshot.roomId
+                    sendLocalGuestDeckAndRoomStatusToHost(updateDeck = false)
+                }
                 if (returnToRoomScreen) {
                     _isLocalGuestReady.value = false
+                    _isResumingMultiplayerMatch.value = false
+                    activeResumeTargetMatchId = null
+                    sentResumeHandshakeForRoomId = null
                     pendingGuestActions.clear()
                     guestAuthoritativeState = null
                     updateLocalTabletopPresence(false)
@@ -747,6 +797,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         },
         onGuestConnectedToHost = { assignedSeatPlayerId ->
             viewModelScope.launch {
+                val isResumingRoom = _isResumingMultiplayerMatch.value ||
+                    !activeResumeTargetMatchId.isNullOrBlank() ||
+                    !_lobbyRoomState.value?.resumedMatchId.isNullOrBlank()
+                if (isResumingRoom) {
+                    _isLocalGuestReady.value = true
+                    sendLocalGuestDeckAndRoomStatusToHost(updateDeck = false)
+                    if (_currentDestination.value == AppDestination.MULTIPLAYER_LOBBY) {
+                        _currentDestination.value = AppDestination.GAME_ROOM
+                    }
+                    return@launch
+                }
                 sendLocalGuestDeckAndRoomStatusToHost(updateDeck = true)
                 val active = _activeMatchState.value
                 if (active != null && _lobbyRoomState.value?.phase == RoomPhase.IN_MATCH) {
@@ -775,12 +836,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
             }
+        },
+        onAutoYieldedResumeHostToPeer = { invite ->
+            viewModelScope.launch {
+                acceptIncomingInvite(invite)
+            }
+        },
+        onHostResumeJoinRequested = { friendCode, displayName, matchId ->
+            handleHostResumeJoinRequest(friendCode, displayName, matchId)
         }
     )
 
     val localFriendCode: StateFlow<String> = multiplayerManager.localFriendCode
     val onlineFriends: StateFlow<Map<String, FriendOnlineStatus>> = multiplayerManager.onlineFriends
     val incomingInvite: StateFlow<IncomingMatchInvite?> = multiplayerManager.incomingInvite
+    val waitingToJoinResumedMatchId: StateFlow<String?> = multiplayerManager.waitingToJoinResumedMatchId
 
     val multiplayerRole: StateFlow<MultiplayerRole> = multiplayerManager.role
     val localSeatPlayerId: StateFlow<String> = multiplayerManager.localSeatPlayerId
@@ -798,8 +868,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun updateLocalTabletopPresence(isPresent: Boolean) {
         if (!isPresent) {
-            val active = _activeMatchState.value
-            if (active != null && multiplayerRole.value != MultiplayerRole.GUEST) {
+            val active = if (multiplayerRole.value == MultiplayerRole.GUEST) {
+                guestAuthoritativeState ?: _activeMatchState.value
+            } else {
+                _activeMatchState.value
+            }
+            if (active != null) {
                 scheduleDebouncedSaveMatch(active, immediate = true)
             }
         }
@@ -933,11 +1007,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _canUndo = MutableStateFlow(false)
     val canUndo: StateFlow<Boolean> = _canUndo.asStateFlow()
 
+    private fun currentUndoDepth(): Int = synchronized(undoHistory) { undoHistory.size }
+
     private fun pushUndoSnapshot(snapshot: MatchState) {
         synchronized(undoHistory) {
-            if (undoHistory.size >= 35) {
-                undoHistory.removeFirst()
-            }
             undoHistory.addLast(snapshot)
             _canUndo.value = undoHistory.isNotEmpty()
         }
@@ -982,11 +1055,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val oracleInitialTab: StateFlow<Int> = _oracleInitialTab.asStateFlow()
 
     private var syncJob: Job? = null
+    private var oracleUpdateCheckJob: Job? = null
+    private var lastOracleUpdateCheckMs: Long = 0L
 
     init {
         refreshSavedMatches()
         restoreLastUsedDeckOnStartup()
         initializeFriendsSystem()
+        checkOracleDatabaseUpToDateOnAppOpen()
         viewModelScope.launch {
             _searchQuery
                 .debounce(150L)
@@ -1146,12 +1222,63 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /**
+     * Checks Scryfall's Oracle bulk metadata whenever the app opens and automatically starts a
+     * background sync if the local database is empty or older than the latest bulk catalog.
+     * Fails silently if offline so users can continue using their cached database uninterrupted.
+     */
+    fun checkOracleDatabaseUpToDateOnAppOpen(force: Boolean = false) {
+        if (syncJob?.isActive == true || oracleUpdateCheckJob?.isActive == true) return
+        oracleUpdateCheckJob = viewModelScope.launch {
+            val localCount = withContext(Dispatchers.IO) { cardDao.getCardCount() }
+            val now = System.currentTimeMillis()
+            if (!force && localCount > 0 && (now - lastOracleUpdateCheckMs) < ORACLE_CHECK_COOLDOWN_MS) {
+                return@launch
+            }
+            // Don't saturate bandwidth mid-match if the local database is already populated
+            if (!force && localCount > 0 && _currentDestination.value == AppDestination.TABLETOP) {
+                return@launch
+            }
+
+            val remoteMetadata = runCatching { oracleSyncer.fetchBulkMetadata() }.getOrNull()
+                ?: return@launch
+            lastOracleUpdateCheckMs = System.currentTimeMillis()
+
+            val lastUpdatedAt = appPrefs.getString(PREF_ORACLE_LAST_UPDATED_AT, null)
+            val lastDownloadUri = appPrefs.getString(PREF_ORACLE_LAST_DOWNLOAD_URI, null)
+            val upToDate = ScryfallOracleSyncer.isLocalDatabaseUpToDate(
+                localCardCount = localCount,
+                lastSyncedUpdatedAt = lastUpdatedAt,
+                lastSyncedDownloadUri = lastDownloadUri,
+                remoteMetadata = remoteMetadata
+            )
+            if (!upToDate) {
+                startOracleSyncInternal(prefetchedMetadata = remoteMetadata)
+            }
+        }
+    }
+
     fun startOracleSync() {
+        startOracleSyncInternal(prefetchedMetadata = null)
+    }
+
+    private fun startOracleSyncInternal(prefetchedMetadata: ScryfallBulkDataDto? = null) {
         if (syncJob?.isActive == true) return
         syncJob = viewModelScope.launch {
-            oracleSyncer.syncOracleCards().collect { progress ->
+            oracleSyncer.syncOracleCards(prefetchedMetadata = prefetchedMetadata).collect { progress ->
                 _syncProgress.value = progress
                 if (progress is SyncProgress.Completed) {
+                    appPrefs.edit()
+                        .apply {
+                            if (!progress.updatedAt.isNullOrBlank()) {
+                                putString(PREF_ORACLE_LAST_UPDATED_AT, progress.updatedAt)
+                            }
+                            if (!progress.downloadUri.isNullOrBlank()) {
+                                putString(PREF_ORACLE_LAST_DOWNLOAD_URI, progress.downloadUri)
+                            }
+                        }
+                        .apply()
+                    lastOracleUpdateCheckMs = System.currentTimeMillis()
                     parseDeckInput()
                     refreshSavedDecks()
                     if (_searchQuery.value.isNotBlank()) {
@@ -2264,8 +2391,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun acceptIncomingInvite(invite: IncomingMatchInvite) {
         pendingGuestJoinActions.clear()
-        _isResumingMultiplayerMatch.value = false
-        _isLocalGuestReady.value = false
+        guestRoomDecks.clear()
+        guestRoomSeatMeta.clear()
+        resumeSeatVerifications.clear()
+        resumeSeatReportedMeta.clear()
+        resumeConflictMessage = null
+        seatsWithRealDeck.clear()
+        sentResumeHandshakeForRoomId = null
+        val isResumingInvite = !invite.resumedMatchId.isNullOrBlank()
+        _isResumingMultiplayerMatch.value = isResumingInvite
+        activeResumeTargetMatchId = invite.resumedMatchId
+        _isLocalGuestReady.value = isResumingInvite
+        if (isResumingInvite) {
+            // Clear any local host preview state so we wait cleanly for the authoritative Host snapshot
+            _activeMatchState.value = null
+            _lobbyRoomState.value = LobbyRoomState(
+                roomId = invite.roomId,
+                phase = RoomPhase.PRE_MATCH,
+                hostSeatPlayerId = invite.hostSeatPlayerId,
+                resumedMatchId = invite.resumedMatchId,
+                resumedStateVersion = invite.resumedStateVersion,
+                resumedTurnNumber = invite.resumedTurnNumber,
+                resumedLastUpdatedTimestamp = invite.resumedLastUpdatedMs
+            )
+        }
         if (_currentDestination.value != AppDestination.TABLETOP) {
             _currentDestination.value = AppDestination.GAME_ROOM
         }
@@ -2329,6 +2478,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun toggleRoomAllowUndo() {
+        if (multiplayerRole.value == MultiplayerRole.HOST) {
+            _lobbyRoomState.update { current ->
+                current?.copy(
+                    allowUndo = !current.allowUndo,
+                    updatedTimestamp = System.currentTimeMillis()
+                )
+            }
+            viewModelScope.launch { rebuildAndBroadcastHostRoomState() }
+        }
+    }
+
+    fun toggleRoomAllowUndoDuringOtherTurns() {
+        if (multiplayerRole.value == MultiplayerRole.HOST) {
+            _lobbyRoomState.update { current ->
+                current?.copy(
+                    allowUndoDuringOtherTurns = !current.allowUndoDuringOtherTurns,
+                    updatedTimestamp = System.currentTimeMillis()
+                )
+            }
+            viewModelScope.launch { rebuildAndBroadcastHostRoomState() }
+        }
+    }
+
     fun toggleLocalGuestReady() {
         if (multiplayerRole.value != MultiplayerRole.GUEST) return
         val nextReady = !_isLocalGuestReady.value
@@ -2348,7 +2521,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     senderName = sender,
                     text = "🎲 Rolled d20 → $roll",
                     isSystemEvent = true,
-                    senderSeatId = LOCAL_PLAYER_ID
+                    senderSeatId = localSeatPlayerId.value
                 )
                 viewModelScope.launch { rebuildAndBroadcastHostRoomState() }
             }
@@ -2374,7 +2547,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     senderName = sender,
                     text = trimmed,
                     isSystemEvent = false,
-                    senderSeatId = LOCAL_PLAYER_ID
+                    senderSeatId = localSeatPlayerId.value
                 )
                 viewModelScope.launch { rebuildAndBroadcastHostRoomState() }
             }
@@ -2386,7 +2559,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
             }
-            MultiplayerRole.SOLO -> Unit
+            MultiplayerRole.SOLO -> {
+                val sender = _activeMatchState.value?.playerById(localSeatPlayerId.value)?.name
+                    ?: _localPlayerDisplayName.value.trim().ifEmpty { "You" }
+                val entry = RoomChatMessage(
+                    id = UUID.randomUUID().toString(),
+                    senderName = sender,
+                    text = trimmed,
+                    isSystemEvent = false,
+                    senderSeatId = localSeatPlayerId.value,
+                    matchElapsedSeconds = _matchElapsedSeconds.value
+                )
+                _soloChatMessages.update { (it + entry).takeLast(60) }
+            }
         }
     }
 
@@ -2394,24 +2579,36 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         senderName: String,
         text: String,
         isSystemEvent: Boolean,
-        senderSeatId: String? = null
+        senderSeatId: String? = null,
+        matchElapsedSeconds: Long? = if (
+            _lobbyRoomState.value?.phase == RoomPhase.IN_MATCH ||
+            _currentDestination.value == AppDestination.TABLETOP
+        ) {
+            _matchElapsedSeconds.value
+        } else {
+            null
+        }
     ) {
         val entry = RoomChatMessage(
             id = UUID.randomUUID().toString(),
             senderName = senderName,
             text = text,
             isSystemEvent = isSystemEvent,
-            senderSeatId = senderSeatId
+            senderSeatId = senderSeatId,
+            matchElapsedSeconds = matchElapsedSeconds
         )
         seenRoomMessageIds.add(entry.id)
         if (senderSeatId != null &&
-            senderSeatId != LOCAL_PLAYER_ID &&
+            senderSeatId != localSeatPlayerId.value &&
             !senderName.equals("Room", ignoreCase = true)
         ) {
             triggerIncomingRoomMessagePopup(entry)
         }
         _lobbyRoomState.update { current ->
-            val base = current ?: LobbyRoomState(roomId = "room_${localFriendCode.value.ifEmpty { "host" }}")
+            val base = current ?: LobbyRoomState(
+                roomId = "room_${localFriendCode.value.ifEmpty { "host" }}",
+                hostSeatPlayerId = localSeatPlayerId.value
+            )
             base.copy(
                 chatLog = (base.chatLog + entry).takeLast(40),
                 updatedTimestamp = System.currentTimeMillis()
@@ -2429,6 +2626,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         pendingGuestJoinActions.clear()
         guestRoomDecks.clear()
         guestRoomSeatMeta.clear()
+        resumeSeatVerifications.clear()
+        resumeSeatReportedMeta.clear()
+        resumeConflictMessage = null
+        activeResumeTargetMatchId = null
+        sentResumeHandshakeForRoomId = null
         seatsWithRealDeck.clear()
         seenRoomMessageIds.clear()
         pendingGuestActions.clear()
@@ -2440,14 +2642,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _isResumingMultiplayerMatch.value = false
         _lobbyStartingLife.value = startingLife
         _activeMatchState.value = null
-        multiplayerManager.startHostSession()
+        multiplayerManager.startHostSession(hostSeatPlayerId = LOCAL_PLAYER_ID)
         multiplayerManager.pingSavedFriends(_savedFriends.value)
         _lobbyRoomState.value = LobbyRoomState(
             roomId = multiplayerManager.currentRoomId() ?: "room_${localFriendCode.value.ifEmpty { "host" }}",
             phase = RoomPhase.PRE_MATCH,
             startingLife = startingLife,
             startingHandSize = 7,
-            startingPlayerRule = StartingPlayerRule.RANDOM
+            startingPlayerRule = StartingPlayerRule.RANDOM,
+            hostSeatPlayerId = LOCAL_PLAYER_ID
         )
         viewModelScope.launch {
             refreshLocalDeckSummaryAndSyncRoom(deckChanged = false)
@@ -2470,10 +2673,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun removeOrKickRoomGuestSeat(seatPlayerId: String) {
-        if (multiplayerRole.value == MultiplayerRole.GUEST || seatPlayerId == LOCAL_PLAYER_ID) return
+        if (multiplayerRole.value == MultiplayerRole.GUEST || seatPlayerId == localSeatPlayerId.value) return
         val kickedName = guestRoomSeatMeta[seatPlayerId]?.displayName
         guestRoomDecks.remove(seatPlayerId)
         guestRoomSeatMeta.remove(seatPlayerId)
+        resumeSeatVerifications.remove(seatPlayerId)
+        resumeSeatReportedMeta.remove(seatPlayerId)
         pendingGuestJoinActions.remove(seatPlayerId)
         seatsWithRealDeck.remove(seatPlayerId)
         if (hostSeats.value.size > 1) {
@@ -2494,7 +2699,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun moveRoomSeatOrder(seatPlayerId: String, delta: Int) {
-        if (multiplayerRole.value == MultiplayerRole.GUEST || seatPlayerId == LOCAL_PLAYER_ID) return
+        if (multiplayerRole.value == MultiplayerRole.GUEST || seatPlayerId == localSeatPlayerId.value) return
         val currentIds = hostSeats.value.map { it.seatPlayerId }.toMutableList()
         val idx = currentIds.indexOf(seatPlayerId)
         if (idx < 0) return
@@ -2530,7 +2735,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _activeMatchState.value = updated
         multiplayerManager.broadcastAppliedAction(
             matchId = updated.matchId,
-            actorPlayerId = LOCAL_PLAYER_ID,
+            actorPlayerId = localSeatPlayerId.value,
             action = action,
             elapsedMatchSeconds = updated.elapsedMatchSeconds
         )
@@ -2585,7 +2790,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     id = UUID.randomUUID().toString(),
                     senderName = "Room",
                     text = "🏆 Game $nextGamesPlayed complete — $wName won! Ready up or swap decks for the next game.",
-                    isSystemEvent = true
+                    isSystemEvent = true,
+                    matchElapsedSeconds = _matchElapsedSeconds.value
                 )
             }
 
@@ -2625,6 +2831,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         pendingGuestJoinActions.clear()
         guestRoomDecks.clear()
         guestRoomSeatMeta.clear()
+        resumeSeatVerifications.clear()
+        resumeSeatReportedMeta.clear()
+        resumeConflictMessage = null
+        activeResumeTargetMatchId = null
+        sentResumeHandshakeForRoomId = null
         seatsWithRealDeck.clear()
         seenRoomMessageIds.clear()
         dismissIncomingRoomMessagePopup()
@@ -2650,7 +2861,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 NetworkEnvelope.GuestRoomUpdate(
                     senderPlayerId = localSeatPlayerId.value,
                     displayName = _localPlayerDisplayName.value.trim().ifEmpty { "Guest" },
-                    leaveRoom = true
+                    leaveRoom = true,
+                    senderFriendCode = localFriendCode.value.takeIf { it.isNotEmpty() }
                 )
             )
         } else if (currentRole == MultiplayerRole.HOST && currentRoom != null) {
@@ -2692,51 +2904,243 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun openSavedMatchInHostLobby(matchId: String) {
+    /**
+     * Opens a saved P2P match as the Host (supports flexible 2–4P host-swap!).
+     * Resolves this device's persistent seat via `friendCode` (never blindly assuming `players[0]`),
+     * preserves original clockwise turn order, and automatically invites the other saved players.
+     */
+    fun openSavedMatchInHostLobby(
+        matchId: String,
+        explicitSeatPlayerId: String? = null
+    ) {
         viewModelScope.launch {
             val loaded = persistenceRepository.loadMatch(matchId) ?: return@launch
-            pendingGuestJoinActions.clear()
-            seatsWithRealDeck.clear()
-            roomEverHadConnectedGuests = false
-            lastSyncedMatchIdForClock = loaded.matchId
-            _matchElapsedSeconds.value = loaded.elapsedMatchSeconds
-            multiplayerManager.updateLocalMatchElapsedSeconds(loaded.elapsedMatchSeconds)
-            _activeMatchState.value = loaded
-            _isResumingMultiplayerMatch.value = true
-            val hostPlayer = loaded.players.firstOrNull()
-            if (hostPlayer != null) {
-                _localPlayerDisplayName.value = hostPlayer.name
+            val resolvedHostSeatId = if (!explicitSeatPlayerId.isNullOrBlank() &&
+                loaded.playerById(explicitSeatPlayerId) != null
+            ) {
+                explicitSeatPlayerId
+            } else {
+                when (
+                    val res = MatchResumeCoordinator.resolveLocalSeatForSavedMatch(
+                        matchState = loaded,
+                        localFriendCode = localFriendCode.value,
+                        localDisplayName = _localPlayerDisplayName.value
+                    )
+                ) {
+                    is LocalSeatResolution.Resolved -> res.seat.playerId
+                    is LocalSeatResolution.Ambiguous -> {
+                        _pendingResumeSeatSelectionMatch.value = loaded
+                        return@launch
+                    }
+                }
             }
-            val guestSeats = loaded.players.drop(1).map { it.playerId to "${it.name} (${it.playerId})" }
-            multiplayerManager.startHostSession(existingSeats = guestSeats)
+
+            _pendingResumeSeatSelectionMatch.value = null
+            val plan = MatchResumeCoordinator.buildResumedHostSeatPlan(
+                matchState = loaded,
+                hostSeatPlayerId = resolvedHostSeatId,
+                localFriendCode = localFriendCode.value,
+                localDisplayName = _localPlayerDisplayName.value.trim().takeIf { it.isNotEmpty() }
+            ) ?: return@launch
+
+            pendingGuestJoinActions.clear()
+            guestRoomDecks.clear()
+            guestRoomSeatMeta.clear()
+            resumeSeatVerifications.clear()
+            resumeSeatReportedMeta.clear()
+            resumeConflictMessage = null
+            activeResumeTargetMatchId = loaded.matchId
+            sentResumeHandshakeForRoomId = null
+            seatsWithRealDeck.clear()
+            seenRoomMessageIds.clear()
+            hostHighRollResult = null
+            roomEverHadConnectedGuests = false
+
+            lastSyncedMatchIdForClock = plan.updatedMatchState.matchId
+            _matchElapsedSeconds.value = plan.updatedMatchState.elapsedMatchSeconds
+            multiplayerManager.updateLocalMatchElapsedSeconds(plan.updatedMatchState.elapsedMatchSeconds)
+            _activeMatchState.value = plan.updatedMatchState
+            _isResumingMultiplayerMatch.value = true
+
+            val guestPeerSeats = plan.guestSeats.map { seat ->
+                val cleanCode = seat.friendCode?.let { FriendsRepository.normalizeFriendCode(it) }
+                    ?.takeIf { it.isNotEmpty() }
+                PeerSeatState(
+                    seatPlayerId = seat.playerId,
+                    seatName = if (cleanCode != null) "${seat.name} ($cleanCode)" else seat.name,
+                    friendCode = cleanCode
+                )
+            }
+
+            multiplayerManager.startHostSession(
+                existingSeats = guestPeerSeats,
+                explicitRoomId = "room_${plan.updatedMatchState.matchId}",
+                hostSeatPlayerId = plan.hostSeat.playerId,
+                resumedMatchId = plan.updatedMatchState.matchId,
+                resumedStateVersion = plan.updatedMatchState.stateVersion,
+                resumedTurnNumber = plan.updatedMatchState.turnNumber,
+                resumedLastUpdatedMs = plan.updatedMatchState.lastUpdatedTimestamp
+            )
             multiplayerManager.pingSavedFriends(_savedFriends.value)
+
             _lobbyRoomState.value = LobbyRoomState(
-                roomId = "room_${loaded.matchId}",
+                roomId = "room_${plan.updatedMatchState.matchId}",
                 phase = RoomPhase.PRE_MATCH,
-                startingLife = hostPlayer?.life ?: 40,
+                startingLife = plan.hostSeat.life,
                 startingHandSize = 7,
                 startingPlayerRule = StartingPlayerRule.SEAT,
-                designatedFirstPlayerId = loaded.activePlayerId
+                designatedFirstPlayerId = plan.updatedMatchState.activePlayerId,
+                hostSeatPlayerId = plan.hostSeat.playerId,
+                resumedMatchId = plan.updatedMatchState.matchId,
+                resumedStateVersion = plan.updatedMatchState.stateVersion,
+                resumedTurnNumber = plan.updatedMatchState.turnNumber,
+                resumedLastUpdatedTimestamp = plan.updatedMatchState.lastUpdatedTimestamp
             )
             rebuildAndBroadcastHostRoomState()
             _currentDestination.value = AppDestination.GAME_ROOM
+
+            // Proactively send resume invites to all other players in the saved pod whose friendCode is known!
+            for (guestSeat in plan.guestSeats) {
+                val code = guestSeat.friendCode?.let { FriendsRepository.normalizeFriendCode(it) }
+                    ?.takeIf { it.isNotEmpty() } ?: continue
+                multiplayerManager.inviteAndConnectFriend(
+                    friendCode = code,
+                    friendName = guestSeat.name,
+                    matchId = plan.updatedMatchState.matchId,
+                    preferredSeatPlayerId = guestSeat.playerId
+                )
+            }
         }
     }
 
-    fun generateHostOfferForSeat(seatPlayerId: String) {
-        val currentMatchId = _activeMatchState.value?.matchId
-        multiplayerManager.generateHostOfferForSeat(
-            seatPlayerId = seatPlayerId,
-            matchId = currentMatchId
+    fun confirmPendingResumeSeatSelection(seatPlayerId: String) {
+        val pending = _pendingResumeSeatSelectionMatch.value ?: return
+        _pendingResumeSeatSelectionMatch.value = null
+        openSavedMatchInHostLobby(matchId = pending.matchId, explicitSeatPlayerId = seatPlayerId)
+    }
+
+    fun dismissPendingResumeSeatSelection() {
+        _pendingResumeSeatSelectionMatch.value = null
+    }
+
+    /**
+     * Enters Client "Join Resume" mode for a saved P2P match without forcing this device to Host.
+     * If a peer is already hosting or an invite is waiting for [matchId], joins immediately;
+     * otherwise broadcasts a resume join request to the pod and waits cleanly.
+     */
+    fun joinSavedMatchAsClient(
+        matchId: String,
+        preferredHostFriendCode: String? = null
+    ) {
+        viewModelScope.launch {
+            val pendingInvite = incomingInvite.value
+            if (pendingInvite != null && pendingInvite.resumedMatchId == matchId) {
+                acceptIncomingInvite(pendingInvite)
+                return@launch
+            }
+
+            val loaded = persistenceRepository.loadMatch(matchId)
+            activeResumeTargetMatchId = matchId
+            _isResumingMultiplayerMatch.value = true
+
+            val myCode = localFriendCode.value
+            val peerCodes = buildSet {
+                if (!preferredHostFriendCode.isNullOrBlank()) {
+                    add(FriendsRepository.normalizeFriendCode(preferredHostFriendCode))
+                }
+                loaded?.players?.forEach { p ->
+                    val c = p.friendCode?.let { FriendsRepository.normalizeFriendCode(it) }.orEmpty()
+                    if (c.isNotEmpty() && !c.equals(myCode, ignoreCase = true)) {
+                        add(c)
+                    }
+                }
+                // Fallback for legacy pre-fix saves without friendCodes on PlayerState: ping confirmed friends
+                if (isEmpty()) {
+                    _savedFriends.value
+                        .filter { it.status == FriendRelationStatus.CONFIRMED }
+                        .forEach { add(it.friendCode) }
+                }
+            }
+
+            multiplayerManager.startWaitingToJoinResumedMatch(
+                matchId = matchId,
+                peerFriendCodes = peerCodes,
+                localStateVersion = loaded?.stateVersion ?: 0L,
+                localTurnNumber = loaded?.turnNumber ?: 0,
+                localLastUpdatedMs = loaded?.lastUpdatedTimestamp ?: 0L
+            )
+            multiplayerManager.pingSavedFriends(_savedFriends.value)
+        }
+    }
+
+    fun cancelWaitingToJoinResumedMatch() {
+        multiplayerManager.cancelWaitingToJoinResumedMatch()
+        if (multiplayerRole.value == MultiplayerRole.SOLO) {
+            activeResumeTargetMatchId = null
+            _isResumingMultiplayerMatch.value = false
+        }
+    }
+
+    fun reinviteResumedMatchSeat(seatPlayerId: String) {
+        if (multiplayerRole.value != MultiplayerRole.HOST) return
+        val match = _activeMatchState.value ?: return
+        val seat = match.playerById(seatPlayerId) ?: return
+        val code = seat.friendCode
+            ?: hostSeats.value.firstOrNull { it.seatPlayerId == seatPlayerId }?.friendCode
+            ?: return
+        multiplayerManager.inviteAndConnectFriend(
+            friendCode = code,
+            friendName = seat.name,
+            matchId = match.matchId,
+            preferredSeatPlayerId = seatPlayerId
         )
     }
 
-    fun acceptGuestAnswerForSeat(seatPlayerId: String, rawAnswerCode: String) {
-        multiplayerManager.acceptGuestAnswerForSeat(seatPlayerId, rawAnswerCode)
-    }
+    private fun handleHostResumeJoinRequest(
+        friendCode: String,
+        displayName: String,
+        matchId: String
+    ) {
+        viewModelScope.launch {
+            if (multiplayerRole.value != MultiplayerRole.HOST || !_isResumingMultiplayerMatch.value) return@launch
+            val match = _activeMatchState.value ?: return@launch
+            if (match.matchId != matchId) return@launch
 
-    fun acceptHostOfferAndGenerateAnswer(rawOfferCode: String) {
-        multiplayerManager.acceptHostOfferAndGenerateAnswer(rawOfferCode)
+            val hostSeatId = localSeatPlayerId.value
+            val assignedBySeat = hostSeats.value
+                .filter { !it.friendCode.isNullOrBlank() }
+                .associate { it.seatPlayerId to it.friendCode!! }
+
+            when (
+                val res = MatchResumeCoordinator.resolveIncomingGuestSeat(
+                    matchState = match,
+                    hostSeatPlayerId = hostSeatId,
+                    hostFriendCode = localFriendCode.value,
+                    guestFriendCode = friendCode,
+                    guestDisplayName = displayName,
+                    claimedSeatId = null,
+                    assignedFriendCodesBySeat = assignedBySeat
+                )
+            ) {
+                is IncomingGuestSeatResolution.Assigned -> {
+                    multiplayerManager.inviteAndConnectFriend(
+                        friendCode = friendCode,
+                        friendName = displayName.ifBlank { res.seat.name },
+                        matchId = match.matchId,
+                        preferredSeatPlayerId = res.seat.playerId
+                    )
+                }
+                is IncomingGuestSeatResolution.Rejected -> {
+                    resumeConflictMessage = res.reason
+                    appendRoomChatOnHost(
+                        senderName = "Room",
+                        text = "⛔ ${res.reason}",
+                        isSystemEvent = true
+                    )
+                    rebuildAndBroadcastHostRoomState()
+                }
+            }
+        }
     }
 
     fun disconnectMultiplayerAndReturnHome() {
@@ -2878,8 +3282,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     ) {
         if (multiplayerRole.value != MultiplayerRole.GUEST) return
         val seatId = localSeatPlayerId.value
-        val cards = if (updateDeck) buildLocalSessionCardPool(seatId) else emptyList()
-        val summary = if (updateDeck && cards.isNotEmpty()) {
+        val resumedMatchId = _lobbyRoomState.value?.resumedMatchId ?: activeResumeTargetMatchId
+        val isResumingRoom = !resumedMatchId.isNullOrBlank() || _isResumingMultiplayerMatch.value
+
+        val localSavedResumeCopy = if (isResumingRoom && !resumedMatchId.isNullOrBlank()) {
+            persistenceRepository.loadMatch(resumedMatchId)
+        } else {
+            null
+        }
+
+        val effectiveUpdateDeck = updateDeck && !isResumingRoom
+        val cards = if (effectiveUpdateDeck) buildLocalSessionCardPool(seatId) else emptyList()
+        val summary = if (effectiveUpdateDeck && cards.isNotEmpty()) {
             val formatLbl = if (_selectedCommanderName.value != null ||
                 cards.any { it.zone == GameZone.COMMAND }
             ) {
@@ -2892,33 +3306,47 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 formatLabel = formatLbl,
                 cards = cards
             ).also { _localPublicDeckSummary.value = it }
-        } else {
+        } else if (!isResumingRoom) {
             _localPublicDeckSummary.value
+        } else {
+            null
         }
 
         multiplayerManager.sendGuestRoomUpdateToHost(
             NetworkEnvelope.GuestRoomUpdate(
                 senderPlayerId = seatId,
                 displayName = _localPlayerDisplayName.value.trim().ifEmpty { "Guest" },
-                isReady = _isLocalGuestReady.value,
+                isReady = if (isResumingRoom) true else _isLocalGuestReady.value,
                 deckSummary = summary,
                 deckCards = cards,
-                updateDeck = updateDeck,
+                updateDeck = effectiveUpdateDeck,
                 rollResult = rollResult,
-                chatMessage = chatMessage
+                chatMessage = chatMessage,
+                senderFriendCode = localFriendCode.value.takeIf { it.isNotEmpty() },
+                localSavedMatchId = localSavedResumeCopy?.matchId,
+                localSavedStateVersion = localSavedResumeCopy?.stateVersion,
+                localSavedTurnNumber = localSavedResumeCopy?.turnNumber,
+                localSavedTimestamp = localSavedResumeCopy?.lastUpdatedTimestamp
             )
         )
     }
 
     private fun handleIncomingGuestRoomUpdateOnHost(
         seatId: String,
+        senderFriendCode: String?,
         update: NetworkEnvelope.GuestRoomUpdate
     ) {
         viewModelScope.launch {
             val guestDisplay = update.displayName.trim().ifEmpty { "Guest" }
+            val effectiveCode = (senderFriendCode ?: update.senderFriendCode)
+                ?.let { FriendsRepository.normalizeFriendCode(it) }
+                ?.takeIf { it.isNotEmpty() }
+
             if (update.leaveRoom) {
                 guestRoomDecks.remove(seatId)
                 guestRoomSeatMeta.remove(seatId)
+                resumeSeatVerifications.remove(seatId)
+                resumeSeatReportedMeta.remove(seatId)
                 pendingGuestJoinActions.remove(seatId)
                 seatsWithRealDeck.remove(seatId)
                 appendRoomChatOnHost(
@@ -2929,10 +3357,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val remainingConnected = hostSeats.value.count {
                     it.seatPlayerId != seatId && it.status == PeerSeatStatus.CONNECTED
                 }
-                if (hostSeats.value.size > 1) {
+                if (!_isResumingMultiplayerMatch.value && hostSeats.value.size > 1) {
                     multiplayerManager.removeGuestSeat(seatId)
                 }
-                if (remainingConnected == 0) {
+                if (remainingConnected == 0 && !_isResumingMultiplayerMatch.value) {
                     closeLocalRoomAndReturnToLobby()
                 } else {
                     rebuildAndBroadcastHostRoomState()
@@ -2941,28 +3369,136 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
 
             roomEverHadConnectedGuests = true
-            if (update.updateDeck) {
-                if (update.deckCards.isNotEmpty()) {
-                    guestRoomDecks[seatId] = update.deckCards.map {
-                        it.copy(ownerId = seatId, controllerId = seatId)
+
+            // Resumed-match handshake verification: enforce distinct persistent identity & check save freshness
+            val activeResumedMatch = if (_isResumingMultiplayerMatch.value) _activeMatchState.value else null
+            var targetSeatId = seatId
+            if (activeResumedMatch != null) {
+                val hostSeatId = localSeatPlayerId.value
+                val assignedBySeat = hostSeats.value
+                    .filter { it.status == PeerSeatStatus.CONNECTED && !it.friendCode.isNullOrBlank() }
+                    .associate { it.seatPlayerId to it.friendCode!! }
+
+                when (
+                    val res = MatchResumeCoordinator.resolveIncomingGuestSeat(
+                        matchState = activeResumedMatch,
+                        hostSeatPlayerId = hostSeatId,
+                        hostFriendCode = localFriendCode.value,
+                        guestFriendCode = effectiveCode,
+                        guestDisplayName = guestDisplay,
+                        claimedSeatId = seatId,
+                        assignedFriendCodesBySeat = assignedBySeat
+                    )
+                ) {
+                    is IncomingGuestSeatResolution.Rejected -> {
+                        resumeConflictMessage = res.reason
+                        appendRoomChatOnHost(
+                            senderName = "Room",
+                            text = "⛔ ${res.reason}",
+                            isSystemEvent = true
+                        )
+                        rebuildAndBroadcastHostRoomState()
+                        return@launch
                     }
-                } else {
-                    guestRoomDecks.remove(seatId)
+                    is IncomingGuestSeatResolution.Assigned -> {
+                        targetSeatId = res.seat.playerId
+                        resumeConflictMessage = null
+                        multiplayerManager.confirmVerifiedResumedGuestSeat(
+                            seatPlayerId = targetSeatId,
+                            friendCode = effectiveCode ?: res.seat.friendCode,
+                            displayName = guestDisplay
+                        )
+                        // Upgrade legacy save player friendCode in-memory if missing
+                        if (!effectiveCode.isNullOrBlank() && res.seat.friendCode.isNullOrBlank()) {
+                            _activeMatchState.update { current ->
+                                current?.copy(
+                                    players = current.players.map { p ->
+                                        if (p.playerId == targetSeatId) p.copy(friendCode = effectiveCode) else p
+                                    }
+                                )
+                            }
+                        }
+
+                        val verification = MatchResumeCoordinator.evaluateResumeHandshake(
+                            hostMatchId = activeResumedMatch.matchId,
+                            hostVersion = activeResumedMatch.stateVersion,
+                            hostTurn = activeResumedMatch.turnNumber,
+                            hostTimestamp = activeResumedMatch.lastUpdatedTimestamp,
+                            guestMatchId = update.localSavedMatchId,
+                            guestVersion = update.localSavedStateVersion,
+                            guestTurn = update.localSavedTurnNumber,
+                            guestTimestamp = update.localSavedTimestamp
+                        )
+                        val prevVerification = resumeSeatVerifications.put(targetSeatId, verification)
+                        resumeSeatReportedMeta[targetSeatId] = Triple(
+                            update.localSavedStateVersion,
+                            update.localSavedTurnNumber,
+                            update.localSavedTimestamp
+                        )
+                        if (prevVerification != verification) {
+                            when (verification) {
+                                ResumeSeatVerification.GUEST_NEWER -> {
+                                    val gTurn = update.localSavedTurnNumber ?: activeResumedMatch.turnNumber
+                                    appendRoomChatOnHost(
+                                        senderName = "Room",
+                                        text = "⚠️ $guestDisplay has a newer local save (Turn $gTurn vs Host Turn ${activeResumedMatch.turnNumber}). Let $guestDisplay host to keep the newer board, or resume with Host's save.",
+                                        isSystemEvent = true
+                                    )
+                                }
+                                ResumeSeatVerification.MATCH_MISMATCH -> {
+                                    appendRoomChatOnHost(
+                                        senderName = "Room",
+                                        text = "⚠️ $guestDisplay reported a different saved match ID (${update.localSavedMatchId}).",
+                                        isSystemEvent = true
+                                    )
+                                }
+                                ResumeSeatVerification.VERIFIED -> {
+                                    appendRoomChatOnHost(
+                                        senderName = "Room",
+                                        text = "✓ $guestDisplay verified for ${res.seat.name} (Match #${activeResumedMatch.matchId}).",
+                                        isSystemEvent = true
+                                    )
+                                }
+                                else -> Unit
+                            }
+                        }
+                    }
                 }
             }
-            val prev = guestRoomSeatMeta[seatId]
+
+            if (update.updateDeck && activeResumedMatch == null) {
+                if (update.deckCards.isNotEmpty()) {
+                    guestRoomDecks[targetSeatId] = update.deckCards.map {
+                        it.copy(ownerId = targetSeatId, controllerId = targetSeatId)
+                    }
+                } else {
+                    guestRoomDecks.remove(targetSeatId)
+                }
+            }
+            val prev = guestRoomSeatMeta[targetSeatId]
             val newRoll = update.rollResult ?: prev?.highRollResult
-            val hostSeat = hostSeats.value.firstOrNull { it.seatPlayerId == seatId }
-            guestRoomSeatMeta[seatId] = RoomSeatInfo(
-                seatPlayerId = seatId,
+            val hostSeat = hostSeats.value.firstOrNull { it.seatPlayerId == targetSeatId }
+            val verification = resumeSeatVerifications[targetSeatId] ?: ResumeSeatVerification.NONE
+            val reported = resumeSeatReportedMeta[targetSeatId]
+            guestRoomSeatMeta[targetSeatId] = RoomSeatInfo(
+                seatPlayerId = targetSeatId,
                 displayName = update.displayName.trim().ifEmpty { prev?.displayName ?: "Guest" },
-                friendCode = hostSeat?.friendCode ?: prev?.friendCode,
+                friendCode = effectiveCode ?: hostSeat?.friendCode ?: prev?.friendCode,
                 isHost = false,
                 isConnected = true,
-                isReady = update.isReady,
+                isReady = if (activeResumedMatch != null) {
+                    verification != ResumeSeatVerification.MATCH_MISMATCH &&
+                        verification != ResumeSeatVerification.IDENTITY_CONFLICT
+                } else {
+                    update.isReady
+                },
                 highRollResult = newRoll,
                 deckSummary = update.deckSummary ?: prev?.deckSummary,
-                transportLabel = hostSeat?.transportType?.label
+                transportLabel = hostSeat?.transportType?.label,
+                resumeVerification = verification,
+                reportedSaveVersion = reported?.first,
+                reportedSaveTurn = reported?.second,
+                reportedSaveTimestamp = reported?.third
             )
 
             if (update.rollResult != null) {
@@ -2970,7 +3506,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     senderName = guestDisplay,
                     text = "🎲 Rolled d20 → ${update.rollResult}",
                     isSystemEvent = true,
-                    senderSeatId = seatId
+                    senderSeatId = targetSeatId
                 )
             }
             if (!update.chatMessage.isNullOrBlank()) {
@@ -2978,7 +3514,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     senderName = guestDisplay,
                     text = update.chatMessage.take(180),
                     isSystemEvent = false,
-                    senderSeatId = seatId
+                    senderSeatId = targetSeatId
                 )
             }
             rebuildAndBroadcastHostRoomState()
@@ -2992,12 +3528,103 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private suspend fun rebuildAndBroadcastHostRoomState(returnToRoomScreen: Boolean = false) {
         if (multiplayerRole.value != MultiplayerRole.HOST) return
+        val hostSeatId = localSeatPlayerId.value
         val base = _lobbyRoomState.value ?: LobbyRoomState(
             roomId = multiplayerManager.currentRoomId() ?: "room_${localFriendCode.value.ifEmpty { "host" }}",
-            startingLife = _lobbyStartingLife.value
+            startingLife = _lobbyStartingLife.value,
+            hostSeatPlayerId = hostSeatId
         )
+
+        val resumedMatch = if (_isResumingMultiplayerMatch.value) _activeMatchState.value else null
+        if (resumedMatch != null) {
+            // Preserve the EXACT original clockwise MatchState.players order across host-swaps!
+            val peerSeatById = hostSeats.value.associateBy { it.seatPlayerId }
+            val orderedSeats = resumedMatch.players.mapIndexed { idx, player ->
+                val isHost = player.playerId == hostSeatId
+                if (isHost) {
+                    RoomSeatInfo(
+                        seatPlayerId = player.playerId,
+                        displayName = _localPlayerDisplayName.value.trim().ifEmpty { player.name },
+                        friendCode = localFriendCode.value.ifEmpty { player.friendCode },
+                        isHost = true,
+                        isConnected = true,
+                        isReady = true,
+                        highRollResult = hostHighRollResult,
+                        transportLabel = "Host",
+                        seatColorIndex = player.seatColorIndex.takeIf { it in 0..3 } ?: (idx % 4),
+                        resumeVerification = ResumeSeatVerification.VERIFIED,
+                        reportedSaveVersion = resumedMatch.stateVersion,
+                        reportedSaveTurn = resumedMatch.turnNumber,
+                        reportedSaveTimestamp = resumedMatch.lastUpdatedTimestamp
+                    )
+                } else {
+                    val peerSeat = peerSeatById[player.playerId]
+                    val meta = guestRoomSeatMeta[player.playerId]
+                    val connected = peerSeat?.status == PeerSeatStatus.CONNECTED
+                    val verification = if (connected) {
+                        resumeSeatVerifications[player.playerId] ?: ResumeSeatVerification.VERIFIED
+                    } else {
+                        ResumeSeatVerification.NONE
+                    }
+                    val reported = resumeSeatReportedMeta[player.playerId]
+                    RoomSeatInfo(
+                        seatPlayerId = player.playerId,
+                        displayName = meta?.displayName ?: player.name,
+                        friendCode = peerSeat?.friendCode ?: player.friendCode ?: meta?.friendCode,
+                        isHost = false,
+                        isConnected = connected,
+                        isReady = connected && verification != ResumeSeatVerification.MATCH_MISMATCH &&
+                            verification != ResumeSeatVerification.IDENTITY_CONFLICT,
+                        highRollResult = meta?.highRollResult,
+                        transportLabel = if (connected) {
+                            peerSeat.transportType.label
+                        } else {
+                            peerSeat?.status?.label ?: "Waiting..."
+                        },
+                        seatColorIndex = player.seatColorIndex.takeIf { it in 0..3 } ?: (idx % 4),
+                        resumeVerification = verification,
+                        reportedSaveVersion = reported?.first,
+                        reportedSaveTurn = reported?.second,
+                        reportedSaveTimestamp = reported?.third
+                    )
+                }
+            }
+
+            val newerGuestSeat = orderedSeats.firstOrNull {
+                !it.isHost && it.isConnected && it.resumeVerification == ResumeSeatVerification.GUEST_NEWER
+            }
+            val mismatchSeat = orderedSeats.firstOrNull {
+                !it.isHost && it.isConnected && it.resumeVerification == ResumeSeatVerification.MATCH_MISMATCH
+            }
+            val warningText = when {
+                !resumeConflictMessage.isNullOrBlank() -> resumeConflictMessage
+                mismatchSeat != null ->
+                    "${mismatchSeat.displayName} has a different saved match ID. Resuming will overwrite their view with Host's Match #${resumedMatch.matchId}."
+                newerGuestSeat != null ->
+                    "${newerGuestSeat.displayName} has a newer local save (Turn ${newerGuestSeat.reportedSaveTurn ?: resumedMatch.turnNumber} vs Host Turn ${resumedMatch.turnNumber}). Let ${newerGuestSeat.displayName} host to preserve the newer board, or resume with Host's save."
+                else -> null
+            }
+
+            val updatedRoom = base.copy(
+                seats = orderedSeats,
+                hostSeatPlayerId = hostSeatId,
+                resumedMatchId = resumedMatch.matchId,
+                resumedStateVersion = resumedMatch.stateVersion,
+                resumedTurnNumber = resumedMatch.turnNumber,
+                resumedLastUpdatedTimestamp = resumedMatch.lastUpdatedTimestamp,
+                resumeWarningMessage = warningText,
+                updatedTimestamp = System.currentTimeMillis()
+            )
+            _lobbyRoomState.value = updatedRoom
+            multiplayerManager.broadcastRoomStateSnapshot(
+                roomState = updatedRoom,
+                returnToRoomScreen = returnToRoomScreen
+            )
+            return
+        }
+
         val hostSummary = _localPublicDeckSummary.value ?: run {
-            val pool = buildLocalSessionCardPool(LOCAL_PLAYER_ID)
+            val pool = buildLocalSessionCardPool(hostSeatId)
             if (pool.isNotEmpty()) {
                 val fmt = if (_selectedCommanderName.value != null || pool.any { it.zone == GameZone.COMMAND }) {
                     "Commander"
@@ -3015,7 +3642,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         val hostSeatInfo = RoomSeatInfo(
-            seatPlayerId = LOCAL_PLAYER_ID,
+            seatPlayerId = hostSeatId,
             displayName = _localPlayerDisplayName.value.trim().ifEmpty { "Host" },
             friendCode = localFriendCode.value.ifEmpty { null },
             isHost = true,
@@ -3056,6 +3683,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         val updatedRoom = base.copy(
             seats = listOf(hostSeatInfo) + guestSeatInfos,
+            hostSeatPlayerId = hostSeatId,
+            resumedMatchId = null,
+            resumeWarningMessage = null,
             updatedTimestamp = System.currentTimeMillis()
         )
         _lobbyRoomState.value = updatedRoom
@@ -3078,13 +3708,40 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             seatsWithRealDeck.clear()
             hostLastAckedClientActionIds.clear()
+            val hostSeatId = localSeatPlayerId.value
             if (_isResumingMultiplayerMatch.value && _activeMatchState.value != null) {
-                var resumed = (_activeMatchState.value ?: return@launch).copy(isMultiplayerMatch = true)
+                val baseResumed = _activeMatchState.value ?: return@launch
+                // Preserve exact original clockwise player order, stamp current hostPlayerId,
+                // and backfill any verified friendCodes onto PlayerState (upgrading legacy saves).
+                val seatById = hostSeats.value.associateBy { it.seatPlayerId }
+                val upgradedPlayers = baseResumed.players.map { player ->
+                    if (player.playerId == hostSeatId) {
+                        player.copy(
+                            name = _localPlayerDisplayName.value.trim().ifEmpty { player.name },
+                            friendCode = player.friendCode?.takeIf { it.isNotBlank() }
+                                ?: localFriendCode.value.takeIf { it.isNotEmpty() }
+                        )
+                    } else {
+                        val connectedMeta = guestRoomSeatMeta[player.playerId]
+                        val peerSeat = seatById[player.playerId]
+                        player.copy(
+                            name = connectedMeta?.displayName?.takeIf { it.isNotBlank() } ?: player.name,
+                            friendCode = player.friendCode?.takeIf { it.isNotBlank() }
+                                ?: peerSeat?.friendCode?.takeIf { it.isNotBlank() }
+                                ?: connectedMeta?.friendCode?.takeIf { it.isNotBlank() }
+                        )
+                    }
+                }
+                var resumed = baseResumed.copy(
+                    players = upgradedPlayers,
+                    hostPlayerId = hostSeatId,
+                    isMultiplayerMatch = true
+                )
                 for ((_, joinAction) in pendingGuestJoinActions) {
                     resumed = GameReducer.reduce(resumed, joinAction.copy(replaceDeckIfFreshSeat = false))
                 }
                 pendingGuestJoinActions.clear()
-                seatsWithRealDeck.addAll(resumed.players.drop(1).map { it.playerId })
+                seatsWithRealDeck.addAll(resumed.players.filter { it.playerId != hostSeatId }.map { it.playerId })
                 _lobbyRoomState.update { it?.copy(phase = RoomPhase.IN_MATCH) }
                 _activeMatchState.value = resumed
                 multiplayerManager.broadcastStateSnapshot(resumed)
@@ -3098,7 +3755,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val startingHandSize = room?.startingHandSize ?: 7
 
             val hostPlayer = PlayerState(
-                playerId = LOCAL_PLAYER_ID,
+                playerId = hostSeatId,
                 name = _localPlayerDisplayName.value.trim().ifEmpty { "Host" },
                 life = startingLife,
                 friendCode = localFriendCode.value.takeIf { it.isNotEmpty() },
@@ -3127,7 +3784,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val allPlayers = listOf(hostPlayer) + guestPlayers
             val cardInstances = mutableListOf<CardInstance>()
 
-            val hostPool = buildLocalSessionCardPool(LOCAL_PLAYER_ID)
+            val hostPool = buildLocalSessionCardPool(hostSeatId)
             cardInstances.addAll(hostPool)
 
             for (seat in seats) {
@@ -3161,10 +3818,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
 
             val resolvedStartingPlayerId = when (room?.startingPlayerRule ?: StartingPlayerRule.RANDOM) {
-                StartingPlayerRule.HOST -> LOCAL_PLAYER_ID
+                StartingPlayerRule.HOST -> hostSeatId
                 StartingPlayerRule.SEAT -> room?.designatedFirstPlayerId
                     ?.takeIf { cid -> allPlayers.any { it.playerId == cid } }
-                    ?: LOCAL_PLAYER_ID
+                    ?: hostSeatId
                 StartingPlayerRule.LAST_LOSER -> room?.lastLoserSeatId
                     ?.takeIf { cid -> allPlayers.any { it.playerId == cid } }
                     ?: allPlayers.random().playerId
@@ -3179,14 +3836,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 startingHandSize = startingHandSize,
                 randomSeed = System.currentTimeMillis(),
                 isMultiplayerMatch = true,
-                startingPlayerId = resolvedStartingPlayerId
+                startingPlayerId = resolvedStartingPlayerId,
+                allowUndo = room?.allowUndo ?: true,
+                allowUndoDuringOtherTurns = room?.allowUndoDuringOtherTurns ?: true
             )
             val dummyInitial = MatchState(
                 matchId = matchId,
                 players = allPlayers,
                 activePlayerId = resolvedStartingPlayerId,
                 cards = emptyList(),
-                isMultiplayerMatch = true
+                isMultiplayerMatch = true,
+                allowUndo = room?.allowUndo ?: true,
+                allowUndoDuringOtherTurns = room?.allowUndoDuringOtherTurns ?: true
             )
 
             val startedState = GameReducer.reduce(dummyInitial, startAction)
@@ -3222,7 +3883,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 multiplayerManager.broadcastStateSnapshot(
                     matchState = current,
                     lastAckedClientActionIds = hostLastAckedClientActionIds.toMap(),
-                    targetSeatIdOnly = senderPlayerId
+                    targetSeatIdOnly = senderPlayerId,
+                    undoDepth = currentUndoDepth()
                 )
                 return@launch
             }
@@ -3239,13 +3901,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 multiplayerManager.broadcastStateSnapshot(
                     matchState = current,
                     lastAckedClientActionIds = hostLastAckedClientActionIds.toMap(),
-                    targetSeatIdOnly = senderPlayerId
+                    targetSeatIdOnly = senderPlayerId,
+                    undoDepth = currentUndoDepth()
                 )
                 return@launch
             }
 
-            clearUndoHistory()
             val stampedCurrent = current.copy(elapsedMatchSeconds = _matchElapsedSeconds.value)
+            if (action is GameAction.StartMatch) {
+                clearUndoHistory()
+            } else if (action !is GameAction.JoinSeat) {
+                pushUndoSnapshot(stampedCurrent)
+            }
             val updated = applyGuestActionOnHost(stampedCurrent, action)
             if (clientActionId != null) {
                 hostLastAckedClientActionIds[senderPlayerId] = clientActionId
@@ -3257,7 +3924,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (action is GameAction.JoinSeat || action is GameAction.StartMatch) {
                 multiplayerManager.broadcastStateSnapshot(
                     matchState = updated,
-                    lastAckedClientActionIds = hostLastAckedClientActionIds.toMap()
+                    lastAckedClientActionIds = hostLastAckedClientActionIds.toMap(),
+                    undoDepth = currentUndoDepth()
                 )
                 scheduleDebouncedSaveMatch(updated, immediate = true)
             } else {
@@ -3266,7 +3934,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     actorPlayerId = senderPlayerId,
                     action = action,
                     clientActionId = clientActionId,
-                    elapsedMatchSeconds = updated.elapsedMatchSeconds
+                    elapsedMatchSeconds = updated.elapsedMatchSeconds,
+                    undoDepth = currentUndoDepth()
                 )
                 val flushNow = action is GameAction.ConcedePlayer ||
                     (action is GameAction.AdvancePhase && action.passTurn)
@@ -3303,6 +3972,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun startNewGoldfishMatch(startingLife: Int = 40, playerCount: Int = 2) {
         multiplayerManager.disconnectAllAndResetToSolo()
+        _soloChatMessages.value = emptyList()
         viewModelScope.launch {
             val clampedCount = playerCount.coerceIn(2, WebRtcMultiplayerManager.MAX_PLAYERS)
             val parsed = deckParser.parse(_deckInput.value)
@@ -3569,14 +4239,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 multiplayerManager.sendActionRequestToHost(action, clientActionId)
             }
             MultiplayerRole.HOST -> {
-                clearUndoHistory()
+                if (action is GameAction.StartMatch) {
+                    clearUndoHistory()
+                } else if (action !is GameAction.JoinSeat) {
+                    pushUndoSnapshot(stampedCurrent)
+                }
                 val updated = GameReducer.reduce(stampedCurrent, action)
                 _activeMatchState.value = updated
                 // Broadcast FIRST (before SQLite write!) using tiny AppliedAction delta for routine moves
                 if (action is GameAction.StartMatch || action is GameAction.JoinSeat) {
                     multiplayerManager.broadcastStateSnapshot(
                         matchState = updated,
-                        lastAckedClientActionIds = hostLastAckedClientActionIds.toMap()
+                        lastAckedClientActionIds = hostLastAckedClientActionIds.toMap(),
+                        undoDepth = currentUndoDepth()
                     )
                     scheduleDebouncedSaveMatch(updated, immediate = true)
                 } else {
@@ -3584,7 +4259,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         matchId = updated.matchId,
                         actorPlayerId = actorId,
                         action = action,
-                        elapsedMatchSeconds = updated.elapsedMatchSeconds
+                        elapsedMatchSeconds = updated.elapsedMatchSeconds,
+                        undoDepth = currentUndoDepth()
                     )
                     val flushNow = action is GameAction.ConcedePlayer ||
                         (action is GameAction.AdvancePhase && action.passTurn)
@@ -3592,7 +4268,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
             MultiplayerRole.SOLO -> {
-                pushUndoSnapshot(stampedCurrent)
+                if (action is GameAction.StartMatch) {
+                    clearUndoHistory()
+                } else {
+                    pushUndoSnapshot(stampedCurrent)
+                }
                 val updated = GameReducer.reduce(stampedCurrent, action)
                 _activeMatchState.value = updated
                 scheduleDebouncedSaveMatch(updated, immediate = false)
@@ -3601,19 +4281,83 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun undoLastAction() {
-        val current = _activeMatchState.value
-        if (multiplayerRole.value != MultiplayerRole.SOLO || current?.isMultiplayerMatch == true) return
+        val current = _activeMatchState.value ?: return
+        val role = multiplayerRole.value
+        val isMultiplayerSession = role != MultiplayerRole.SOLO || current.isMultiplayerMatch
+        if (isMultiplayerSession && !isEveryMatchPlayerPresent(current, role)) return
+
+        when (role) {
+            MultiplayerRole.SOLO -> {
+                val restored = synchronized(undoHistory) {
+                    val prev = undoHistory.removeLastOrNull()
+                    _canUndo.value = undoHistory.isNotEmpty()
+                    prev
+                } ?: return
+                val nextVersion = maxOf(current.stateVersion, restored.stateVersion) + 1L
+                val updated = restored.copy(
+                    stateVersion = nextVersion,
+                    elapsedMatchSeconds = _matchElapsedSeconds.value,
+                    lastUpdatedTimestamp = System.currentTimeMillis()
+                )
+                _activeMatchState.value = updated
+                scheduleDebouncedSaveMatch(updated, immediate = true)
+            }
+            MultiplayerRole.HOST -> {
+                if (!current.canPlayerUndo(localSeatPlayerId.value, isMultiplayer = true)) return
+                performHostUndo(requestedByPlayerId = localSeatPlayerId.value)
+            }
+            MultiplayerRole.GUEST -> {
+                if (!_canUndo.value) return
+                if (!current.canPlayerUndo(localSeatPlayerId.value, isMultiplayer = true)) return
+                multiplayerManager.sendUndoRequestToHost()
+            }
+        }
+    }
+
+    private fun performHostUndo(requestedByPlayerId: String) {
+        val current = _activeMatchState.value ?: return
+        if (multiplayerRole.value != MultiplayerRole.HOST) return
+        if (!isEveryMatchPlayerPresent(current, MultiplayerRole.HOST)) return
+        if (!current.canPlayerUndo(requestedByPlayerId, isMultiplayer = true)) return
+
         val restored = synchronized(undoHistory) {
             val prev = undoHistory.removeLastOrNull()
             _canUndo.value = undoHistory.isNotEmpty()
             prev
         } ?: return
 
-        _activeMatchState.value = restored
-        viewModelScope.launch {
-            persistenceRepository.saveMatch(restored)
-            _savedMatches.value = persistenceRepository.listSavedMatches()
-        }
+        val now = System.currentTimeMillis()
+        val actorName = current.playerById(requestedByPlayerId)?.name
+            ?: restored.playerById(requestedByPlayerId)?.name
+            ?: "Player"
+        val undoLogEntry = GameLogEntry(
+            id = UUID.randomUUID().toString(),
+            turnNumber = restored.turnNumber,
+            phase = restored.currentPhase,
+            actorName = actorName,
+            message = "$actorName undid the last action",
+            timestamp = now,
+            matchElapsedSeconds = _matchElapsedSeconds.value
+        )
+        val nextVersion = maxOf(current.stateVersion, restored.stateVersion) + 1L
+        val restoredForSync = restored.copy(
+            hostPlayerId = current.hostPlayerId ?: restored.hostPlayerId,
+            allowUndo = current.allowUndo,
+            allowUndoDuringOtherTurns = current.allowUndoDuringOtherTurns,
+            stateVersion = nextVersion,
+            elapsedMatchSeconds = _matchElapsedSeconds.value,
+            lastUpdatedTimestamp = now,
+            actionLog = (restored.actionLog + undoLogEntry).takeLast(120)
+        )
+
+        _activeMatchState.value = restoredForSync
+        multiplayerManager.broadcastStateSnapshot(
+            matchState = restoredForSync,
+            lastAckedClientActionIds = hostLastAckedClientActionIds.toMap(),
+            undoDepth = currentUndoDepth(),
+            clearPendingActions = true
+        )
+        scheduleDebouncedSaveMatch(restoredForSync, immediate = true)
     }
 
     fun restartCurrentMatch(startingLifeOverride: Int? = null) {
@@ -3629,11 +4373,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             PlayerState(
                 playerId = player.playerId,
                 name = player.name,
-                life = defaultLife
+                life = defaultLife,
+                friendCode = player.friendCode,
+                seatColorIndex = player.seatColorIndex
             )
         }
 
         val localChosenCmdTargets = parseCommanderNamesList(_selectedCommanderName.value)
+        val localSeatId = localSeatPlayerId.value
         val rebuiltCards = mutableListOf<CardInstance>()
         for (player in current.players) {
             val ownedNonTokens = current.cards.filter { it.ownerId == player.playerId && !it.isToken }
@@ -3644,7 +4391,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val lowerName = card.name.trim().lowercase()
                 val isCmd = when {
                     card.isCommander || card.zone == GameZone.COMMAND -> true
-                    !hasTaggedCommanders && player.playerId == LOCAL_PLAYER_ID &&
+                    !hasTaggedCommanders && player.playerId == localSeatId &&
                         lowerName in localChosenCmdTargets && lowerName !in placedLocalCmds -> {
                         placedLocalCmds.add(lowerName)
                         placedFallbackCmd = true
@@ -3675,9 +4422,77 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 initialCards = rebuiltCards,
                 startingHandSize = 7,
                 randomSeed = System.currentTimeMillis(),
-                isMultiplayerMatch = current.isMultiplayerMatch || multiplayerRole.value != MultiplayerRole.SOLO
+                isMultiplayerMatch = current.isMultiplayerMatch || multiplayerRole.value != MultiplayerRole.SOLO,
+                allowUndo = current.allowUndo,
+                allowUndoDuringOtherTurns = current.allowUndoDuringOtherTurns
             )
         )
+    }
+
+    suspend fun searchTokens(query: String): List<OracleCard> = withContext(Dispatchers.IO) {
+        val trimmed = query.trim()
+        val ptRegex = Regex("""^([0-9*+]+)/([0-9*+]+)$""")
+        val words = trimmed.split(Regex("\\s+")).filter { it.isNotBlank() }
+        val ptToken = words.firstOrNull { ptRegex.matches(it) }
+        val textWords = words.filterNot { it == ptToken }
+        val primaryQuery = textWords.firstOrNull().orEmpty()
+
+        val localRaw = cardDao.searchTokens(primaryQuery, limit = 140)
+        val filteredLocal = if (words.size <= 1 && ptToken == null) {
+            localRaw
+        } else {
+            val ptMatch = ptToken?.let { ptRegex.matchEntire(it) }
+            val wantedPower = ptMatch?.groupValues?.get(1)
+            val wantedToughness = ptMatch?.groupValues?.get(2)
+            localRaw.filter { card ->
+                val ptOk = if (wantedPower != null && wantedToughness != null) {
+                    card.power.equals(wantedPower, ignoreCase = true) &&
+                        card.toughness.equals(wantedToughness, ignoreCase = true)
+                } else {
+                    true
+                }
+                val textOk = textWords.all { word ->
+                    card.name.contains(word, ignoreCase = true) ||
+                        card.typeLine.contains(word, ignoreCase = true) ||
+                        (card.oracleText?.contains(word, ignoreCase = true) == true)
+                }
+                ptOk && textOk
+            }
+        }
+
+        if (filteredLocal.isNotEmpty()) {
+            return@withContext filteredLocal.take(60)
+        }
+        if (trimmed.isNotEmpty()) {
+            return@withContext oracleSyncer.searchTokensOnline(trimmed).take(60)
+        }
+        emptyList()
+    }
+
+    fun spawnOracleToken(
+        controllerId: String,
+        tokenCard: OracleCard,
+        count: Int = 1,
+        enterTapped: Boolean = false
+    ) {
+        val safeCount = count.coerceIn(1, 20)
+        repeat(safeCount) {
+            dispatchAction(
+                GameAction.SpawnToken(
+                    instanceId = UUID.randomUUID().toString(),
+                    controllerId = controllerId,
+                    name = tokenCard.name,
+                    manaCost = tokenCard.manaCost,
+                    typeLine = tokenCard.typeLine.ifBlank { "Token" },
+                    oracleText = tokenCard.oracleText,
+                    power = tokenCard.power?.takeIf { it.isNotBlank() },
+                    toughness = tokenCard.toughness?.takeIf { it.isNotBlank() },
+                    imageUri = tokenCard.imageUriNormal,
+                    oracleId = tokenCard.oracleId,
+                    enterTapped = enterTapped
+                )
+            )
+        }
     }
 
     fun spawnCustomTokens(
@@ -3693,7 +4508,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val cleanName = name.trim().ifEmpty { "Token" }
             val oracleMatch = withContext(Dispatchers.IO) {
-                cardDao.findCardByName(cleanName)
+                cardDao.searchTokens(cleanName, limit = 10)
+                    .firstOrNull { it.name.equals(cleanName, ignoreCase = true) }
+                    ?: cardDao.findCardByName(cleanName)
                     ?: cardDao.findCardByName(cleanName.removeSuffix(" Token").trim())
             }
             val safeCount = count.coerceIn(1, 20)
@@ -3932,5 +4749,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         const val LOCAL_PLAYER_ID = "player_1"
         const val OPPONENT_PLAYER_ID = "opponent_1"
         const val GOLDFISH_MATCH_ID = "solo_goldfish"
+        private const val ORACLE_CHECK_COOLDOWN_MS = 60_000L
+        private const val PREF_ORACLE_LAST_UPDATED_AT = "oracle_last_synced_updated_at"
+        private const val PREF_ORACLE_LAST_DOWNLOAD_URI = "oracle_last_synced_download_uri"
     }
 }

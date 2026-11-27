@@ -1,8 +1,18 @@
 package com.phaseshift.app
 
 import com.phaseshift.app.data.network.DataChannelChunkCodec
+import com.phaseshift.app.data.network.IncomingGuestSeatResolution
+import com.phaseshift.app.data.network.LobbyRoomState
+import com.phaseshift.app.data.network.LocalSeatResolution
+import com.phaseshift.app.data.network.MatchResumeCoordinator
 import com.phaseshift.app.data.network.NetworkEnvelope
 import com.phaseshift.app.data.network.NetworkEnvelopeCodec
+import com.phaseshift.app.data.network.ResumeSeatVerification
+import com.phaseshift.app.data.network.RoomSeatInfo
+import com.phaseshift.app.data.persistence.MatchPersistenceRepository
+import com.phaseshift.app.data.persistence.SavedMatchSeatSummary
+import com.phaseshift.app.data.remote.ScryfallBulkDataDto
+import com.phaseshift.app.data.remote.ScryfallOracleSyncer
 import com.phaseshift.app.game.model.BattlefieldRow
 import com.phaseshift.app.game.model.CardInstance
 import com.phaseshift.app.game.model.GameAction
@@ -11,12 +21,14 @@ import com.phaseshift.app.game.model.GameZone
 import com.phaseshift.app.game.model.MatchState
 import com.phaseshift.app.game.model.PlayerState
 import com.phaseshift.app.game.model.TurnPhase
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.nio.file.Files
 
 class MultiplayerScalingUnitTest {
 
@@ -448,5 +460,572 @@ class MultiplayerScalingUnitTest {
         assertEquals("Island", groups[2].primaryCard.name)
         assertFalse(groups[2].primaryCard.isTapped)
         assertEquals(2, groups[2].stackCount)
+    }
+
+    @Test
+    fun resumeCoordinator_2pAnd4pHostSwapPreservesIdentityClockwiseOrderAndPrivateZones() {
+        // Build a 4P match using production seat IDs (player_1, opponent_1, player_3, player_4)
+        val players = listOf(
+            PlayerState(playerId = "player_1", name = "Alice", life = 37, friendCode = "PS-AAAA", seatColorIndex = 0),
+            PlayerState(playerId = "opponent_1", name = "Bob", life = 34, friendCode = "PS-BBBB", seatColorIndex = 1),
+            PlayerState(playerId = "player_3", name = "Cara", life = 40, friendCode = "PS-CCCC", seatColorIndex = 2),
+            PlayerState(playerId = "player_4", name = "Dan", life = 29, friendCode = "PS-DDDD", seatColorIndex = 3)
+        )
+        val initialCards = players.flatMap { p ->
+            (1..10).map { i ->
+                CardInstance(
+                    instanceId = "${p.playerId}_c$i",
+                    oracleId = "oracle_${p.playerId}_$i",
+                    name = "${p.name} Card #$i",
+                    typeLine = "Creature — Wizard",
+                    ownerId = p.playerId,
+                    controllerId = p.playerId,
+                    zone = GameZone.LIBRARY
+                )
+            }
+        }
+        var state = GameReducer.reduce(
+            MatchState(matchId = "init", players = emptyList(), cards = emptyList(), activePlayerId = ""),
+            GameAction.StartMatch(
+                matchId = "pod-resume-4p",
+                players = players,
+                initialCards = initialCards,
+                startingHandSize = 7,
+                randomSeed = 12345L,
+                isMultiplayerMatch = true,
+                startingPlayerId = "player_1",
+                timestamp = 1_000L
+            )
+        )
+        // Advance two turns so it's Cara's (player_3's) turn and stateVersion has progressed
+        state = GameReducer.reduce(state, GameAction.AdvancePhase(passTurn = true, timestamp = 2_000L))
+        state = GameReducer.reduce(state, GameAction.AdvancePhase(passTurn = true, timestamp = 3_000L))
+        assertEquals("player_3", state.activePlayerId)
+        assertEquals(3L, state.stateVersion)
+
+        // Scenario: Original Guest Bob (opponent_1) OR Cara (player_3) hosts the resumed match!
+        val caraResolution = MatchResumeCoordinator.resolveLocalSeatForSavedMatch(
+            matchState = state,
+            localFriendCode = "ps-cccc",
+            localDisplayName = "Cara Renamed"
+        )
+        assertTrue(caraResolution is LocalSeatResolution.Resolved)
+        val caraSeat = (caraResolution as LocalSeatResolution.Resolved).seat
+        assertEquals("player_3", caraSeat.playerId)
+        assertTrue(caraResolution.matchedByFriendCode)
+
+        val caraHostPlan = MatchResumeCoordinator.buildResumedHostSeatPlan(
+            matchState = state,
+            hostSeatPlayerId = caraSeat.playerId,
+            localFriendCode = "PS-CCCC",
+            localDisplayName = "Cara"
+        )
+        assertNotNull(caraHostPlan)
+        val resumedState = caraHostPlan!!.updatedMatchState
+        // Clockwise order and active turn MUST remain untouched!
+        assertEquals(listOf("player_1", "opponent_1", "player_3", "player_4"), resumedState.players.map { it.playerId })
+        assertEquals("player_3", resumedState.activePlayerId)
+        assertEquals("player_3", resumedState.hostPlayerId)
+        assertEquals("player_3", resumedState.effectiveHostPlayerId())
+        assertEquals(listOf("player_1", "opponent_1", "player_4"), caraHostPlan.guestSeats.map { it.playerId })
+
+        // Host-only reducer actions now authorize Cara (new Host) and reject Alice (former Host)
+        val exemptAction = GameAction.SetPlayerAbsentExempt(playerId = "player_4", exempt = true, timestamp = 4_000L)
+        assertTrue(GameReducer.isActionAuthorized(resumedState, "player_3", exemptAction, isMultiplayer = true))
+        assertFalse(GameReducer.isActionAuthorized(resumedState, "player_1", exemptAction, isMultiplayer = true))
+
+        // Original Host Alice (player_1) now joins as Guest -> MUST map back to player_1 (NOT opponent_1!)
+        val aliceIncoming = MatchResumeCoordinator.resolveIncomingGuestSeat(
+            matchState = resumedState,
+            hostSeatPlayerId = "player_3",
+            hostFriendCode = "PS-CCCC",
+            guestFriendCode = "PS-AAAA",
+            guestDisplayName = "Alice",
+            claimedSeatId = null,
+            assignedFriendCodesBySeat = emptyMap()
+        )
+        assertTrue(aliceIncoming is IncomingGuestSeatResolution.Assigned)
+        assertEquals("player_1", (aliceIncoming as IncomingGuestSeatResolution.Assigned).seat.playerId)
+
+        val aliceResolvedFromMatch = MatchResumeCoordinator.resolveGuestSeatFromMatchSnapshot(
+            matchState = resumedState,
+            localFriendCode = "PS-AAAA",
+            currentSeatId = "opponent_1",
+            localDisplayName = "Alice"
+        )
+        assertEquals("player_1", aliceResolvedFromMatch)
+
+        val roomSnapshot = LobbyRoomState(
+            roomId = "room_pod-resume-4p",
+            hostSeatPlayerId = "player_3",
+            resumedMatchId = "pod-resume-4p",
+            seats = listOf(
+                RoomSeatInfo("player_1", "Alice", friendCode = "PS-AAAA", isHost = false, isConnected = true),
+                RoomSeatInfo("opponent_1", "Bob", friendCode = "PS-BBBB", isHost = false, isConnected = true),
+                RoomSeatInfo("player_3", "Cara", friendCode = "PS-CCCC", isHost = true, isConnected = true),
+                RoomSeatInfo("player_4", "Dan", friendCode = "PS-DDDD", isHost = false, isConnected = false)
+            )
+        )
+        assertEquals(
+            "player_1",
+            MatchResumeCoordinator.resolveGuestSeatFromRoomSnapshot(roomSnapshot, "PS-AAAA", null, "Alice")
+        )
+        assertEquals(
+            "opponent_1",
+            MatchResumeCoordinator.resolveGuestSeatFromRoomSnapshot(roomSnapshot, "PS-BBBB", null, "Bob")
+        )
+
+        // Private zone visibility: Alice sees Alice's hand, NOT Cara's hand; Cara sees Cara's hand, NOT Alice's!
+        val aliceHandCard = resumedState.cardsInZone("player_1", GameZone.HAND).first()
+        val caraHandCard = resumedState.cardsInZone("player_3", GameZone.HAND).first()
+        assertTrue(aliceHandCard.canViewerSeeIdentity("player_1", isMultiplayer = true))
+        assertFalse(aliceHandCard.canViewerSeeIdentity("player_3", isMultiplayer = true))
+        assertTrue(caraHandCard.canViewerSeeIdentity("player_3", isMultiplayer = true))
+        assertFalse(caraHandCard.canViewerSeeIdentity("player_1", isMultiplayer = true))
+    }
+
+    @Test
+    fun resumeCoordinator_rejectsDuplicateIdentityAndUnknownPeerConflicts() {
+        val state = buildFourPlayerMatch()
+
+        // 1. Peer presenting Host's own friendCode is rejected as duplicate identity
+        val dupHost = MatchResumeCoordinator.resolveIncomingGuestSeat(
+            matchState = state,
+            hostSeatPlayerId = "p1",
+            hostFriendCode = "PS-1111",
+            guestFriendCode = "PS-1111",
+            guestDisplayName = "Alice Clone",
+            claimedSeatId = "p2",
+            assignedFriendCodesBySeat = emptyMap()
+        )
+        assertTrue(dupHost is IncomingGuestSeatResolution.Rejected)
+
+        // 2. Peer with an unknown friendCode cannot hijack a coded pod seat
+        val unknownPeer = MatchResumeCoordinator.resolveIncomingGuestSeat(
+            matchState = state,
+            hostSeatPlayerId = "p1",
+            hostFriendCode = "PS-1111",
+            guestFriendCode = "PS-9999",
+            guestDisplayName = "Stranger",
+            claimedSeatId = "p2",
+            assignedFriendCodesBySeat = emptyMap()
+        )
+        assertTrue(unknownPeer is IncomingGuestSeatResolution.Rejected)
+
+        // 3. Seat already occupied by a different friendCode is rejected
+        val occupied = MatchResumeCoordinator.resolveIncomingGuestSeat(
+            matchState = state,
+            hostSeatPlayerId = "p1",
+            hostFriendCode = "PS-1111",
+            guestFriendCode = "PS-2222",
+            guestDisplayName = "Bob",
+            claimedSeatId = "p2",
+            assignedFriendCodesBySeat = mapOf("p2" to "PS-OTHER")
+        )
+        assertTrue(occupied is IncomingGuestSeatResolution.Rejected)
+
+        // 4. Legitimate coded peer reconnecting into their own seat succeeds
+        val reconnectOk = MatchResumeCoordinator.resolveIncomingGuestSeat(
+            matchState = state,
+            hostSeatPlayerId = "p1",
+            hostFriendCode = "PS-1111",
+            guestFriendCode = "PS-2222",
+            guestDisplayName = "Bob",
+            claimedSeatId = "p2",
+            assignedFriendCodesBySeat = mapOf("p2" to "PS-2222")
+        )
+        assertTrue(reconnectOk is IncomingGuestSeatResolution.Assigned)
+        assertEquals("p2", (reconnectOk as IncomingGuestSeatResolution.Assigned).seat.playerId)
+    }
+
+    @Test
+    fun resumeCoordinator_detectsStaleSaveMismatchAndBreaksSimultaneousHostDeadlock() {
+        // Exact match -> VERIFIED
+        assertEquals(
+            ResumeSeatVerification.VERIFIED,
+            MatchResumeCoordinator.evaluateResumeHandshake(
+                hostMatchId = "m-1", hostVersion = 18L, hostTurn = 5, hostTimestamp = 10_000L,
+                guestMatchId = "m-1", guestVersion = 18L, guestTurn = 5, guestTimestamp = 10_500L
+            )
+        )
+        // Host ahead -> HOST_NEWER (safe sync)
+        assertEquals(
+            ResumeSeatVerification.HOST_NEWER,
+            MatchResumeCoordinator.evaluateResumeHandshake(
+                hostMatchId = "m-1", hostVersion = 20L, hostTurn = 5, hostTimestamp = 10_000L,
+                guestMatchId = "m-1", guestVersion = 18L, guestTurn = 5, guestTimestamp = 10_000L
+            )
+        )
+        // Guest ahead -> GUEST_NEWER (warns Host that Guest has newer save)
+        assertEquals(
+            ResumeSeatVerification.GUEST_NEWER,
+            MatchResumeCoordinator.evaluateResumeHandshake(
+                hostMatchId = "m-1", hostVersion = 18L, hostTurn = 5, hostTimestamp = 10_000L,
+                guestMatchId = "m-1", guestVersion = 22L, guestTurn = 6, guestTimestamp = 15_000L
+            )
+        )
+        // Different saved matchId -> MATCH_MISMATCH
+        assertEquals(
+            ResumeSeatVerification.MATCH_MISMATCH,
+            MatchResumeCoordinator.evaluateResumeHandshake(
+                hostMatchId = "m-1", hostVersion = 18L, hostTurn = 5, hostTimestamp = 10_000L,
+                guestMatchId = "m-other", guestVersion = 18L, guestTurn = 5, guestTimestamp = 10_000L
+            )
+        )
+
+        // Simultaneous Host deadlock breaker: fresher save always wins Host
+        assertTrue(
+            MatchResumeCoordinator.shouldYieldSimultaneousResumeHost(
+                localFriendCode = "PS-AAAA", localVersion = 10L, localTurn = 3, localTimestamp = 5_000L,
+                peerFriendCode = "PS-ZZZZ", peerVersion = 12L, peerTurn = 4, peerTimestamp = 8_000L
+            )
+        )
+        assertFalse(
+            MatchResumeCoordinator.shouldYieldSimultaneousResumeHost(
+                localFriendCode = "PS-ZZZZ", localVersion = 12L, localTurn = 4, localTimestamp = 8_000L,
+                peerFriendCode = "PS-AAAA", peerVersion = 10L, peerTurn = 3, peerTimestamp = 5_000L
+            )
+        )
+
+        // Simultaneous Host deadlock breaker on equal freshness across 4 players ->
+        // strictly transitive: exactly ONE player never yields!
+        val podCodes = listOf("PS-4444", "PS-1111", "PS-3333", "PS-2222")
+        val winners = podCodes.filter { local ->
+            podCodes.filter { it != local }.none { peer ->
+                MatchResumeCoordinator.shouldYieldSimultaneousResumeHost(
+                    localFriendCode = local, localVersion = 15L, localTurn = 4, localTimestamp = 10_000L,
+                    peerFriendCode = peer, peerVersion = 15L, peerTurn = 4, peerTimestamp = 10_500L
+                )
+            }
+        }
+        assertEquals(listOf("PS-1111"), winners)
+    }
+
+    @Test
+    fun resumeCoordinator_legacySaveWithoutFriendCodesResolvesByUniqueNameOrPromptsAmbiguous() {
+        val legacyState = MatchState(
+            matchId = "legacy-2p",
+            players = listOf(
+                PlayerState(playerId = "player_1", name = "Alex", life = 20, friendCode = null),
+                PlayerState(playerId = "opponent_1", name = "Sam", life = 17, friendCode = null)
+            ),
+            cards = emptyList(),
+            activePlayerId = "opponent_1",
+            isMultiplayerMatch = true
+        )
+
+        // Unique display name matches Sam -> opponent_1 without overwriting with Alex
+        val byName = MatchResumeCoordinator.resolveLocalSeatForSavedMatch(
+            matchState = legacyState,
+            localFriendCode = "PS-SAM1",
+            localDisplayName = "sam"
+        )
+        assertTrue(byName is LocalSeatResolution.Resolved)
+        assertEquals("opponent_1", (byName as LocalSeatResolution.Resolved).seat.playerId)
+        assertFalse(byName.matchedByFriendCode)
+
+        // Unrecognized name returns Ambiguous so UI prompts the user rather than forcing player_1
+        val ambiguous = MatchResumeCoordinator.resolveLocalSeatForSavedMatch(
+            matchState = legacyState,
+            localFriendCode = "PS-NEW9",
+            localDisplayName = "RenamedPlayer"
+        )
+        assertTrue(ambiguous is LocalSeatResolution.Ambiguous)
+        assertEquals(2, (ambiguous as LocalSeatResolution.Ambiguous).candidateSeats.size)
+
+        // Summary lookup matches single uncoded seat when other seats already have friendCodes
+        val summarySeats = listOf(
+            SavedMatchSeatSummary("player_1", "Alex", "PS-ALEX"),
+            SavedMatchSeatSummary("opponent_1", "Sam", null)
+        )
+        assertEquals(
+            "opponent_1",
+            MatchResumeCoordinator.resolveLocalSeatIdForSummary(summarySeats, "PS-SAM1", "DifferentName")
+        )
+    }
+
+    @Test
+    fun matchPersistenceRepository_roundTripsHostPlayerIdStateVersionAndSeatFriendCodes() = runBlocking {
+        val tempRoot = Files.createTempDirectory("phaseshift_resume_test").toFile()
+        try {
+            val repo = MatchPersistenceRepository(tempRoot)
+            val base = buildFourPlayerMatch(cardsPerPlayer = 4)
+            val swapped = MatchResumeCoordinator.buildResumedHostSeatPlan(
+                matchState = base,
+                hostSeatPlayerId = "p3",
+                localFriendCode = "PS-3333"
+            )!!.updatedMatchState
+            val advanced = GameReducer.reduce(
+                swapped,
+                GameAction.UpdateLife(playerId = "p1", delta = -4, timestamp = 9_999L)
+            )
+
+            repo.saveMatch(advanced)
+            val loaded = repo.loadMatch(advanced.matchId)
+            assertNotNull(loaded)
+            assertEquals("p3", loaded!!.hostPlayerId)
+            assertEquals(advanced.stateVersion, loaded.stateVersion)
+            assertEquals(listOf("PS-1111", "PS-2222", "PS-3333", "PS-4444"), loaded.players.map { it.friendCode })
+
+            val summaries = repo.listSavedMatches()
+            assertEquals(1, summaries.size)
+            val summary = summaries.first()
+            assertEquals("p3", summary.hostPlayerId)
+            assertEquals(advanced.stateVersion, summary.stateVersion)
+            assertEquals(4, summary.playerSeats.size)
+            assertEquals("PS-3333", summary.playerSeats[2].friendCode)
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun networkEnvelopeCodec_roundTripsMultiplayerUndoRequestAndUndoMetadata() {
+        val undoReq = NetworkEnvelope.UndoRequest(senderPlayerId = "opponent_1")
+        val decodedReq = NetworkEnvelopeCodec.decodeFromBase64Gzip(
+            NetworkEnvelopeCodec.encodeToBase64Gzip(undoReq)
+        ) as NetworkEnvelope.UndoRequest
+        assertEquals("opponent_1", decodedReq.senderPlayerId)
+
+        val state = buildFourPlayerMatch(cardsPerPlayer = 4)
+        val applied = NetworkEnvelope.AppliedAction(
+            matchId = state.matchId,
+            seq = 50L,
+            actorPlayerId = "p2",
+            action = GameAction.UpdateLife("p2", delta = -2, timestamp = 6_000L),
+            undoDepth = 48
+        )
+        val decodedApplied = NetworkEnvelopeCodec.decodeFromBase64Gzip(
+            NetworkEnvelopeCodec.encodeToBase64Gzip(applied)
+        ) as NetworkEnvelope.AppliedAction
+        assertEquals(48, decodedApplied.undoDepth)
+
+        val undoSnapshot = NetworkEnvelope.StateSnapshot(
+            matchState = state,
+            seq = 51L,
+            undoDepth = 47,
+            clearPendingActions = true
+        )
+        val decodedSnap = NetworkEnvelopeCodec.decodeFromBase64Gzip(
+            NetworkEnvelopeCodec.encodeToBase64Gzip(undoSnapshot)
+        ) as NetworkEnvelope.StateSnapshot
+        assertEquals(47, decodedSnap.undoDepth)
+        assertTrue(decodedSnap.clearPendingActions)
+    }
+
+    @Test
+    fun matchStateUndoRules_respectAllowUndoAndOtherPlayersTurnSetting() {
+        val base = buildFourPlayerMatch(cardsPerPlayer = 4, startingPlayerId = "p1")
+
+        // Default: undo enabled on any turn
+        val anyTurn = GameReducer.reduce(
+            MatchState("init", emptyList(), "", cards = emptyList()),
+            GameAction.StartMatch(
+                matchId = "undo-rules-1",
+                players = base.players,
+                initialCards = base.cards,
+                isMultiplayerMatch = true,
+                startingPlayerId = "p1",
+                allowUndo = true,
+                allowUndoDuringOtherTurns = true
+            )
+        )
+        assertTrue(anyTurn.canPlayerUndo("p1", isMultiplayer = true))
+        assertTrue(anyTurn.canPlayerUndo("p2", isMultiplayer = true))
+
+        // Active player's turn only
+        val ownTurnOnly = GameReducer.reduce(
+            MatchState("init", emptyList(), "", cards = emptyList()),
+            GameAction.StartMatch(
+                matchId = "undo-rules-2",
+                players = base.players,
+                initialCards = base.cards,
+                isMultiplayerMatch = true,
+                startingPlayerId = "p1",
+                allowUndo = true,
+                allowUndoDuringOtherTurns = false
+            )
+        )
+        assertTrue(ownTurnOnly.canPlayerUndo("p1", isMultiplayer = true))
+        assertFalse(ownTurnOnly.canPlayerUndo("p2", isMultiplayer = true))
+
+        // After advancing turn to p2, p2 can undo and p1 cannot
+        val p2Turn = GameReducer.reduce(ownTurnOnly, GameAction.AdvancePhase(passTurn = true))
+        assertEquals("p2", p2Turn.activePlayerId)
+        assertFalse(p2Turn.canPlayerUndo("p1", isMultiplayer = true))
+        assertTrue(p2Turn.canPlayerUndo("p2", isMultiplayer = true))
+
+        // Undos disabled in multiplayer, still allowed in solo
+        val disabled = ownTurnOnly.copy(allowUndo = false)
+        assertFalse(disabled.canPlayerUndo("p1", isMultiplayer = true))
+        assertFalse(disabled.canPlayerUndo("p2", isMultiplayer = true))
+        assertTrue(disabled.canPlayerUndo("p1", isMultiplayer = false))
+    }
+
+    @Test
+    fun oracleDatabaseFreshnessCheck_detectsEmptyOutdatedAndCurrentCatalogs() {
+        val remote = ScryfallBulkDataDto(
+            jsonlDownloadUri = "https://data.scryfall.io/oracle-cards/oracle-cards-20261126.jsonl.gz",
+            compressedSize = 18_000_000L,
+            updatedAt = "2026-11-26T10:04:12.000+00:00"
+        )
+
+        // Empty DB always requires sync even if timestamp somehow matches
+        assertFalse(
+            ScryfallOracleSyncer.isLocalDatabaseUpToDate(
+                localCardCount = 0,
+                lastSyncedUpdatedAt = remote.updatedAt,
+                lastSyncedDownloadUri = remote.jsonlDownloadUri,
+                remoteMetadata = remote
+            )
+        )
+
+        // Populated DB with no recorded timestamp requires sync once to establish baseline
+        assertFalse(
+            ScryfallOracleSyncer.isLocalDatabaseUpToDate(
+                localCardCount = 34_000,
+                lastSyncedUpdatedAt = null,
+                lastSyncedDownloadUri = null,
+                remoteMetadata = remote
+            )
+        )
+
+        // Populated DB with older timestamp requires update
+        assertFalse(
+            ScryfallOracleSyncer.isLocalDatabaseUpToDate(
+                localCardCount = 34_000,
+                lastSyncedUpdatedAt = "2026-11-25T10:04:12.000+00:00",
+                lastSyncedDownloadUri = "https://data.scryfall.io/oracle-cards/oracle-cards-20261125.jsonl.gz",
+                remoteMetadata = remote
+            )
+        )
+
+        // Populated DB with matching updatedAt is up to date (skips download)
+        assertTrue(
+            ScryfallOracleSyncer.isLocalDatabaseUpToDate(
+                localCardCount = 34_000,
+                lastSyncedUpdatedAt = "2026-11-26T10:04:12.000+00:00",
+                lastSyncedDownloadUri = remote.jsonlDownloadUri,
+                remoteMetadata = remote
+            )
+        )
+
+        // Fallback to download URI when updatedAt is omitted
+        val remoteNoTs = remote.copy(updatedAt = null)
+        assertTrue(
+            ScryfallOracleSyncer.isLocalDatabaseUpToDate(
+                localCardCount = 34_000,
+                lastSyncedUpdatedAt = null,
+                lastSyncedDownloadUri = remote.jsonlDownloadUri,
+                remoteMetadata = remoteNoTs
+            )
+        )
+        assertFalse(
+            ScryfallOracleSyncer.isLocalDatabaseUpToDate(
+                localCardCount = 34_000,
+                lastSyncedUpdatedAt = null,
+                lastSyncedDownloadUri = "https://data.scryfall.io/oracle-cards/old.jsonl.gz",
+                remoteMetadata = remoteNoTs
+            )
+        )
+    }
+
+    @Test
+    fun privateDrawActionLog_showsDrawnCardNameOnlyToDrawingPlayer() {
+        val players = listOf(
+            PlayerState(playerId = "p1", name = "Alice", life = 40),
+            PlayerState(playerId = "p2", name = "Bob", life = 40)
+        )
+        val initialCards = listOf(
+            CardInstance(
+                instanceId = "c1",
+                oracleId = "o1",
+                name = "Sol Ring",
+                typeLine = "Artifact",
+                ownerId = "p1",
+                controllerId = "p1",
+                zone = GameZone.LIBRARY
+            ),
+            CardInstance(
+                instanceId = "c2",
+                oracleId = "o2",
+                name = "Rhystic Study",
+                typeLine = "Enchantment",
+                ownerId = "p1",
+                controllerId = "p1",
+                zone = GameZone.LIBRARY
+            ),
+            CardInstance(
+                instanceId = "c3",
+                oracleId = "o3",
+                name = "Cyclonic Rift",
+                typeLine = "Instant",
+                ownerId = "p1",
+                controllerId = "p1",
+                zone = GameZone.LIBRARY
+            ),
+            CardInstance(
+                instanceId = "c4",
+                oracleId = "o4",
+                name = "Arcane Signet",
+                typeLine = "Artifact",
+                ownerId = "p1",
+                controllerId = "p1",
+                zone = GameZone.LIBRARY
+            )
+        )
+        var state = MatchState(
+            matchId = "private-draw-log-test",
+            players = players,
+            activePlayerId = "p1",
+            cards = initialCards
+        )
+
+        // 1. Drawing a single card reveals the card name only to p1
+        state = GameReducer.reduce(state, GameAction.DrawCard(playerId = "p1", count = 1, timestamp = 1_000L))
+        val singleDrawLog = state.actionLog.last()
+        assertEquals("Drew 1 card", singleDrawLog.message)
+        assertTrue(singleDrawLog.mentionedCards.isEmpty())
+        assertTrue(singleDrawLog.hasPrivateDetailsFor("p1"))
+        assertFalse(singleDrawLog.hasPrivateDetailsFor("p2"))
+        assertEquals("Drew Sol Ring", singleDrawLog.visibleMessageFor("p1"))
+        assertEquals("Drew 1 card", singleDrawLog.visibleMessageFor("p2"))
+        assertEquals(listOf("Sol Ring"), singleDrawLog.visibleMentionedCardsFor("p1").map { it.name })
+        assertTrue(singleDrawLog.visibleMentionedCardsFor("p2").isEmpty())
+
+        // 2. Drawing multiple cards reveals both names only to p1
+        state = GameReducer.reduce(state, GameAction.DrawCard(playerId = "p1", count = 2, timestamp = 2_000L))
+        val multiDrawLog = state.actionLog.last()
+        assertEquals("Drew 2 cards", multiDrawLog.message)
+        assertTrue(multiDrawLog.mentionedCards.isEmpty())
+        assertEquals("Drew 2 cards: Rhystic Study, Cyclonic Rift", multiDrawLog.visibleMessageFor("p1"))
+        assertEquals("Drew 2 cards", multiDrawLog.visibleMessageFor("p2"))
+        assertEquals(
+            listOf("Rhystic Study", "Cyclonic Rift"),
+            multiDrawLog.visibleMentionedCardsFor("p1").map { it.name }
+        )
+        assertTrue(multiDrawLog.visibleMentionedCardsFor("p2").isEmpty())
+
+        // 3. Direct MoveCard from LIBRARY -> HAND also keeps card name private to p1
+        state = GameReducer.reduce(
+            state,
+            GameAction.MoveCard(instanceId = "c4", targetZone = GameZone.HAND, timestamp = 3_000L)
+        )
+        val moveDrawLog = state.actionLog.last()
+        assertFalse(moveDrawLog.message.contains("Arcane Signet"))
+        assertTrue(moveDrawLog.mentionedCards.isEmpty())
+        assertTrue(moveDrawLog.visibleMessageFor("p1").contains("Arcane Signet"))
+        assertFalse(moveDrawLog.visibleMessageFor("p2").contains("Arcane Signet"))
+        assertEquals(listOf("Arcane Signet"), moveDrawLog.visibleMentionedCardsFor("p1").map { it.name })
+        assertTrue(moveDrawLog.visibleMentionedCardsFor("p2").isEmpty())
+
+        // 4. Network serialization preserves private draw metadata across synced snapshots
+        val snapshot = NetworkEnvelope.StateSnapshot(matchState = state, seq = 3L)
+        val decoded = NetworkEnvelopeCodec.decodeFromBase64Gzip(
+            NetworkEnvelopeCodec.encodeToBase64Gzip(snapshot)
+        ) as NetworkEnvelope.StateSnapshot
+        val decodedDrawLog = decoded.matchState.actionLog.first()
+        assertEquals("Drew Sol Ring", decodedDrawLog.visibleMessageFor("p1"))
+        assertEquals("Drew 1 card", decodedDrawLog.visibleMessageFor("p2"))
     }
 }

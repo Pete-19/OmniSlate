@@ -61,6 +61,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
@@ -103,6 +104,9 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import coil3.compose.AsyncImage
+import com.phaseshift.app.data.local.OracleCard
+import com.phaseshift.app.data.network.PublicDeckSummary
+import com.phaseshift.app.data.network.RoomChatMessage
 import com.phaseshift.app.game.model.BattlefieldRow
 import com.phaseshift.app.game.model.CardInstance
 import com.phaseshift.app.game.model.GameAction
@@ -155,10 +159,11 @@ private enum class InspectSide {
     RIGHT
 }
 
-private enum class HandSortMode(val label: String) {
+internal enum class HandSortMode(val label: String) {
     DRAWN("As Drawn"),
-    NAME("Name"),
-    TYPE("Card Type")
+    MANA("Mana Value"),
+    TYPE("Card Type"),
+    NAME("Name")
 }
 
 private data class PendingConfirmation(
@@ -329,7 +334,34 @@ fun TabletopScreen(
             )
         }
     },
+    onSearchTokens: suspend (String) -> List<OracleCard> = { emptyList() },
+    onSpawnOracleToken: (
+        controllerId: String,
+        tokenCard: OracleCard,
+        count: Int,
+        enterTapped: Boolean
+    ) -> Unit = { controllerId, tokenCard, count, enterTapped ->
+        repeat(count.coerceAtLeast(1)) {
+            onDispatchAction(
+                GameAction.SpawnToken(
+                    instanceId = UUID.randomUUID().toString(),
+                    controllerId = controllerId,
+                    name = tokenCard.name,
+                    manaCost = tokenCard.manaCost,
+                    typeLine = tokenCard.typeLine.ifBlank { "Token" },
+                    oracleText = tokenCard.oracleText,
+                    power = tokenCard.power?.takeIf { it.isNotBlank() },
+                    toughness = tokenCard.toughness?.takeIf { it.isNotBlank() },
+                    imageUri = tokenCard.imageUriNormal,
+                    oracleId = tokenCard.oracleId,
+                    enterTapped = enterTapped
+                )
+            )
+        }
+    },
     onUndo: () -> Unit = {},
+    chatMessages: List<RoomChatMessage> = emptyList(),
+    onSendChatMessage: (String) -> Unit = {},
     onRestartMatch: () -> Unit = {},
     onReturnToRoom: () -> Unit = {},
     onRequestSync: () -> Unit = {},
@@ -422,6 +454,14 @@ fun TabletopScreen(
     val allOpponents = remember(matchState.players, localPlayer.playerId) {
         matchState.players.filter { it.playerId != localPlayer.playerId }
     }
+    var showMatchChatModal by remember { mutableStateOf(false) }
+    var lastSeenChatCount by remember(matchState.matchId) { mutableIntStateOf(chatMessages.size) }
+    LaunchedEffect(showMatchChatModal, chatMessages.size) {
+        if (showMatchChatModal || chatMessages.size < lastSeenChatCount) {
+            lastSeenChatCount = chatMessages.size
+        }
+    }
+    val unreadChatCount = (chatMessages.size - lastSeenChatCount).coerceAtLeast(0)
     val isPodMode = allOpponents.size > 1
     var focusedOpponentId by remember(matchState.matchId, localPlayer.playerId) {
         mutableStateOf<String?>(null)
@@ -551,13 +591,14 @@ fun TabletopScreen(
 
     BackHandler(onBack = { requestExitToHome() })
     var selectedArrowColorHex by remember { mutableLongStateOf(0xFFEF4444L) }
+    var hasManualArrowColor by remember { mutableStateOf(false) }
     var dragArrowSourceId by remember { mutableStateOf<String?>(null) }
     var dragArrowEndOffset by remember { mutableStateOf<Offset?>(null) }
     var rootBoxCoordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
     val targetBoundsInRoot = remember { mutableStateMapOf<String, Rect>() }
 
     fun effectiveArrowColor(): Long {
-        return if (matchState.currentPhase == TurnPhase.BLOCKERS && selectedArrowColorHex == 0xFFEF4444L) {
+        return if (!hasManualArrowColor && matchState.currentPhase == TurnPhase.BLOCKERS && selectedArrowColorHex == 0xFFEF4444L) {
             0xFF38BDF8L
         } else {
             selectedArrowColorHex
@@ -657,6 +698,12 @@ fun TabletopScreen(
     val localHand = remember(rawLocalHand, handSortMode) {
         when (handSortMode) {
             HandSortMode.DRAWN -> rawLocalHand
+            HandSortMode.MANA -> rawLocalHand.sortedWith(
+                compareBy(
+                    { if (it.isLandCard()) -1 else PublicDeckSummary.estimateManaValue(it.manaCost) },
+                    { it.name }
+                )
+            )
             HandSortMode.NAME -> rawLocalHand.sortedBy { it.name }
             HandSortMode.TYPE -> rawLocalHand.sortedWith(compareBy({ it.isLandCard() }, { it.typeLine }, { it.name }))
         }
@@ -1216,13 +1263,18 @@ fun TabletopScreen(
                         activePlayerName = matchState.playerById(matchState.activePlayerId)?.name ?: "Player",
                         currentPhase = matchState.currentPhase,
                         latestLogMessage = if (showActionTicker) {
-                            matchState.actionLog.lastOrNull()?.let { "${it.actorName}: ${it.message}" }
+                            matchState.actionLog.lastOrNull()?.let {
+                                "${it.actorName}: ${it.visibleMessageFor(localPlayer.playerId)}"
+                            }
                         } else {
                             null
                         },
                         arrowCount = matchState.arrows.size,
-                        selectedArrowColorHex = selectedArrowColorHex,
-                        onSelectArrowColor = { selectedArrowColorHex = it },
+                        selectedArrowColorHex = effectiveArrowColor(),
+                        onSelectArrowColor = {
+                            hasManualArrowColor = true
+                            selectedArrowColorHex = it
+                        },
                         onClearArrows = { onDispatchAction(GameAction.ClearAllArrows()) },
                         onOpenLog = { activeMatchToolsTab = MatchToolsTab.LOG }
                     )
@@ -1455,12 +1507,14 @@ fun TabletopScreen(
                 commandCount = matchState.cardsInZone(localPlayer.playerId, GameZone.COMMAND).size,
                 sideboardCount = matchState.cardsInZone(localPlayer.playerId, GameZone.SIDEBOARD).size,
                 actionLogCount = matchState.actionLog.size,
-                canUndo = canUndo,
+                canUndo = canUndo && matchState.canPlayerUndo(localPlayer.playerId, isMultiplayer),
                 isMultiplayer = isMultiplayer,
                 isGuestPeer = isGuestPeer,
                 canControlPhases = canAdvancePhases,
                 isTargetSelectionActive = pendingTargetSourceCard != null,
                 onUndo = onUndo,
+                unreadChatCount = unreadChatCount,
+                onOpenChat = { showMatchChatModal = true },
                 onOpenTokenCreator = { showTokenCreatorForPlayerId = localPlayer.playerId },
                 onOpenDiceRoller = { activeMatchToolsTab = MatchToolsTab.DICE },
                 onOpenActionLog = { activeMatchToolsTab = MatchToolsTab.LOG },
@@ -1627,6 +1681,7 @@ fun TabletopScreen(
                             )
 
                             if (activeTargetSource != null) {
+                                val activeColorHex = effectiveArrowColor()
                                 ARROW_COLOR_PRESETS.forEach { (hex, _) ->
                                     Box(
                                         modifier = Modifier
@@ -1634,11 +1689,14 @@ fun TabletopScreen(
                                             .clip(CircleShape)
                                             .background(Color(hex))
                                             .border(
-                                                width = if (selectedArrowColorHex == hex) 2.dp else 0.dp,
+                                                width = if (activeColorHex == hex) 2.dp else 0.dp,
                                                 color = Color.White,
                                                 shape = CircleShape
                                             )
-                                            .clickable { selectedArrowColorHex = hex }
+                                            .clickable {
+                                                hasManualArrowColor = true
+                                                selectedArrowColorHex = hex
+                                            }
                                     )
                                 }
                             }
@@ -2284,6 +2342,8 @@ fun TabletopScreen(
         TokenCreatorModal(
             players = allowedPlayers,
             defaultControllerId = if (isMultiplayer) localPlayer.playerId else defaultSeatId,
+            onSearchTokens = onSearchTokens,
+            onSpawnOracleToken = onSpawnOracleToken,
             onCreateTokens = onSpawnCustomTokens,
             onDismiss = { showTokenCreatorForPlayerId = null }
         )
@@ -2516,11 +2576,23 @@ fun TabletopScreen(
         )
     }
 
+    if (showMatchChatModal) {
+        MatchChatModal(
+            chatMessages = chatMessages,
+            localPlayer = localPlayer,
+            allPlayers = matchState.players,
+            onSendMessage = onSendChatMessage,
+            onDismiss = { showMatchChatModal = false }
+        )
+    }
+
     if (showSpreadHandModal) {
         HandSpreadModal(
             handCards = localHand,
             viewMode = spreadHandViewMode,
             onViewModeChange = { spreadHandViewMode = it },
+            sortMode = handSortMode,
+            onSortModeChange = { handSortMode = it },
             onPlayCard = { card, targetZone, enterTapped, isFaceDown, toBottom ->
                 onDispatchAction(
                     GameAction.MoveCard(
@@ -2726,7 +2798,7 @@ fun TabletopScreen(
             activeReveal.cards.map { it.toPreviewCardInstance() }
         } else {
             matchState.actionLog
-                .flatMap { it.mentionedCards }
+                .flatMap { it.visibleMentionedCardsFor(localPlayer.playerId) }
                 .distinctBy { it.instanceId }
                 .map { ref ->
                     matchState.cards.firstOrNull {
@@ -3236,7 +3308,9 @@ private fun CenterBattleDividerStrip(
                     shape = RoundedCornerShape(50),
                     color = ArenaSurfaceDark.copy(alpha = 0.92f),
                     border = BorderStroke(1.dp, ArenaOutlineVariantDark),
-                    modifier = Modifier.padding(horizontal = 6.dp)
+                    modifier = Modifier
+                        .weight(1f, fill = false)
+                        .padding(horizontal = 6.dp)
                 ) {
                     Text(
                         text = latestLogMessage,
@@ -3249,26 +3323,44 @@ private fun CenterBattleDividerStrip(
                 }
             }
 
-            // Arrow Controls when arrows are active
-            if (arrowCount > 0) {
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    verticalAlignment = Alignment.CenterVertically
+            // Always-visible Targeting Arrow Color Selector (+ Clear pill when arrows exist)
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = ArenaSurfaceDark.copy(alpha = 0.92f),
+                    border = BorderStroke(1.dp, ArenaOutlineVariantDark)
                 ) {
-                    ARROW_COLOR_PRESETS.forEach { (hex, _) ->
-                        Box(
-                            modifier = Modifier
-                                .size(11.dp)
-                                .clip(CircleShape)
-                                .background(Color(hex))
-                                .border(
-                                    width = if (selectedArrowColorHex == hex) 1.5.dp else 0.dp,
-                                    color = Color.White,
-                                    shape = CircleShape
-                                )
-                                .clickable { onSelectArrowColor(hex) }
+                    Row(
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = ArenaIcons.Target,
+                            contentDescription = "Arrow color",
+                            tint = Color(selectedArrowColorHex),
+                            modifier = Modifier.size(10.dp)
                         )
+                        ARROW_COLOR_PRESETS.forEach { (hex, _) ->
+                            Box(
+                                modifier = Modifier
+                                    .size(11.dp)
+                                    .clip(CircleShape)
+                                    .background(Color(hex))
+                                    .border(
+                                        width = if (selectedArrowColorHex == hex) 1.5.dp else 0.dp,
+                                        color = Color.White,
+                                        shape = CircleShape
+                                    )
+                                    .clickable { onSelectArrowColor(hex) }
+                            )
+                        }
                     }
+                }
+                if (arrowCount > 0) {
                     Surface(
                         onClick = onClearArrows,
                         shape = RoundedCornerShape(50),
@@ -3276,7 +3368,7 @@ private fun CenterBattleDividerStrip(
                         border = BorderStroke(1.dp, ArenaCrimson)
                     ) {
                         Text(
-                            text = "Clear Arrows ($arrowCount)",
+                            text = "Clear ($arrowCount)",
                             fontSize = 8.5.sp,
                             fontWeight = FontWeight.Bold,
                             color = Color(0xFFFECACA),
@@ -3284,8 +3376,6 @@ private fun CenterBattleDividerStrip(
                         )
                     }
                 }
-            } else {
-                Spacer(Modifier.width(4.dp))
             }
         }
     }
@@ -4251,6 +4341,8 @@ private fun RightCommandHub(
     canControlPhases: Boolean,
     isTargetSelectionActive: Boolean,
     onUndo: () -> Unit,
+    unreadChatCount: Int = 0,
+    onOpenChat: () -> Unit = {},
     onOpenTokenCreator: () -> Unit,
     onOpenDiceRoller: () -> Unit,
     onOpenActionLog: () -> Unit,
@@ -4284,7 +4376,7 @@ private fun RightCommandHub(
 ) {
     var showTopMenu by remember { mutableStateOf(false) }
     var showLibraryMenu by remember { mutableStateOf(false) }
-    val undoEnabled = canUndo && !isMultiplayer && !isGuestPeer
+    val undoEnabled = canUndo
     val tabletopPalette = LocalTabletopPalette.current
 
     Surface(
@@ -4301,7 +4393,7 @@ private fun RightCommandHub(
                 .padding(horizontal = 6.dp, vertical = 5.dp),
             verticalArrangement = Arrangement.SpaceBetween
         ) {
-            // 1. Top Utility Icon Strip (Undo, +Token, Dice, Menu)
+            // 1. Top Utility Icon Strip (Undo, Chat, Menu)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(4.dp)
@@ -4314,15 +4406,10 @@ private fun RightCommandHub(
                     modifier = Modifier.weight(1f)
                 )
                 HubIconButton(
-                    icon = ArenaIcons.Sparkles,
+                    icon = ArenaIcons.Chat,
                     tint = tabletopPalette.accentPrimary,
-                    onClick = onOpenTokenCreator,
-                    modifier = Modifier.weight(1f)
-                )
-                HubIconButton(
-                    icon = ArenaIcons.Dice,
-                    tint = tabletopPalette.accentTertiary,
-                    onClick = onOpenDiceRoller,
+                    showBadge = unreadChatCount > 0,
+                    onClick = onOpenChat,
                     modifier = Modifier.weight(1f)
                 )
                 Box(modifier = Modifier.weight(1f)) {
@@ -4905,6 +4992,7 @@ private fun HubIconButton(
     icon: ImageVector,
     tint: Color,
     enabled: Boolean = true,
+    showBadge: Boolean = false,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -4923,6 +5011,16 @@ private fun HubIconButton(
                 tint = tint,
                 modifier = Modifier.size(14.dp)
             )
+            if (showBadge) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(top = 3.dp, end = 4.dp)
+                        .size(6.dp)
+                        .clip(CircleShape)
+                        .background(ArenaCrimson)
+                )
+            }
         }
     }
 }

@@ -1896,6 +1896,18 @@ class ExampleUnitTest {
             }
         }
 
+        override suspend fun searchTokens(query: String, limit: Int): List<OracleCard> {
+            return cards.filter { card ->
+                val isToken = card.typeLine.contains("Token", ignoreCase = true) ||
+                    card.typeLine.contains("Emblem", ignoreCase = true)
+                val matches = query.isBlank() ||
+                    card.name.contains(query, ignoreCase = true) ||
+                    card.typeLine.contains(query, ignoreCase = true) ||
+                    (card.oracleText?.contains(query, ignoreCase = true) == true)
+                isToken && matches
+            }.take(limit)
+        }
+
         override suspend fun getCardByOracleId(oracleId: String): OracleCard? {
             return cards.firstOrNull { it.oracleId == oracleId }
         }

@@ -237,6 +237,16 @@ data class PublicDeckSummary(
 }
 
 @Serializable
+enum class ResumeSeatVerification(val label: String) {
+    NONE(""),
+    VERIFIED("Verified"),
+    HOST_NEWER("Will Sync"),
+    GUEST_NEWER("Newer Save"),
+    MATCH_MISMATCH("Wrong Match"),
+    IDENTITY_CONFLICT("Seat Conflict")
+}
+
+@Serializable
 data class RoomSeatInfo(
     val seatPlayerId: String,
     val displayName: String,
@@ -247,7 +257,11 @@ data class RoomSeatInfo(
     val highRollResult: Int? = null,
     val deckSummary: PublicDeckSummary? = null,
     val transportLabel: String? = null,
-    val seatColorIndex: Int = 0
+    val seatColorIndex: Int = 0,
+    val resumeVerification: ResumeSeatVerification = ResumeSeatVerification.NONE,
+    val reportedSaveVersion: Long? = null,
+    val reportedSaveTurn: Int? = null,
+    val reportedSaveTimestamp: Long? = null
 )
 
 @Serializable
@@ -257,7 +271,8 @@ data class RoomChatMessage(
     val text: String,
     val isSystemEvent: Boolean = false,
     val timestamp: Long = System.currentTimeMillis(),
-    val senderSeatId: String? = null
+    val senderSeatId: String? = null,
+    val matchElapsedSeconds: Long? = null
 )
 
 @Serializable
@@ -269,11 +284,22 @@ data class LobbyRoomState(
     val startingPlayerRule: StartingPlayerRule = StartingPlayerRule.RANDOM,
     val designatedFirstPlayerId: String? = null,
     val openDecklists: Boolean = false,
+    val allowUndo: Boolean = true,
+    val allowUndoDuringOtherTurns: Boolean = true,
     val seats: List<RoomSeatInfo> = emptyList(),
     val gamesPlayed: Int = 0,
     val winCountsBySeat: Map<String, Int> = emptyMap(),
     val lastWinnerSeatId: String? = null,
     val lastLoserSeatId: String? = null,
     val chatLog: List<RoomChatMessage> = emptyList(),
-    val updatedTimestamp: Long = System.currentTimeMillis()
-)
+    val updatedTimestamp: Long = System.currentTimeMillis(),
+    val hostSeatPlayerId: String = "player_1",
+    val resumedMatchId: String? = null,
+    val resumedStateVersion: Long = 0L,
+    val resumedTurnNumber: Int = 0,
+    val resumedLastUpdatedTimestamp: Long = 0L,
+    val resumeWarningMessage: String? = null
+) {
+    fun effectiveHostSeatId(): String =
+        seats.firstOrNull { it.isHost }?.seatPlayerId ?: hostSeatPlayerId
+}

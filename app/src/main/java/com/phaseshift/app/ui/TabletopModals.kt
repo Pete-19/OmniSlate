@@ -35,6 +35,9 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -72,6 +75,14 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import coil3.compose.AsyncImage
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.ImeAction
+import com.phaseshift.app.data.local.OracleCard
+import com.phaseshift.app.data.network.RoomChatMessage
+import kotlinx.coroutines.delay
 import com.phaseshift.app.game.model.BattlefieldRow
 import com.phaseshift.app.game.model.CardInstance
 import com.phaseshift.app.game.model.GameLogEntry
@@ -523,6 +534,8 @@ internal fun HandSpreadModal(
     handCards: List<CardInstance>,
     viewMode: HandSpreadViewMode = HandSpreadViewMode.GRID,
     onViewModeChange: (HandSpreadViewMode) -> Unit = {},
+    sortMode: HandSortMode = HandSortMode.DRAWN,
+    onSortModeChange: (HandSortMode) -> Unit = {},
     onPlayCard: (card: CardInstance, targetZone: GameZone, enterTapped: Boolean, isFaceDown: Boolean, toBottom: Boolean) -> Unit,
     onRevealCard: (CardInstance) -> Unit,
     onInspectCard: (CardInstance) -> Unit,
@@ -530,6 +543,7 @@ internal fun HandSpreadModal(
 ) {
     val gridScrollState = rememberScrollState()
     val listState = rememberLazyListState()
+    var showSortDropdown by remember { mutableStateOf(false) }
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -589,6 +603,70 @@ internal fun HandSpreadModal(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
+                        // Compact Sort-By dropdown
+                        Box {
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (sortMode != HandSortMode.DRAWN) {
+                                    ArenaCyan.copy(alpha = 0.16f)
+                                } else {
+                                    ArenaSurfaceLowDark
+                                },
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (sortMode != HandSortMode.DRAWN) {
+                                        ArenaCyan.copy(alpha = 0.65f)
+                                    } else {
+                                        ArenaOutlineVariantDark
+                                    }
+                                ),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable { showSortDropdown = true }
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "Sort: ${sortMode.label}",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (sortMode != HandSortMode.DRAWN) ArenaCyan else Color.White,
+                                        maxLines = 1
+                                    )
+                                    Icon(
+                                        imageVector = ArenaIcons.ChevronDown,
+                                        contentDescription = "Sort hand",
+                                        tint = if (sortMode != HandSortMode.DRAWN) ArenaCyan else ArenaOnSurfaceVariantDark,
+                                        modifier = Modifier.size(13.dp)
+                                    )
+                                }
+                            }
+                            DropdownMenu(
+                                expanded = showSortDropdown,
+                                onDismissRequest = { showSortDropdown = false }
+                            ) {
+                                HandSortMode.entries.forEach { mode ->
+                                    val isSelected = sortMode == mode
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                text = if (isSelected) "✓ ${mode.label}" else mode.label,
+                                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
+                                                color = if (isSelected) ArenaCyan else Color.Unspecified
+                                            )
+                                        },
+                                        onClick = {
+                                            showSortDropdown = false
+                                            onSortModeChange(mode)
+                                        }
+                                    )
+                                }
+                            }
+                        }
+
                         // Selectable view modes: Grid, Compact, Detailed, Large
                         Surface(
                             shape = RoundedCornerShape(10.dp),
@@ -2207,6 +2285,13 @@ private fun InspectorChipButton(
 internal fun TokenCreatorModal(
     players: List<PlayerState>,
     defaultControllerId: String,
+    onSearchTokens: suspend (String) -> List<OracleCard> = { emptyList() },
+    onSpawnOracleToken: (
+        controllerId: String,
+        tokenCard: OracleCard,
+        count: Int,
+        enterTapped: Boolean
+    ) -> Unit = { _, _, _, _ -> },
     onCreateTokens: (
         controllerId: String,
         name: String,
@@ -2228,14 +2313,31 @@ internal fun TokenCreatorModal(
     var quantity by remember { mutableIntStateOf(1) }
     var enterTapped by remember { mutableStateOf(false) }
 
+    var showTokenSearch by remember { mutableStateOf(false) }
+    var tokenSearchQuery by remember { mutableStateOf("") }
+    var tokenSearchResults by remember { mutableStateOf<List<OracleCard>>(emptyList()) }
+    var isSearchingTokens by remember { mutableStateOf(false) }
+    var searchNonce by remember { mutableIntStateOf(0) }
+    val searchListState = rememberLazyListState()
+
+    LaunchedEffect(showTokenSearch, tokenSearchQuery, searchNonce) {
+        if (!showTokenSearch) return@LaunchedEffect
+        isSearchingTokens = true
+        if (tokenSearchQuery.isNotBlank()) {
+            delay(180L)
+        }
+        tokenSearchResults = runCatching { onSearchTokens(tokenSearchQuery) }.getOrDefault(emptyList())
+        isSearchingTokens = false
+    }
+
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
         Surface(
             modifier = Modifier
-                .fillMaxWidth(0.88f)
-                .fillMaxHeight(0.90f),
+                .fillMaxWidth(0.90f)
+                .fillMaxHeight(0.92f),
             shape = RoundedCornerShape(18.dp),
             color = ArenaSurfaceDark,
             border = BorderStroke(1.5.dp, ArenaGold.copy(alpha = 0.6f))
@@ -2256,20 +2358,24 @@ internal fun TokenCreatorModal(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Icon(
-                            imageVector = ArenaIcons.Sparkles,
+                            imageVector = if (showTokenSearch) ArenaIcons.Search else ArenaIcons.Sparkles,
                             contentDescription = null,
-                            tint = ArenaGold,
+                            tint = if (showTokenSearch) ArenaCyan else ArenaGold,
                             modifier = Modifier.size(20.dp)
                         )
                         Column {
                             Text(
-                                text = "Create Tokens",
+                                text = if (showTokenSearch) "Search Actual Tokens" else "Create Tokens",
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.ExtraBold,
                                 color = Color.White
                             )
                             Text(
-                                text = "Tap a preset to spawn immediately or customize below",
+                                text = if (showTokenSearch) {
+                                    "Search official MTG tokens & emblems — tap any card to spawn ×$quantity"
+                                } else {
+                                    "Tap a preset, search official tokens, or customize below"
+                                },
                                 style = MaterialTheme.typography.labelSmall,
                                 color = ArenaOnSurfaceVariantDark
                             )
@@ -2280,6 +2386,36 @@ internal fun TokenCreatorModal(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = if (showTokenSearch) ArenaCyan.copy(alpha = 0.22f) else ArenaSurfaceContainerDark,
+                            border = BorderStroke(
+                                1.dp,
+                                if (showTokenSearch) ArenaCyan else ArenaCyan.copy(alpha = 0.6f)
+                            ),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(50))
+                                .clickable { showTokenSearch = !showTokenSearch }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Icon(
+                                    imageVector = if (showTokenSearch) ArenaIcons.Sparkles else ArenaIcons.Search,
+                                    contentDescription = null,
+                                    tint = if (showTokenSearch) ArenaGold else ArenaCyan,
+                                    modifier = Modifier.size(13.dp)
+                                )
+                                Text(
+                                    text = if (showTokenSearch) "Presets & Custom" else "Search Tokens",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (showTokenSearch) ArenaGold else ArenaCyan
+                                )
+                            }
+                        }
                         listOf(1, 2, 3, 5).forEach { countOption ->
                             ArenaStatusPill(
                                 text = "×$countOption",
@@ -2316,138 +2452,385 @@ internal fun TokenCreatorModal(
 
                 HorizontalDivider(color = ArenaOutlineVariantDark)
 
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .weight(1f),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
+                if (showTokenSearch) {
+                    // Real MTG Token & Emblem Search View
                     Column(
                         modifier = Modifier
-                            .weight(0.55f)
-                            .fillMaxHeight()
-                            .verticalScrollWithIndicator(rememberScrollState()),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                            .fillMaxWidth()
+                            .weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        InspectorSectionLabel("QUICK PRESETS (SPAWNS ×$quantity)")
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            COMMON_TOKEN_PRESETS.forEach { preset ->
-                                val ptLabel = if (preset.power != null && preset.toughness != null) {
-                                    " (${preset.power}/${preset.toughness})"
-                                } else {
-                                    ""
-                                }
-                                Surface(
-                                    onClick = {
-                                        onCreateTokens(
-                                            selectedControllerId,
-                                            preset.name,
-                                            preset.typeLine,
-                                            preset.power,
-                                            preset.toughness,
-                                            preset.oracleText.ifBlank { null },
-                                            quantity,
-                                            enterTapped
-                                        )
-                                        onDismiss()
-                                    },
-                                    shape = RoundedCornerShape(10.dp),
-                                    color = ArenaSurfaceContainerDark,
-                                    border = BorderStroke(1.dp, preset.accent.copy(alpha = 0.5f))
+                            OutlinedTextField(
+                                value = tokenSearchQuery,
+                                onValueChange = { tokenSearchQuery = it },
+                                placeholder = {
+                                    Text(
+                                        text = "Search tokens (e.g. Treasure, 4/4 Angel, Spirit, Zombie, Emblem)...",
+                                        style = MaterialTheme.typography.bodySmall
+                                    )
+                                },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = ArenaIcons.Search,
+                                        contentDescription = null,
+                                        tint = ArenaCyan,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                },
+                                trailingIcon = if (tokenSearchQuery.isNotEmpty()) {
+                                    {
+                                        IconButton(onClick = { tokenSearchQuery = "" }) {
+                                            Icon(
+                                                imageVector = ArenaIcons.Close,
+                                                contentDescription = "Clear search",
+                                                tint = ArenaOnSurfaceVariantDark,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        }
+                                    }
+                                } else null,
+                                singleLine = true,
+                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                                keyboardActions = KeyboardActions(onSearch = { searchNonce++ }),
+                                modifier = Modifier.weight(1f)
+                            )
+                            Button(
+                                onClick = { searchNonce++ },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = ArenaCyan,
+                                    contentColor = Color(0xFF041420)
+                                ),
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.height(50.dp)
+                            ) {
+                                Icon(
+                                    imageVector = ArenaIcons.Search,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(5.dp))
+                                Text("Search", fontWeight = FontWeight.ExtraBold)
+                            }
+                        }
+
+                        if (isSearchingTokens && tokenSearchResults.isEmpty()) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .weight(1f),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
                                 ) {
-                                    Column(
-                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(20.dp),
+                                        strokeWidth = 2.dp,
+                                        color = ArenaCyan
+                                    )
+                                    Text(
+                                        text = "Searching official tokens...",
+                                        color = ArenaOnSurfaceVariantDark,
+                                        style = MaterialTheme.typography.bodySmall
+                                    )
+                                }
+                            }
+                        } else if (tokenSearchResults.isEmpty()) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .weight(1f),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = if (tokenSearchQuery.isBlank()) {
+                                        "Type a token name above and tap Search to find official tokens."
+                                    } else {
+                                        "No tokens matched \"$tokenSearchQuery\". Try another name, type, or P/T (e.g. \"1/1 Spirit\")."
+                                    },
+                                    color = ArenaOnSurfaceVariantDark,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    textAlign = TextAlign.Center
+                                )
+                            }
+                        } else {
+                            val pairedRows = remember(tokenSearchResults) {
+                                tokenSearchResults.chunked(2)
+                            }
+                            LazyColumn(
+                                state = searchListState,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .weight(1f)
+                                    .arenaLazyVerticalScrollbar(searchListState),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                items(pairedRows, key = { row -> row.joinToString("_") { it.oracleId } }) { rowCards ->
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                                     ) {
-                                        Text(
-                                            text = "${preset.name}$ptLabel",
-                                            fontSize = 11.sp,
-                                            fontWeight = FontWeight.Bold,
-                                            color = preset.accent
-                                        )
-                                        Text(
-                                            text = preset.typeLine.removePrefix("Token "),
-                                            fontSize = 9.sp,
-                                            color = ArenaOnSurfaceVariantDark
-                                        )
+                                        rowCards.forEach { tokenCard ->
+                                            val ptBadge = if (!tokenCard.power.isNullOrBlank() && !tokenCard.toughness.isNullOrBlank()) {
+                                                "${tokenCard.power}/${tokenCard.toughness}"
+                                            } else {
+                                                null
+                                            }
+                                            Surface(
+                                                onClick = {
+                                                    onSpawnOracleToken(
+                                                        selectedControllerId,
+                                                        tokenCard,
+                                                        quantity,
+                                                        enterTapped
+                                                    )
+                                                    onDismiss()
+                                                },
+                                                shape = RoundedCornerShape(12.dp),
+                                                color = ArenaSurfaceContainerDark,
+                                                border = BorderStroke(1.dp, ArenaCyan.copy(alpha = 0.42f)),
+                                                modifier = Modifier.weight(1f)
+                                            ) {
+                                                Row(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .padding(8.dp),
+                                                    horizontalArrangement = Arrangement.spacedBy(9.dp),
+                                                    verticalAlignment = Alignment.CenterVertically
+                                                ) {
+                                                    if (!tokenCard.imageUriNormal.isNullOrBlank()) {
+                                                        AsyncImage(
+                                                            model = tokenCard.imageUriNormal,
+                                                            contentDescription = tokenCard.name,
+                                                            contentScale = ContentScale.Crop,
+                                                            modifier = Modifier
+                                                                .width(46.dp)
+                                                                .height(64.dp)
+                                                                .clip(RoundedCornerShape(6.dp))
+                                                                .border(
+                                                                    0.8.dp,
+                                                                    ArenaOutlineDark,
+                                                                    RoundedCornerShape(6.dp)
+                                                                )
+                                                        )
+                                                    } else {
+                                                        Box(
+                                                            modifier = Modifier
+                                                                .width(46.dp)
+                                                                .height(64.dp)
+                                                                .clip(RoundedCornerShape(6.dp))
+                                                                .background(ArenaSurfaceLowDark)
+                                                                .border(
+                                                                    0.8.dp,
+                                                                    ArenaOutlineDark,
+                                                                    RoundedCornerShape(6.dp)
+                                                                ),
+                                                            contentAlignment = Alignment.Center
+                                                        ) {
+                                                            Icon(
+                                                                imageVector = ArenaIcons.Sparkles,
+                                                                contentDescription = null,
+                                                                tint = ArenaGold,
+                                                                modifier = Modifier.size(18.dp)
+                                                            )
+                                                        }
+                                                    }
+
+                                                    Column(
+                                                        modifier = Modifier.weight(1f),
+                                                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                                                    ) {
+                                                        Row(
+                                                            modifier = Modifier.fillMaxWidth(),
+                                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                                            verticalAlignment = Alignment.CenterVertically
+                                                        ) {
+                                                            Text(
+                                                                text = tokenCard.name,
+                                                                fontSize = 12.sp,
+                                                                fontWeight = FontWeight.ExtraBold,
+                                                                color = Color.White,
+                                                                maxLines = 1,
+                                                                overflow = TextOverflow.Ellipsis,
+                                                                modifier = Modifier.weight(1f)
+                                                            )
+                                                            if (ptBadge != null) {
+                                                                ArenaStatusPill(
+                                                                    text = ptBadge,
+                                                                    color = ArenaGold,
+                                                                    monospace = true
+                                                                )
+                                                            }
+                                                        }
+                                                        Text(
+                                                            text = tokenCard.typeLine,
+                                                            fontSize = 10.sp,
+                                                            fontWeight = FontWeight.SemiBold,
+                                                            color = ArenaCyan,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis
+                                                        )
+                                                        if (!tokenCard.oracleText.isNullOrBlank()) {
+                                                            Text(
+                                                                text = tokenCard.oracleText.replace("\n", " • "),
+                                                                fontSize = 9.5.sp,
+                                                                color = ArenaOnSurfaceVariantDark,
+                                                                maxLines = 2,
+                                                                overflow = TextOverflow.Ellipsis
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if (rowCards.size == 1) {
+                                            Spacer(modifier = Modifier.weight(1f))
+                                        }
                                     }
                                 }
                             }
                         }
                     }
-
-                    Surface(
+                } else {
+                    Row(
                         modifier = Modifier
-                            .weight(0.45f)
-                            .fillMaxHeight(),
-                        shape = RoundedCornerShape(12.dp),
-                        color = ArenaSurfaceLowDark,
-                        border = BorderStroke(1.dp, ArenaOutlineVariantDark)
+                            .fillMaxWidth()
+                            .weight(1f),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
                         Column(
                             modifier = Modifier
-                                .fillMaxSize()
-                                .padding(10.dp)
+                                .weight(0.55f)
+                                .fillMaxHeight()
                                 .verticalScrollWithIndicator(rememberScrollState()),
                             verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            InspectorSectionLabel("CUSTOM TOKEN")
-                            OutlinedTextField(
-                                value = customName,
-                                onValueChange = { customName = it },
-                                label = { Text("Token Name", fontSize = 11.sp) },
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                            OutlinedTextField(
-                                value = customType,
-                                onValueChange = { customType = it },
-                                label = { Text("Type Line", fontSize = 11.sp) },
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                OutlinedTextField(
-                                    value = customPower,
-                                    onValueChange = { customPower = it },
-                                    label = { Text("Power", fontSize = 11.sp) },
-                                    singleLine = true,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                OutlinedTextField(
-                                    value = customToughness,
-                                    onValueChange = { customToughness = it },
-                                    label = { Text("Toughness", fontSize = 11.sp) },
-                                    singleLine = true,
-                                    modifier = Modifier.weight(1f)
-                                )
-                            }
-                            OutlinedTextField(
-                                value = customText,
-                                onValueChange = { customText = it },
-                                label = { Text("Abilities / Oracle Text", fontSize = 11.sp) },
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                            Button(
-                                onClick = {
-                                    onCreateTokens(
-                                        selectedControllerId,
-                                        customName,
-                                        customType,
-                                        customPower.takeIf { it.isNotBlank() },
-                                        customToughness.takeIf { it.isNotBlank() },
-                                        customText.takeIf { it.isNotBlank() },
-                                        quantity,
-                                        enterTapped
-                                    )
-                                    onDismiss()
-                                },
-                                modifier = Modifier.fillMaxWidth()
+                            InspectorSectionLabel("QUICK PRESETS (SPAWNS ×$quantity)")
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
-                                Text("Spawn ×$quantity Custom Token", fontWeight = FontWeight.Bold)
+                                COMMON_TOKEN_PRESETS.forEach { preset ->
+                                    val ptLabel = if (preset.power != null && preset.toughness != null) {
+                                        " (${preset.power}/${preset.toughness})"
+                                    } else {
+                                        ""
+                                    }
+                                    Surface(
+                                        onClick = {
+                                            onCreateTokens(
+                                                selectedControllerId,
+                                                preset.name,
+                                                preset.typeLine,
+                                                preset.power,
+                                                preset.toughness,
+                                                preset.oracleText.ifBlank { null },
+                                                quantity,
+                                                enterTapped
+                                            )
+                                            onDismiss()
+                                        },
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = ArenaSurfaceContainerDark,
+                                        border = BorderStroke(1.dp, preset.accent.copy(alpha = 0.5f))
+                                    ) {
+                                        Column(
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                                        ) {
+                                            Text(
+                                                text = "${preset.name}$ptLabel",
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = preset.accent
+                                            )
+                                            Text(
+                                                text = preset.typeLine.removePrefix("Token "),
+                                                fontSize = 9.sp,
+                                                color = ArenaOnSurfaceVariantDark
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Surface(
+                            modifier = Modifier
+                                .weight(0.45f)
+                                .fillMaxHeight(),
+                            shape = RoundedCornerShape(12.dp),
+                            color = ArenaSurfaceLowDark,
+                            border = BorderStroke(1.dp, ArenaOutlineVariantDark)
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(10.dp)
+                                    .verticalScrollWithIndicator(rememberScrollState()),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                InspectorSectionLabel("CUSTOM TOKEN")
+                                OutlinedTextField(
+                                    value = customName,
+                                    onValueChange = { customName = it },
+                                    label = { Text("Token Name", fontSize = 11.sp) },
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                OutlinedTextField(
+                                    value = customType,
+                                    onValueChange = { customType = it },
+                                    label = { Text("Type Line", fontSize = 11.sp) },
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    OutlinedTextField(
+                                        value = customPower,
+                                        onValueChange = { customPower = it },
+                                        label = { Text("Power", fontSize = 11.sp) },
+                                        singleLine = true,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    OutlinedTextField(
+                                        value = customToughness,
+                                        onValueChange = { customToughness = it },
+                                        label = { Text("Toughness", fontSize = 11.sp) },
+                                        singleLine = true,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                                OutlinedTextField(
+                                    value = customText,
+                                    onValueChange = { customText = it },
+                                    label = { Text("Abilities / Oracle Text", fontSize = 11.sp) },
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                Button(
+                                    onClick = {
+                                        onCreateTokens(
+                                            selectedControllerId,
+                                            customName,
+                                            customType,
+                                            customPower.takeIf { it.isNotBlank() },
+                                            customToughness.takeIf { it.isNotBlank() },
+                                            customText.takeIf { it.isNotBlank() },
+                                            quantity,
+                                            enterTapped
+                                        )
+                                        onDismiss()
+                                    },
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text("Spawn ×$quantity Custom Token", fontWeight = FontWeight.Bold)
+                                }
                             }
                         }
                     }
@@ -3921,19 +4304,26 @@ internal fun MatchToolsAndLogModal(
                                                 text = entry.actorName,
                                                 color = actorColor
                                             )
+                                            if (entry.hasPrivateDetailsFor(localPlayer.playerId)) {
+                                                ArenaStatusPill(
+                                                    text = "Only You",
+                                                    color = ArenaEmerald
+                                                )
+                                            }
                                             Text(
-                                                text = entry.message,
+                                                text = entry.visibleMessageFor(localPlayer.playerId),
                                                 fontSize = 12.sp,
                                                 color = Color.White,
                                                 modifier = Modifier.weight(1f)
                                             )
                                         }
-                                        if (entry.mentionedCards.isNotEmpty()) {
+                                        val visibleRefs = entry.visibleMentionedCardsFor(localPlayer.playerId)
+                                        if (visibleRefs.isNotEmpty()) {
                                             FlowRow(
                                                 horizontalArrangement = Arrangement.spacedBy(5.dp),
                                                 verticalArrangement = Arrangement.spacedBy(4.dp)
                                             ) {
-                                                entry.mentionedCards
+                                                visibleRefs
                                                     .distinctBy { it.instanceId }
                                                     .forEach { cardRef ->
                                                         ArenaStatusPill(
@@ -4095,6 +4485,348 @@ internal fun TabletopThemePickerModal(
                     ) {
                         Text(
                             text = "Done",
+                            fontWeight = FontWeight.ExtraBold
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+private val QuickMatchChatMessages = listOf(
+    "In response!",
+    "Resolves",
+    "Pass turn",
+    "No blocks",
+    "Thinking...",
+    "Trigger!",
+    "Hold on a sec",
+    "Good game!"
+)
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun MatchChatModal(
+    chatMessages: List<RoomChatMessage>,
+    localPlayer: PlayerState,
+    allPlayers: List<PlayerState>,
+    onSendMessage: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var messageDraft by remember { mutableStateOf("") }
+    var isHistoryExpanded by remember { mutableStateOf(false) }
+    val listState = rememberLazyListState()
+    val tabletopPalette = LocalTabletopPalette.current
+
+    val seatColorById = remember(allPlayers) {
+        allPlayers.associate { it.playerId to seatAccentColor(it.seatColorIndex) }
+    }
+    val seatColorByName = remember(allPlayers) {
+        allPlayers.associate { it.name to seatAccentColor(it.seatColorIndex) }
+    }
+
+    val displayedMessages = remember(chatMessages, isHistoryExpanded) {
+        if (isHistoryExpanded) chatMessages else chatMessages.takeLast(3)
+    }
+    val hiddenOlderCount = (chatMessages.size - displayedMessages.size).coerceAtLeast(0)
+
+    LaunchedEffect(displayedMessages.size, isHistoryExpanded) {
+        if (displayedMessages.isNotEmpty()) {
+            listState.animateScrollToItem(displayedMessages.lastIndex)
+        }
+    }
+
+    fun submitDraft() {
+        val trimmed = messageDraft.trim()
+        if (trimmed.isNotEmpty()) {
+            onSendMessage(trimmed)
+            messageDraft = ""
+        }
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Surface(
+            shape = RoundedCornerShape(18.dp),
+            color = tabletopPalette.hudSurface,
+            border = BorderStroke(1.2.dp, tabletopPalette.accentSecondary.copy(alpha = 0.65f)),
+            modifier = Modifier
+                .fillMaxWidth(0.76f)
+                .widthIn(max = 560.dp)
+                .fillMaxHeight(if (isHistoryExpanded) 0.90f else 0.78f)
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                // Header
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = ArenaIcons.Chat,
+                            contentDescription = null,
+                            tint = tabletopPalette.accentSecondary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = "Table Chat",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = Color.White
+                        )
+                        if (chatMessages.isNotEmpty()) {
+                            ArenaStatusPill(
+                                text = "${chatMessages.size}",
+                                color = tabletopPalette.accentSecondary,
+                                monospace = true
+                            )
+                        }
+                    }
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        if (chatMessages.size > 3) {
+                            Surface(
+                                shape = RoundedCornerShape(50),
+                                color = tabletopPalette.accentSecondary.copy(alpha = 0.16f),
+                                border = BorderStroke(
+                                    1.dp,
+                                    tabletopPalette.accentSecondary.copy(alpha = 0.55f)
+                                ),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(50))
+                                    .clickable { isHistoryExpanded = !isHistoryExpanded }
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Text(
+                                        text = if (isHistoryExpanded) {
+                                            "Compact"
+                                        } else {
+                                            "Expand (+$hiddenOlderCount)"
+                                        },
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = tabletopPalette.accentSecondary
+                                    )
+                                    Icon(
+                                        imageVector = if (isHistoryExpanded) ArenaIcons.ChevronUp else ArenaIcons.ChevronDown,
+                                        contentDescription = null,
+                                        tint = tabletopPalette.accentSecondary,
+                                        modifier = Modifier.size(13.dp)
+                                    )
+                                }
+                            }
+                        }
+                        IconButton(
+                            onClick = onDismiss,
+                            modifier = Modifier.size(28.dp)
+                        ) {
+                            Icon(
+                                imageVector = ArenaIcons.Close,
+                                contentDescription = "Close chat",
+                                tint = ArenaOnSurfaceVariantDark,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                }
+
+                // Quick Messages Strip (1-tap instant table communication)
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    QuickMatchChatMessages.forEach { preset ->
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = ArenaSurfaceContainerDark,
+                            border = BorderStroke(
+                                1.dp,
+                                tabletopPalette.accentPrimary.copy(alpha = 0.45f)
+                            ),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(50))
+                                .clickable { onSendMessage(preset) }
+                        ) {
+                            Text(
+                                text = preset,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color.White,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                            )
+                        }
+                    }
+                }
+
+                // Short (expandable) previous messages list
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = ArenaSurfaceLowDark,
+                    border = BorderStroke(1.dp, ArenaOutlineVariantDark),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                        .heightIn(min = 76.dp)
+                ) {
+                    if (displayedMessages.isEmpty()) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(12.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = "No messages yet — tap a quick message above or type below.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = ArenaOnSurfaceVariantDark,
+                                textAlign = TextAlign.Center
+                            )
+                        }
+                    } else {
+                        LazyColumn(
+                            state = listState,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .arenaLazyVerticalScrollbar(listState)
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            if (!isHistoryExpanded && hiddenOlderCount > 0) {
+                                item(key = "expand_older_banner") {
+                                    Text(
+                                        text = "Show $hiddenOlderCount earlier message${if (hiddenOlderCount == 1) "" else "s"} ▾",
+                                        fontSize = 10.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = tabletopPalette.accentSecondary,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .clickable { isHistoryExpanded = true }
+                                            .padding(vertical = 2.dp),
+                                        textAlign = TextAlign.Center
+                                    )
+                                }
+                            }
+                            items(displayedMessages, key = { it.id }) { msg ->
+                                val isMine = msg.senderSeatId == localPlayer.playerId ||
+                                    (msg.senderSeatId == null && msg.senderName == localPlayer.name)
+                                val senderColor = when {
+                                    msg.isSystemEvent -> ArenaGold
+                                    msg.senderSeatId != null -> seatColorById[msg.senderSeatId] ?: ArenaCyan
+                                    else -> seatColorByName[msg.senderName]
+                                        ?: if (isMine) ArenaCyan else ArenaCrimson
+                                }
+                                Surface(
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = if (isMine) {
+                                        tabletopPalette.accentSecondary.copy(alpha = 0.12f)
+                                    } else {
+                                        ArenaSurfaceContainerDark
+                                    },
+                                    border = BorderStroke(
+                                        0.8.dp,
+                                        if (isMine) {
+                                            tabletopPalette.accentSecondary.copy(alpha = 0.35f)
+                                        } else {
+                                            ArenaOutlineVariantDark
+                                        }
+                                    ),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 8.dp, vertical = 5.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(6.dp)
+                                                .clip(CircleShape)
+                                                .background(senderColor)
+                                        )
+                                        Text(
+                                            text = msg.matchElapsedSeconds?.let {
+                                                "[${formatMatchTimer(it)}]"
+                                            } ?: "[Lobby]",
+                                            fontSize = 10.sp,
+                                            fontFamily = FontFamily.Monospace,
+                                            color = ArenaOnSurfaceVariantDark,
+                                            maxLines = 1
+                                        )
+                                        Text(
+                                            text = "${msg.senderName}:",
+                                            fontSize = 11.5.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = senderColor,
+                                            maxLines = 1
+                                        )
+                                        Text(
+                                            text = msg.text,
+                                            fontSize = 12.sp,
+                                            color = Color.White,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Input box + Send button
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedTextField(
+                        value = messageDraft,
+                        onValueChange = { messageDraft = it.take(180) },
+                        placeholder = {
+                            Text(
+                                text = "Type a message...",
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                        },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                        keyboardActions = KeyboardActions(onSend = { submitDraft() }),
+                        modifier = Modifier.weight(1f)
+                    )
+                    Button(
+                        onClick = { submitDraft() },
+                        enabled = messageDraft.isNotBlank(),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = tabletopPalette.accentSecondary,
+                            contentColor = Color(0xFF041420)
+                        ),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.height(50.dp)
+                    ) {
+                        Text(
+                            text = "Send",
                             fontWeight = FontWeight.ExtraBold
                         )
                     }

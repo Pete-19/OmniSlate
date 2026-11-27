@@ -26,7 +26,7 @@ object GameReducer {
 
         return when (action) {
             is GameAction.StartMatch -> {
-                state.players.isEmpty() || state.players.firstOrNull()?.playerId == actorPlayerId
+                state.players.isEmpty() || state.effectiveHostPlayerId() == actorPlayerId
             }
             is GameAction.JoinSeat -> action.playerId == actorPlayerId
             is GameAction.DrawCard -> action.playerId == actorPlayerId
@@ -51,7 +51,7 @@ object GameReducer {
             is GameAction.DismissPriorityAlert -> true
             is GameAction.ConcedePlayer -> action.playerId == actorPlayerId
             is GameAction.SetPlayerAbsentExempt -> {
-                state.players.firstOrNull()?.playerId == actorPlayerId
+                state.effectiveHostPlayerId() == actorPlayerId
             }
             is GameAction.LogEffect -> action.playerId == actorPlayerId
             is GameAction.RollDie -> action.playerId == actorPlayerId
@@ -139,19 +139,34 @@ object GameReducer {
             is GameAction.JoinSeat -> handleJoinSeat(state, action)
         }
 
-        val logEntry = buildLogEntry(before = state, after = nextState, action = action)
-        return if (logEntry != null) {
-            val baseLog = if (action is GameAction.StartMatch) emptyList() else nextState.actionLog
-            nextState.copy(actionLog = (baseLog + logEntry).takeLast(250))
+        val nextVersion = if (action is GameAction.StartMatch) 1L else (state.stateVersion + 1L)
+        val preservedHostId = if (action is GameAction.StartMatch) {
+            state.hostPlayerId?.takeIf { hid -> nextState.players.any { it.playerId == hid } }
+                ?: nextState.players.firstOrNull()?.playerId
         } else {
-            nextState
+            nextState.hostPlayerId ?: state.hostPlayerId
+        }
+        val stampedState = nextState.copy(
+            hostPlayerId = preservedHostId,
+            stateVersion = nextVersion
+        )
+
+        val logEntry = buildLogEntry(before = state, after = stampedState, action = action)
+        return if (logEntry != null) {
+            val baseLog = if (action is GameAction.StartMatch) emptyList() else stampedState.actionLog
+            stampedState.copy(actionLog = (baseLog + logEntry).takeLast(250))
+        } else {
+            stampedState
         }
     }
 
     private data class LogSpec(
         val actor: String,
         val message: String,
-        val refs: List<LogCardRef> = emptyList()
+        val refs: List<LogCardRef> = emptyList(),
+        val privateViewerPlayerId: String? = null,
+        val privateMessage: String? = null,
+        val privateRefs: List<LogCardRef> = emptyList()
     )
 
     private fun buildLogEntry(
@@ -173,9 +188,33 @@ object GameReducer {
                 LogSpec(first, "Started a new match (Turn 1 — $first goes first)")
             }
             is GameAction.DrawCard -> {
+                val drawnCards = if (action.count > 0) {
+                    before.cards
+                        .asSequence()
+                        .filter { it.controllerId == action.playerId && it.zone == GameZone.LIBRARY }
+                        .take(action.count)
+                        .toList()
+                } else {
+                    emptyList()
+                }
+                val actualCount = drawnCards.size.takeIf { it > 0 } ?: action.count
+                val publicMsg = "Drew $actualCount card${if (actualCount == 1) "" else "s"}"
+                val privateMsg = when {
+                    drawnCards.isEmpty() -> null
+                    drawnCards.size == 1 -> "Drew ${drawnCards.first().name}"
+                    drawnCards.size <= 3 ->
+                        "Drew ${drawnCards.size} cards: ${drawnCards.joinToString(", ") { it.name }}"
+                    else -> {
+                        val preview = drawnCards.take(3).joinToString(", ") { it.name }
+                        "Drew ${drawnCards.size} cards: $preview + ${drawnCards.size - 3} more"
+                    }
+                }
                 LogSpec(
-                    playerName(action.playerId),
-                    "Drew ${action.count} card${if (action.count == 1) "" else "s"}"
+                    actor = playerName(action.playerId),
+                    message = publicMsg,
+                    privateViewerPlayerId = if (privateMsg != null) action.playerId else null,
+                    privateMessage = privateMsg,
+                    privateRefs = drawnCards.map { it.toLogCardRef() }
                 )
             }
             is GameAction.Mulligan -> {
@@ -184,7 +223,8 @@ object GameReducer {
             is GameAction.MoveCard -> {
                 val cardBefore = before.cards.firstOrNull { it.instanceId == action.instanceId } ?: return null
                 val cardAfter = after.cards.firstOrNull { it.instanceId == action.instanceId }
-                val actorName = playerName(action.newControllerId ?: cardBefore.controllerId)
+                val actorPlayerId = action.newControllerId ?: cardBefore.controllerId
+                val actorName = playerName(actorPlayerId)
 
                 val isHiddenMove = action.isFaceDown ||
                     (cardBefore.zone in HIDDEN_ZONES && action.targetZone in HIDDEN_ZONES) ||
@@ -196,6 +236,11 @@ object GameReducer {
                     cardBefore.name
                 }
                 val refs = if (isHiddenMove) emptyList() else listOf((cardAfter ?: cardBefore).toLogCardRef())
+
+                val isPrivateLibraryDraw = cardBefore.zone == GameZone.LIBRARY &&
+                    action.targetZone == GameZone.HAND &&
+                    !action.isFaceDown &&
+                    !cardBefore.isFaceDown
 
                 val desc = when {
                     cardBefore.zone == GameZone.BATTLEFIELD && action.targetZone == GameZone.BATTLEFIELD -> {
@@ -228,7 +273,14 @@ object GameReducer {
                         "Moved $shownName from ${cardBefore.zone.displayName} to ${action.targetZone.displayName}$fdSuffix"
                     }
                 }
-                LogSpec(actorName, desc, refs)
+                LogSpec(
+                    actor = actorName,
+                    message = desc,
+                    refs = refs,
+                    privateViewerPlayerId = if (isPrivateLibraryDraw) actorPlayerId else null,
+                    privateMessage = if (isPrivateLibraryDraw) "Drew ${cardBefore.name} (from Library)" else null,
+                    privateRefs = if (isPrivateLibraryDraw) listOf((cardAfter ?: cardBefore).toLogCardRef()) else emptyList()
+                )
             }
             is GameAction.MoveCardAndShuffle -> {
                 val card = before.cards.firstOrNull { it.instanceId == action.cardId } ?: return null
@@ -598,7 +650,10 @@ object GameReducer {
             message = spec.message,
             mentionedCards = spec.refs,
             timestamp = action.timestamp,
-            matchElapsedSeconds = if (action is GameAction.StartMatch) 0L else after.elapsedMatchSeconds
+            matchElapsedSeconds = if (action is GameAction.StartMatch) 0L else after.elapsedMatchSeconds,
+            privateViewerPlayerId = spec.privateViewerPlayerId,
+            privateMessage = spec.privateMessage,
+            privateMentionedCards = spec.privateRefs
         )
     }
 
@@ -678,6 +733,8 @@ object GameReducer {
             eliminationOrder = emptyList(),
             absentExemptPlayerIds = emptySet(),
             isMultiplayerMatch = action.isMultiplayerMatch,
+            allowUndo = action.allowUndo,
+            allowUndoDuringOtherTurns = action.allowUndoDuringOtherTurns,
             lastUpdatedTimestamp = action.timestamp
         )
     }

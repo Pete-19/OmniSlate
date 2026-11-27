@@ -73,8 +73,6 @@ fun GameRoomScreen(
     val onlineFriends by viewModel.onlineFriends.collectAsStateWithLifecycle()
     val hostSeats by viewModel.hostSeats.collectAsStateWithLifecycle()
     val guestStatus by viewModel.guestStatus.collectAsStateWithLifecycle()
-    val guestAnswerCode by viewModel.guestAnswerCode.collectAsStateWithLifecycle()
-    val guestError by viewModel.guestError.collectAsStateWithLifecycle()
     val transportLabel by viewModel.multiplayerTransportLabel.collectAsStateWithLifecycle()
     val incomingInvite by viewModel.incomingInvite.collectAsStateWithLifecycle()
 
@@ -96,6 +94,7 @@ fun GameRoomScreen(
     var showInviteFriendsDialog by remember { mutableStateOf(false) }
     var inspectedRoomSeat by remember { mutableStateOf<RoomSeatInfo?>(null) }
     var showForceLaunchConfirm by remember { mutableStateOf(false) }
+    var showResumeWarningConfirm by remember { mutableStateOf(false) }
     var showLeaveRoomConfirm by remember { mutableStateOf(false) }
     var deckPendingDeletion by remember { mutableStateOf<SavedDeck?>(null) }
     var deckPendingRename by remember { mutableStateOf<SavedDeck?>(null) }
@@ -126,6 +125,8 @@ fun GameRoomScreen(
     }
 
     val activeRoom = roomState
+    val effectiveIsResuming = isResumingMatch || !activeRoom?.resumedMatchId.isNullOrBlank()
+    val resumedMatchLabelId = activeRoom?.resumedMatchId ?: activeMatchState?.matchId.orEmpty()
 
     Scaffold(
         modifier = modifier.fillMaxSize(),
@@ -158,7 +159,7 @@ fun GameRoomScreen(
                         Column {
                             Text(
                                 text = when {
-                                    isResumingMatch -> "Reconnect Room #${activeMatchState?.matchId.orEmpty()}"
+                                    effectiveIsResuming -> "Resume Room #$resumedMatchLabelId"
                                     activeRoom?.phase == RoomPhase.POST_MATCH -> "Post-Match Room"
                                     else -> "Game Room"
                                 },
@@ -169,7 +170,7 @@ fun GameRoomScreen(
                             )
                             Text(
                                 text = if (role == MultiplayerRole.GUEST) {
-                                    "Guest • $transportLabel"
+                                    "Client • $transportLabel"
                                 } else {
                                     "Host • $transportLabel"
                                 },
@@ -248,8 +249,54 @@ fun GameRoomScreen(
                 PostMatchScoreboardBanner(roomState = activeRoom)
             }
 
-            // 2. Room Match Rules Card (Starting Life, Who Goes First, Hand Size, Open Decklists)
-            if (!isResumingMatch && activeRoom != null) {
+            // 1b. Resume Match Handshake Status Banner
+            if (effectiveIsResuming && activeRoom != null) {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = if (!activeRoom.resumeWarningMessage.isNullOrBlank()) {
+                        MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.35f)
+                    } else {
+                        MaterialTheme.colorScheme.tertiary.copy(alpha = 0.12f)
+                    },
+                    border = BorderStroke(
+                        1.dp,
+                        if (!activeRoom.resumeWarningMessage.isNullOrBlank()) {
+                            MaterialTheme.colorScheme.error.copy(alpha = 0.65f)
+                        } else {
+                            MaterialTheme.colorScheme.tertiary.copy(alpha = 0.5f)
+                        }
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = "Resuming Saved Match #$resumedMatchLabelId • Turn ${activeRoom.resumedTurnNumber.coerceAtLeast(1)}",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = "Seats, boards, hands, and clockwise turn order are preserved automatically — any player in the pod can host.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        if (!activeRoom.resumeWarningMessage.isNullOrBlank()) {
+                            Text(
+                                text = "⚠️ ${activeRoom.resumeWarningMessage}",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        }
+                    }
+                }
+            }
+
+            // 2. Room Match Rules Card (Starting Life, Who Goes First, Hand Size, Open Decklists, Undo Rules)
+            if (!effectiveIsResuming && activeRoom != null) {
                 RoomRulesConfigCard(
                     roomState = activeRoom,
                     isHost = role != MultiplayerRole.GUEST,
@@ -257,6 +304,8 @@ fun GameRoomScreen(
                     onSelectStartingHandSize = viewModel::updateRoomStartingHandSize,
                     onSelectStartingPlayer = viewModel::updateRoomStartingPlayer,
                     onToggleOpenDecklists = viewModel::toggleRoomOpenDecklists,
+                    onToggleAllowUndo = viewModel::toggleRoomAllowUndo,
+                    onToggleAllowUndoDuringOtherTurns = viewModel::toggleRoomAllowUndoDuringOtherTurns,
                     onRollHighDie = viewModel::rollHighDieInRoom
                 )
             }
@@ -270,14 +319,29 @@ fun GameRoomScreen(
 
                 ArenaSectionHeader(
                     title = "Players in Room ($totalSeatsCount/4)",
-                    subtitle = if (role == MultiplayerRole.GUEST) {
-                        if (guestStatus == PeerSeatStatus.CONNECTED) {
-                            "Connected to Host • Load your deck below & Ready Up"
-                        } else {
-                            "Connecting to Host (${guestStatus.label})..."
+                    subtitle = when {
+                        role == MultiplayerRole.GUEST && effectiveIsResuming -> {
+                            val localSeatName = activeRoom?.seats
+                                ?.firstOrNull { it.seatPlayerId == localSeatPlayerId }?.displayName
+                            if (guestStatus == PeerSeatStatus.CONNECTED) {
+                                "Verified${localSeatName?.let { " as $it" }.orEmpty()} • Waiting for Host to resume match"
+                            } else {
+                                "Connecting to Resume Host (${guestStatus.label})..."
+                            }
                         }
-                    } else {
-                        "${1 + connectedCount}/4 connected • Up to 4 players (1v1, 3P, or 4P pod)"
+                        role == MultiplayerRole.GUEST -> {
+                            if (guestStatus == PeerSeatStatus.CONNECTED) {
+                                "Connected to Host • Load your deck below & Ready Up"
+                            } else {
+                                "Connecting to Host (${guestStatus.label})..."
+                            }
+                        }
+                        effectiveIsResuming -> {
+                            "${1 + connectedCount}/$totalSeatsCount pod players connected • Clockwise turn order locked"
+                        }
+                        else -> {
+                            "${1 + connectedCount}/4 connected • Up to 4 players (1v1, 3P, or 4P pod)"
+                        }
                     },
                     icon = ArenaIcons.People,
                     accentColor = MaterialTheme.colorScheme.primary,
@@ -305,7 +369,7 @@ fun GameRoomScreen(
                     }
                 )
 
-                if (role != MultiplayerRole.GUEST && !isResumingMatch) {
+                if (role != MultiplayerRole.GUEST && !effectiveIsResuming) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -356,12 +420,15 @@ fun GameRoomScreen(
                                 seatOrderNumber = idx + 1,
                                 isLocalSeat = seat.seatPlayerId == localSeatPlayerId,
                                 isDesignatedFirst = isDesignatedFirst,
-                                canManageSeat = role != MultiplayerRole.GUEST && !isResumingMatch,
+                                isResumingMatch = effectiveIsResuming,
+                                canManageSeat = role != MultiplayerRole.GUEST && !effectiveIsResuming,
+                                canReinviteSeat = role != MultiplayerRole.GUEST && effectiveIsResuming,
                                 canMoveUp = guestIdx > 0,
                                 canMoveDown = guestIdx >= 0 && guestIdx < guestSeatsOnly.lastIndex,
                                 onMoveUp = { viewModel.moveRoomSeatOrder(seat.seatPlayerId, -1) },
                                 onMoveDown = { viewModel.moveRoomSeatOrder(seat.seatPlayerId, 1) },
                                 onRemoveOrKick = { viewModel.removeOrKickRoomGuestSeat(seat.seatPlayerId) },
+                                onReinviteSeat = { viewModel.reinviteResumedMatchSeat(seat.seatPlayerId) },
                                 onInspectDeck = { inspectedRoomSeat = it }
                             )
                         }
@@ -369,70 +436,117 @@ fun GameRoomScreen(
                 }
 
                 if (role == MultiplayerRole.GUEST) {
-                    val parseResult = deckParseResult
-                    val hasLocalDeck = ((parseResult?.totalResolvedCount ?: 0) +
-                        (parseResult?.unrecognizedCards?.sumOf { it.quantity } ?: 0)) > 0
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Button(
-                            onClick = viewModel::toggleLocalGuestReady,
-                            enabled = hasLocalDeck && guestStatus == PeerSeatStatus.CONNECTED,
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = if (isLocalGuestReady) {
-                                    MaterialTheme.colorScheme.tertiary
-                                } else {
-                                    MaterialTheme.colorScheme.primary
-                                }
-                            ),
-                            shape = RoundedCornerShape(14.dp),
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(48.dp)
+                    if (effectiveIsResuming) {
+                        val hostName = activeRoom?.seats?.firstOrNull { it.isHost }?.displayName ?: "Host"
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.tertiary.copy(alpha = 0.14f),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.45f)),
+                            modifier = Modifier.fillMaxWidth()
                         ) {
-                            Icon(
-                                imageVector = if (isLocalGuestReady) ArenaIcons.Check else ArenaIcons.Play,
-                                contentDescription = null,
-                                modifier = Modifier.size(17.dp)
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                                text = if (isLocalGuestReady) "✓ Ready! (Tap to Unready)" else "Ready Up for Match",
-                                fontWeight = FontWeight.ExtraBold,
-                                maxLines = 1
-                            )
-                        }
-
-                        if (activeMatchState != null && activeRoom?.phase == RoomPhase.IN_MATCH) {
-                            FilledTonalButton(
-                                onClick = { viewModel.navigateTo(AppDestination.TABLETOP) },
-                                modifier = Modifier.height(48.dp),
-                                shape = RoundedCornerShape(14.dp)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Text("Board", fontWeight = FontWeight.Bold)
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = if (guestStatus == PeerSeatStatus.CONNECTED) {
+                                            "✓ Ready to Resume"
+                                        } else {
+                                            "Connecting to $hostName..."
+                                        },
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        color = MaterialTheme.colorScheme.tertiary
+                                    )
+                                    Text(
+                                        text = "Waiting for $hostName to launch Match #$resumedMatchLabelId onto the tabletop.",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                if (activeMatchState != null && activeRoom?.phase == RoomPhase.IN_MATCH) {
+                                    FilledTonalButton(
+                                        onClick = { viewModel.navigateTo(AppDestination.TABLETOP) },
+                                        shape = RoundedCornerShape(12.dp)
+                                    ) {
+                                        Text("Board", fontWeight = FontWeight.Bold)
+                                    }
+                                }
                             }
                         }
-                    }
+                    } else {
+                        val parseResult = deckParseResult
+                        val hasLocalDeck = ((parseResult?.totalResolvedCount ?: 0) +
+                            (parseResult?.unrecognizedCards?.sumOf { it.quantity } ?: 0)) > 0
 
-                    if (!hasLocalDeck) {
-                        Text(
-                            text = "Select or import a deck below to enable Ready Up.",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.secondary
-                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Button(
+                                onClick = viewModel::toggleLocalGuestReady,
+                                enabled = hasLocalDeck && guestStatus == PeerSeatStatus.CONNECTED,
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = if (isLocalGuestReady) {
+                                        MaterialTheme.colorScheme.tertiary
+                                    } else {
+                                        MaterialTheme.colorScheme.primary
+                                    }
+                                ),
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(48.dp)
+                            ) {
+                                Icon(
+                                    imageVector = if (isLocalGuestReady) ArenaIcons.Check else ArenaIcons.Play,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(17.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = if (isLocalGuestReady) "✓ Ready! (Tap to Unready)" else "Ready Up for Match",
+                                    fontWeight = FontWeight.ExtraBold,
+                                    maxLines = 1
+                                )
+                            }
+
+                            if (activeMatchState != null && activeRoom?.phase == RoomPhase.IN_MATCH) {
+                                FilledTonalButton(
+                                    onClick = { viewModel.navigateTo(AppDestination.TABLETOP) },
+                                    modifier = Modifier.height(48.dp),
+                                    shape = RoundedCornerShape(14.dp)
+                                ) {
+                                    Text("Board", fontWeight = FontWeight.Bold)
+                                }
+                            }
+                        }
+
+                        if (!hasLocalDeck) {
+                            Text(
+                                text = "Select or import a deck below to enable Ready Up.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.secondary
+                            )
+                        }
                     }
                 } else {
                     val connectedGuestSeats = activeRoom?.seats?.filter { !it.isHost && it.isConnected }.orEmpty()
                     val allConnectedGuestsReady = connectedGuestSeats.isNotEmpty() &&
-                        connectedGuestSeats.all { it.isReady && it.deckSummary != null }
-                    val canLaunch = isResumingMatch || connectedCount > 0
+                        connectedGuestSeats.all { it.isReady && (effectiveIsResuming || it.deckSummary != null) }
+                    val hasResumeWarning = effectiveIsResuming && !activeRoom?.resumeWarningMessage.isNullOrBlank()
+                    val canLaunch = effectiveIsResuming || connectedCount > 0
 
                     Button(
                         onClick = {
-                            if (!isResumingMatch && !allConnectedGuestsReady && connectedGuestSeats.isNotEmpty()) {
+                            if (hasResumeWarning) {
+                                showResumeWarningConfirm = true
+                            } else if (!effectiveIsResuming && !allConnectedGuestsReady && connectedGuestSeats.isNotEmpty()) {
                                 showForceLaunchConfirm = true
                             } else {
                                 viewModel.launchHostMultiplayerMatch()
@@ -452,7 +566,10 @@ fun GameRoomScreen(
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
                             text = when {
-                                isResumingMatch -> "Resume Saved Match ($connectedCount Connected)"
+                                effectiveIsResuming && connectedCount == 0 ->
+                                    "Waiting for Pod to Reconnect (or Tap to Open Board)"
+                                effectiveIsResuming ->
+                                    "Resume Saved Match ($connectedCount/${hostSeats.size} Connected)"
                                 allConnectedGuestsReady -> "Launch Match (All Ready ✓)"
                                 connectedCount > 0 -> "Launch Match (${connectedGuestSeats.count { it.isReady }}/$connectedCount Ready)"
                                 else -> "Waiting for Friend to Connect..."
@@ -490,7 +607,7 @@ fun GameRoomScreen(
             }
 
             // 4. Your Room Loadout (Deck Loading, Commander & Sideboard live inside the Room!)
-            if (!isResumingMatch) {
+            if (!effectiveIsResuming) {
                 val parseResult = deckParseResult
                 val totalCards = (parseResult?.totalResolvedCount ?: 0) +
                     (parseResult?.unrecognizedCards?.sumOf { it.quantity } ?: 0)
@@ -810,13 +927,10 @@ fun GameRoomScreen(
 
     if (showInviteFriendsDialog) {
         RoomInviteFriendsDialog(
-            role = role,
             localFriendCode = localFriendCode,
             savedFriends = savedFriends,
             onlineFriends = onlineFriends,
             hostSeats = hostSeats,
-            guestAnswerCode = guestAnswerCode,
-            guestError = guestError,
             onScanFriends = viewModel::refreshFriendsOnlineStatus,
             onAddFriendByCode = viewModel::addFriendByCode,
             onConfirmFriendRequest = viewModel::confirmFriendRequest,
@@ -826,10 +940,6 @@ fun GameRoomScreen(
             },
             onRemoveFriend = viewModel::removeSavedFriend,
             onCopyCode = { code -> clipboardManager.setText(AnnotatedString(code)) },
-            onReadClipboard = { clipboardManager.getText()?.text.orEmpty() },
-            onGenerateHostOffer = viewModel::generateHostOfferForSeat,
-            onAcceptGuestAnswer = viewModel::acceptGuestAnswerForSeat,
-            onAcceptHostOffer = viewModel::acceptHostOfferAndGenerateAnswer,
             onDismiss = { showInviteFriendsDialog = false }
         )
     }
@@ -864,6 +974,34 @@ fun GameRoomScreen(
             dismissButton = {
                 TextButton(onClick = { showForceLaunchConfirm = false }) {
                     Text("Wait")
+                }
+            }
+        )
+    }
+
+    if (showResumeWarningConfirm) {
+        AlertDialog(
+            onDismissRequest = { showResumeWarningConfirm = false },
+            title = { Text("Resume Save Mismatch Detected", fontWeight = FontWeight.Bold) },
+            text = {
+                Text(
+                    activeRoom?.resumeWarningMessage
+                        ?: "A connected player reported a different or newer save copy. Resuming now will sync everyone to the Host's saved board state."
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showResumeWarningConfirm = false
+                        viewModel.launchHostMultiplayerMatch()
+                    }
+                ) {
+                    Text("Resume With Host's Save", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showResumeWarningConfirm = false }) {
+                    Text("Cancel")
                 }
             }
         )

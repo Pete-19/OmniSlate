@@ -64,6 +64,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.phaseshift.app.data.network.FriendOnlineStatus
+import com.phaseshift.app.data.network.MatchResumeCoordinator
 import com.phaseshift.app.data.network.MultiplayerRole
 import com.phaseshift.app.data.network.PeerSeatState
 import com.phaseshift.app.data.network.PeerSeatStatus
@@ -94,6 +95,8 @@ fun MultiplayerLobbyScreen(
     val savedFriends by viewModel.savedFriends.collectAsStateWithLifecycle()
     val onlineFriends by viewModel.onlineFriends.collectAsStateWithLifecycle()
     val incomingInvite by viewModel.incomingInvite.collectAsStateWithLifecycle()
+    val waitingToJoinResumedMatchId by viewModel.waitingToJoinResumedMatchId.collectAsStateWithLifecycle()
+    val pendingSeatSelectionMatch by viewModel.pendingResumeSeatSelectionMatch.collectAsStateWithLifecycle()
     val savedMatches by viewModel.savedMatches.collectAsStateWithLifecycle()
 
     val isResumingMatch by viewModel.isResumingMultiplayerMatch.collectAsStateWithLifecycle()
@@ -101,14 +104,11 @@ fun MultiplayerLobbyScreen(
 
     val hostSeats by viewModel.hostSeats.collectAsStateWithLifecycle()
     val guestStatus by viewModel.guestStatus.collectAsStateWithLifecycle()
-    val guestAnswerCode by viewModel.guestAnswerCode.collectAsStateWithLifecycle()
-    val guestError by viewModel.guestError.collectAsStateWithLifecycle()
     val transportLabel by viewModel.multiplayerTransportLabel.collectAsStateWithLifecycle()
 
     var newFriendCodeInput by remember { mutableStateOf("") }
     var copiedMyCode by remember { mutableStateOf(false) }
     var showAddFriendForm by remember { mutableStateOf(false) }
-    var showManualSignalingFallback by remember { mutableStateOf(false) }
 
     val hasSavedCustomName = remember(localPlayerName) {
         val trimmed = localPlayerName.trim()
@@ -593,64 +593,39 @@ fun MultiplayerLobbyScreen(
                 } else {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         savedMultiplayerMatches.forEach { summary ->
-                            SavedMultiplayerMatchRow(
-                                summary = summary,
-                                onResumeInRoom = { viewModel.openSavedMatchInHostLobby(summary.matchId) },
-                                onDelete = { viewModel.deleteSavedMatch(summary.matchId) }
-                            )
-                        }
-                    }
-                }
-            }
-
-            // 4. Collapsible Manual Offline Signaling Fallback
-            ArenaSectionCard(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "Manual Offline Code Fallback",
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                        Text(
-                            text = "Exchange ARENA1:... SDP codes manually without signaling",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                    TextButton(
-                        onClick = { showManualSignalingFallback = !showManualSignalingFallback }
-                    ) {
-                        Text(if (showManualSignalingFallback) "Hide" else "Show")
-                    }
-                }
-
-                AnimatedVisibility(visible = showManualSignalingFallback) {
-                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                        if (role == MultiplayerRole.HOST) {
-                            hostSeats.forEach { seat ->
-                                ManualHostSeatFallbackCard(
-                                    seat = seat,
-                                    onGenerateOffer = { viewModel.generateHostOfferForSeat(seat.seatPlayerId) },
-                                    onCopyOffer = { code -> clipboardManager.setText(AnnotatedString(code)) },
-                                    onReadClipboard = { clipboardManager.getText()?.text.orEmpty() },
-                                    onAcceptAnswer = { ans ->
-                                        viewModel.acceptGuestAnswerForSeat(seat.seatPlayerId, ans)
-                                    }
+                            val localSeatId = remember(summary, localFriendCode, localPlayerName) {
+                                MatchResumeCoordinator.resolveLocalSeatIdForSummary(
+                                    seats = summary.playerSeats,
+                                    localFriendCode = localFriendCode,
+                                    localDisplayName = localPlayerName
                                 )
                             }
-                        } else {
-                            ManualGuestFallbackCard(
-                                answerCode = guestAnswerCode,
-                                errorMessage = guestError,
-                                onReadClipboard = { clipboardManager.getText()?.text.orEmpty() },
-                                onCopyAnswer = { code -> clipboardManager.setText(AnnotatedString(code)) },
-                                onAcceptHostOffer = viewModel::acceptHostOfferAndGenerateAnswer
+                            val liveHostingPeer = remember(onlineFriends, summary.matchId) {
+                                onlineFriends.values.firstOrNull {
+                                    it.isOnline && it.hostingResumedMatchId == summary.matchId
+                                }
+                            }
+                            val matchingInvite = incomingInvite?.takeIf {
+                                it.resumedMatchId == summary.matchId
+                            }
+                            SavedMultiplayerMatchRow(
+                                summary = summary,
+                                localSeatPlayerId = localSeatId,
+                                liveHostName = matchingInvite?.hostDisplayName ?: liveHostingPeer?.displayName,
+                                isWaitingToJoin = waitingToJoinResumedMatchId == summary.matchId,
+                                onHostResume = { viewModel.openSavedMatchInHostLobby(summary.matchId) },
+                                onJoinResume = {
+                                    if (matchingInvite != null) {
+                                        viewModel.acceptIncomingInvite(matchingInvite)
+                                    } else {
+                                        viewModel.joinSavedMatchAsClient(
+                                            matchId = summary.matchId,
+                                            preferredHostFriendCode = liveHostingPeer?.friendCode
+                                        )
+                                    }
+                                },
+                                onCancelWait = viewModel::cancelWaitingToJoinResumedMatch,
+                                onDelete = { viewModel.deleteSavedMatch(summary.matchId) }
                             )
                         }
                     }
@@ -659,6 +634,45 @@ fun MultiplayerLobbyScreen(
 
             Spacer(modifier = Modifier.height(8.dp))
         }
+    }
+
+    val ambiguousMatch = pendingSeatSelectionMatch
+    if (ambiguousMatch != null) {
+        AlertDialog(
+            onDismissRequest = viewModel::dismissPendingResumeSeatSelection,
+            title = {
+                Text(
+                    text = "Confirm Your Seat",
+                    fontWeight = FontWeight.ExtraBold
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "This saved match (#${ambiguousMatch.matchId}) doesn't have persistent player codes saved yet. Select which seat is yours so boards and turn order stay accurate:",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    ambiguousMatch.players.forEachIndexed { idx, seat ->
+                        OutlinedButton(
+                            onClick = { viewModel.confirmPendingResumeSeatSelection(seat.playerId) },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = "Seat ${idx + 1}: ${seat.name} (${seat.life} life)",
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(onClick = viewModel::dismissPendingResumeSeatSelection) {
+                    Text("Cancel")
+                }
+            }
+        )
     }
 }
 
@@ -887,116 +901,41 @@ private fun SavedFriendDirectoryRow(
 }
 
 @Composable
-private fun ManualHostSeatFallbackCard(
-    seat: PeerSeatState,
-    onGenerateOffer: () -> Unit,
-    onCopyOffer: (String) -> Unit,
-    onReadClipboard: () -> String,
-    onAcceptAnswer: (String) -> Unit
-) {
-    var answerInput by remember(seat.seatPlayerId) { mutableStateOf("") }
-    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(onClick = onGenerateOffer, modifier = Modifier.weight(1f)) {
-                Text("Generate Offer (${seat.seatPlayerId})")
-            }
-            if (seat.offerCode != null) {
-                FilledTonalButton(
-                    onClick = { onCopyOffer(seat.offerCode) },
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Text("Copy Offer Code")
-                }
-            }
-        }
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            OutlinedTextField(
-                value = answerInput,
-                onValueChange = { answerInput = it },
-                label = { Text("Paste Answer Code") },
-                singleLine = true,
-                modifier = Modifier.weight(1f)
-            )
-            OutlinedButton(onClick = { answerInput = onReadClipboard().trim() }) {
-                Text("Paste")
-            }
-            Button(
-                onClick = { onAcceptAnswer(answerInput) },
-                enabled = answerInput.isNotBlank()
-            ) {
-                Text("Connect")
-            }
-        }
-    }
-}
-
-@Composable
-private fun ManualGuestFallbackCard(
-    answerCode: String?,
-    errorMessage: String?,
-    onReadClipboard: () -> String,
-    onCopyAnswer: (String) -> Unit,
-    onAcceptHostOffer: (String) -> Unit
-) {
-    var offerInput by remember { mutableStateOf("") }
-    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        if (!errorMessage.isNullOrBlank()) {
-            Text(
-                text = errorMessage,
-                color = MaterialTheme.colorScheme.error,
-                style = MaterialTheme.typography.labelSmall
-            )
-        }
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            OutlinedTextField(
-                value = offerInput,
-                onValueChange = { offerInput = it },
-                label = { Text("Paste Host Offer Code") },
-                singleLine = true,
-                modifier = Modifier.weight(1f)
-            )
-            OutlinedButton(onClick = { offerInput = onReadClipboard().trim() }) {
-                Text("Paste")
-            }
-            Button(
-                onClick = { onAcceptHostOffer(offerInput) },
-                enabled = offerInput.isNotBlank()
-            ) {
-                Text("Answer")
-            }
-        }
-        if (answerCode != null) {
-            FilledTonalButton(
-                onClick = { onCopyAnswer(answerCode) },
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Text("Copy Generated Answer Code")
-            }
-        }
-    }
-}
-
-@Composable
 private fun SavedMultiplayerMatchRow(
     summary: MatchSummary,
-    onResumeInRoom: () -> Unit,
+    localSeatPlayerId: String?,
+    liveHostName: String?,
+    isWaitingToJoin: Boolean,
+    onHostResume: () -> Unit,
+    onJoinResume: () -> Unit,
+    onCancelWait: () -> Unit,
     onDelete: () -> Unit
 ) {
     val formattedDate = remember(summary.lastUpdatedTimestamp) {
         SimpleDateFormat("MMM d, HH:mm", Locale.US)
             .format(Date(summary.lastUpdatedTimestamp))
     }
+    val formattedPlayers = remember(summary.playerSeats, summary.playerNames, localSeatPlayerId) {
+        if (summary.playerSeats.isNotEmpty()) {
+            summary.playerSeats.joinToString(" vs. ") { seat ->
+                if (seat.playerId == localSeatPlayerId) "${seat.name} (You)" else seat.name
+            }
+        } else {
+            summary.playerNames.joinToString(" vs. ")
+        }
+    }
 
     Surface(
         shape = RoundedCornerShape(14.dp),
         color = MaterialTheme.colorScheme.surfaceContainer,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        border = BorderStroke(
+            width = if (liveHostName != null || isWaitingToJoin) 1.4.dp else 1.dp,
+            color = when {
+                liveHostName != null -> MaterialTheme.colorScheme.tertiary.copy(alpha = 0.7f)
+                isWaitingToJoin -> MaterialTheme.colorScheme.primary.copy(alpha = 0.65f)
+                else -> MaterialTheme.colorScheme.outlineVariant
+            }
+        ),
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(
@@ -1012,10 +951,10 @@ private fun SavedMultiplayerMatchRow(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = summary.playerNames.joinToString(" vs. "),
+                        text = formattedPlayers,
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.Bold,
-                        maxLines = 1,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
                     Row(
@@ -1029,7 +968,7 @@ private fun SavedMultiplayerMatchRow(
                                 .background(MaterialTheme.colorScheme.tertiary)
                         )
                         Text(
-                            text = "Turn ${summary.turnNumber} • ${summary.currentPhase.label} • $formattedDate",
+                            text = "Turn ${summary.turnNumber} • ${summary.currentPhase.label} • #${summary.matchId} • $formattedDate",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -1048,26 +987,110 @@ private fun SavedMultiplayerMatchRow(
                 }
             }
 
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                ArenaStatusPill(
-                    text = "P2P Match",
-                    color = MaterialTheme.colorScheme.secondary
-                )
-                Button(
-                    onClick = onResumeInRoom,
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
-                    modifier = Modifier.height(34.dp)
+            if (liveHostName != null) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.tertiary.copy(alpha = 0.14f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.45f)),
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    Icon(
-                        imageVector = ArenaIcons.People,
-                        contentDescription = null,
-                        modifier = Modifier.size(14.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("Reconnect & Resume in Room", style = MaterialTheme.typography.labelMedium)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "$liveHostName is hosting this resume room",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.tertiary,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Button(
+                            onClick = onJoinResume,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                            modifier = Modifier.height(32.dp)
+                        ) {
+                            Text("Join Now", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+            }
+
+            if (isWaitingToJoin) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = "Waiting as Client for a friend to host Match #${summary.matchId}...",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FilledTonalButton(
+                                onClick = onHostResume,
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                                modifier = Modifier.height(32.dp)
+                            ) {
+                                Text("Host Instead", style = MaterialTheme.typography.labelMedium)
+                            }
+                            OutlinedButton(
+                                onClick = onCancelWait,
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                                modifier = Modifier.height(32.dp)
+                            ) {
+                                Text("Cancel", style = MaterialTheme.typography.labelMedium)
+                            }
+                        }
+                    }
+                }
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Button(
+                        onClick = onHostResume,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(36.dp)
+                    ) {
+                        Icon(
+                            imageVector = ArenaIcons.Play,
+                            contentDescription = null,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Host Resume", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+                    }
+                    OutlinedButton(
+                        onClick = onJoinResume,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(36.dp)
+                    ) {
+                        Icon(
+                            imageVector = ArenaIcons.People,
+                            contentDescription = null,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Join Resume", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+                    }
                 }
             }
         }

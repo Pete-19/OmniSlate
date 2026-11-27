@@ -8,13 +8,22 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import java.io.File
 
+data class SavedMatchSeatSummary(
+    val playerId: String,
+    val name: String,
+    val friendCode: String? = null
+)
+
 data class MatchSummary(
     val matchId: String,
     val playerNames: List<String>,
     val turnNumber: Int,
     val currentPhase: TurnPhase,
     val lastUpdatedTimestamp: Long,
-    val isMultiplayerMatch: Boolean = false
+    val isMultiplayerMatch: Boolean = false,
+    val playerSeats: List<SavedMatchSeatSummary> = emptyList(),
+    val stateVersion: Long = 0L,
+    val hostPlayerId: String? = null
 )
 
 @Serializable
@@ -90,7 +99,16 @@ class MatchPersistenceRepository(
                     turnNumber = state.turnNumber,
                     currentPhase = state.currentPhase,
                     lastUpdatedTimestamp = state.lastUpdatedTimestamp,
-                    isMultiplayerMatch = state.isMultiplayerMatch
+                    isMultiplayerMatch = state.isMultiplayerMatch,
+                    playerSeats = state.players.map { player ->
+                        SavedMatchSeatSummary(
+                            playerId = player.playerId,
+                            name = player.name,
+                            friendCode = player.friendCode
+                        )
+                    },
+                    stateVersion = state.stateVersion,
+                    hostPlayerId = state.effectiveHostPlayerId()
                 )
             }.getOrNull()
         }.sortedByDescending { it.lastUpdatedTimestamp }

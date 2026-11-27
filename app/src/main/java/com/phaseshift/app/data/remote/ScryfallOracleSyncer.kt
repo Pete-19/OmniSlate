@@ -42,7 +42,11 @@ sealed interface SyncProgress {
             }
     }
     data object RebuildingSearchIndex : SyncProgress
-    data class Completed(val totalCards: Int) : SyncProgress
+    data class Completed(
+        val totalCards: Int,
+        val updatedAt: String? = null,
+        val downloadUri: String? = null
+    ) : SyncProgress
     data class Error(val message: String, val cause: Throwable? = null) : SyncProgress
 }
 
@@ -246,6 +250,36 @@ class ScryfallOracleSyncer(
     private val httpClient: HttpClient = createDefaultHttpClient(json)
 ) {
     private val printingsCache = java.util.concurrent.ConcurrentHashMap<String, List<CardPrintingOption>>()
+    private val tokenSearchCache = java.util.concurrent.ConcurrentHashMap<String, List<OracleCard>>()
+
+    suspend fun searchTokensOnline(rawQuery: String): List<OracleCard> = kotlinx.coroutines.withContext(Dispatchers.IO) {
+        val clean = rawQuery.trim()
+        val cacheKey = clean.lowercase()
+        tokenSearchCache[cacheKey]?.let { cached ->
+            if (cached.isNotEmpty()) return@withContext cached
+        }
+        val scryfallQuery = if (clean.isEmpty()) {
+            "(t:token or t:emblem)"
+        } else {
+            "(t:token or t:emblem) $clean"
+        }
+        val encoded = java.net.URLEncoder.encode(scryfallQuery, "UTF-8")
+        val url = "https://api.scryfall.com/cards/search?q=$encoded&unique=cards&order=released&dir=desc"
+        val results = runCatching {
+            val response: ScryfallSearchListDto = httpClient.get(url) {
+                header(HttpHeaders.UserAgent, SCRYFALL_USER_AGENT)
+                header(HttpHeaders.Accept, SCRYFALL_ACCEPT_HEADER)
+            }.body()
+            response.data
+                .mapNotNull { it.toEntity() }
+                .distinctBy { it.oracleId }
+        }.getOrDefault(emptyList())
+
+        if (results.isNotEmpty()) {
+            tokenSearchCache[cacheKey] = results
+        }
+        results
+    }
 
     suspend fun fetchPrintingsForCard(
         cardName: String,
@@ -306,10 +340,19 @@ class ScryfallOracleSyncer(
         emptyList()
     }
 
-    fun syncOracleCards(): Flow<SyncProgress> = flow {
+    suspend fun fetchBulkMetadata(): ScryfallBulkDataDto = kotlinx.coroutines.withContext(Dispatchers.IO) {
+        httpClient
+            .get(ORACLE_BULK_METADATA_URL) {
+                header(HttpHeaders.UserAgent, SCRYFALL_USER_AGENT)
+                header(HttpHeaders.Accept, SCRYFALL_ACCEPT_HEADER)
+            }
+            .body()
+    }
+
+    fun syncOracleCards(prefetchedMetadata: ScryfallBulkDataDto? = null): Flow<SyncProgress> = flow {
         emit(SyncProgress.FetchingMetadata)
         try {
-            val bulkMetadata: ScryfallBulkDataDto = httpClient
+            val bulkMetadata: ScryfallBulkDataDto = prefetchedMetadata ?: httpClient
                 .get(ORACLE_BULK_METADATA_URL) {
                     header(HttpHeaders.UserAgent, SCRYFALL_USER_AGENT)
                     header(HttpHeaders.Accept, SCRYFALL_ACCEPT_HEADER)
@@ -374,7 +417,13 @@ class ScryfallOracleSyncer(
 
             emit(SyncProgress.RebuildingSearchIndex)
             cardDao.rebuildFts()
-            emit(SyncProgress.Completed(totalCards = syncedCount))
+            emit(
+                SyncProgress.Completed(
+                    totalCards = syncedCount,
+                    updatedAt = bulkMetadata.updatedAt,
+                    downloadUri = bulkMetadata.jsonlDownloadUri
+                )
+            )
         } catch (t: Throwable) {
             emit(
                 SyncProgress.Error(
@@ -412,6 +461,27 @@ class ScryfallOracleSyncer(
         const val SCRYFALL_USER_AGENT = "PhaseShift/1.0"
         const val SCRYFALL_ACCEPT_HEADER = "application/json"
         const val BATCH_CHUNK_SIZE = 500
+
+        /**
+         * Returns `true` only when the local database already has cards AND its recorded Scryfall
+         * bulk snapshot (`updatedAt`, or fallback `jsonlDownloadUri`) matches [remoteMetadata].
+         */
+        fun isLocalDatabaseUpToDate(
+            localCardCount: Int,
+            lastSyncedUpdatedAt: String?,
+            lastSyncedDownloadUri: String?,
+            remoteMetadata: ScryfallBulkDataDto
+        ): Boolean {
+            if (localCardCount <= 0) return false
+            val remoteUpdatedAt = remoteMetadata.updatedAt?.trim()?.takeIf { it.isNotEmpty() }
+            if (remoteUpdatedAt != null) {
+                val savedUpdatedAt = lastSyncedUpdatedAt?.trim()?.takeIf { it.isNotEmpty() } ?: return false
+                return savedUpdatedAt.equals(remoteUpdatedAt, ignoreCase = true)
+            }
+            val remoteUri = remoteMetadata.jsonlDownloadUri.trim()
+            val savedUri = lastSyncedDownloadUri?.trim()?.takeIf { it.isNotEmpty() } ?: return false
+            return savedUri == remoteUri
+        }
 
         val defaultJson = Json {
             ignoreUnknownKeys = true

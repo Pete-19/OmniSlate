@@ -99,6 +99,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.phaseshift.app.data.network.IncomingMatchInvite
 import com.phaseshift.app.data.network.RoomChatMessage
+import com.phaseshift.app.game.model.formatMatchTimer
 import kotlinx.coroutines.launch
 import kotlin.math.PI
 import kotlin.math.cos
@@ -563,6 +564,30 @@ object ArenaIcons {
                 horizontalLineTo(15f)
                 arcTo(5f, 5f, 0f, true, true, 15f, 19f)
                 horizontalLineTo(11f)
+            }
+        }.build()
+    }
+
+    val Chat: ImageVector by lazy {
+        ImageVector.Builder("Chat", 24.dp, 24.dp, 24f, 24f).apply {
+            path(
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 2f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(21f, 11.5f)
+                arcTo(8.38f, 8.38f, 0f, false, true, 20.1f, 15.3f)
+                arcTo(8.5f, 8.5f, 0f, false, true, 12.5f, 20f)
+                arcTo(8.38f, 8.38f, 0f, false, true, 8.7f, 19.1f)
+                lineTo(3f, 21f)
+                lineTo(4.9f, 15.3f)
+                arcTo(8.38f, 8.38f, 0f, false, true, 4f, 11.5f)
+                arcTo(8.5f, 8.5f, 0f, false, true, 8.7f, 3.9f)
+                arcTo(8.38f, 8.38f, 0f, false, true, 12.5f, 3f)
+                horizontalLineTo(13f)
+                arcTo(8.48f, 8.48f, 0f, false, true, 21f, 11f)
+                close()
             }
         }.build()
     }
@@ -1699,14 +1724,24 @@ fun IncomingInviteBanner(
                     }
                 }
                 Column(modifier = Modifier.weight(1f)) {
+                    val isResumeInvite = !invite.resumedMatchId.isNullOrBlank()
                     Text(
-                        text = "Match Invite from ${invite.hostDisplayName}",
+                        text = if (isResumeInvite) {
+                            "Resume Match #${invite.resumedMatchId} • ${invite.hostDisplayName}"
+                        } else {
+                            "Match Invite from ${invite.hostDisplayName}"
+                        },
                         style = MaterialTheme.typography.titleSmall,
                         color = Color.White,
                         fontWeight = FontWeight.ExtraBold
                     )
                     Text(
-                        text = "Friend Code ${invite.hostFriendCode} • Join immediately with your active deck",
+                        text = if (isResumeInvite) {
+                            val turnPart = if (invite.resumedTurnNumber > 0) "Turn ${invite.resumedTurnNumber} • " else ""
+                            "${turnPart}Join as Client in your saved seat (Host: ${invite.hostFriendCode})"
+                        } else {
+                            "Friend Code ${invite.hostFriendCode} • Join immediately with your active deck"
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = Color(0xFFA7F3D0)
                     )
@@ -1730,7 +1765,10 @@ fun IncomingInviteBanner(
                         modifier = Modifier.size(16.dp)
                     )
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text("Accept & Join", fontWeight = FontWeight.Bold)
+                    Text(
+                        text = if (!invite.resumedMatchId.isNullOrBlank()) "Join Resumed Match" else "Accept & Join",
+                        fontWeight = FontWeight.Bold
+                    )
                 }
                 OutlinedButton(
                     onClick = onDismiss,
@@ -1813,7 +1851,9 @@ fun RoomMessageTopPopupBanner(
                             overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            text = "• Game Room",
+                            text = msg.matchElapsedSeconds?.let {
+                                "• ⏱ ${formatMatchTimer(it)}"
+                            } ?: "• Game Room",
                             style = MaterialTheme.typography.labelSmall,
                             color = accent,
                             fontWeight = FontWeight.SemiBold

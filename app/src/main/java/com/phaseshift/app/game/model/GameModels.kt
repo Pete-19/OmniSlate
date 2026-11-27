@@ -295,8 +295,31 @@ data class GameLogEntry(
     val message: String,
     val mentionedCards: List<LogCardRef> = emptyList(),
     val timestamp: Long = System.currentTimeMillis(),
-    val matchElapsedSeconds: Long = 0L
-)
+    val matchElapsedSeconds: Long = 0L,
+    /** Player ID allowed to see [privateMessage] and [privateMentionedCards] (e.g. drawn card names). */
+    val privateViewerPlayerId: String? = null,
+    val privateMessage: String? = null,
+    val privateMentionedCards: List<LogCardRef> = emptyList()
+) {
+    fun hasPrivateDetailsFor(viewerPlayerId: String): Boolean =
+        !privateMessage.isNullOrBlank() && privateViewerPlayerId == viewerPlayerId
+
+    fun visibleMessageFor(viewerPlayerId: String): String {
+        return if (hasPrivateDetailsFor(viewerPlayerId)) {
+            privateMessage!!
+        } else {
+            message
+        }
+    }
+
+    fun visibleMentionedCardsFor(viewerPlayerId: String): List<LogCardRef> {
+        return if (privateMentionedCards.isNotEmpty() && privateViewerPlayerId == viewerPlayerId) {
+            privateMentionedCards
+        } else {
+            mentionedCards
+        }
+    }
+}
 
 @Serializable
 data class MatchState(
@@ -317,11 +340,35 @@ data class MatchState(
     val eliminationOrder: List<String> = emptyList(),
     val absentExemptPlayerIds: Set<String> = emptySet(),
     val isMultiplayerMatch: Boolean = false,
+    val allowUndo: Boolean = true,
+    val allowUndoDuringOtherTurns: Boolean = true,
+    val hostPlayerId: String? = null,
+    val stateVersion: Long = 0L,
     val elapsedMatchSeconds: Long = 0L,
     val lastUpdatedTimestamp: Long = System.currentTimeMillis()
 ) {
+    fun canPlayerUndo(playerId: String, isMultiplayer: Boolean): Boolean {
+        if (!isMultiplayer) return true
+        if (!allowUndo) return false
+        if (allowUndoDuringOtherTurns) return true
+        return activePlayerId == playerId
+    }
+
     fun playerById(playerId: String): PlayerState? =
         players.firstOrNull { it.playerId == playerId }
+
+    fun effectiveHostPlayerId(): String? =
+        hostPlayerId?.takeIf { id -> players.any { it.playerId == id } }
+            ?: players.firstOrNull()?.playerId
+
+    fun playerByFriendCode(friendCode: String?): PlayerState? {
+        val normalized = friendCode?.uppercase()?.replace(Regex("[^A-Z0-9]"), "")
+            ?.takeIf { it.isNotEmpty() } ?: return null
+        return players.firstOrNull { player ->
+            val playerCode = player.friendCode?.uppercase()?.replace(Regex("[^A-Z0-9]"), "")
+            !playerCode.isNullOrEmpty() && playerCode == normalized
+        }
+    }
 
     fun cardsInZone(controllerId: String, zone: GameZone): List<CardInstance> =
         cards.filter { it.controllerId == controllerId && it.zone == zone }
