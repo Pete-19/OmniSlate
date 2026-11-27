@@ -566,7 +566,7 @@ internal fun HandSpreadModal(
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Row(
@@ -578,23 +578,27 @@ internal fun HandSpreadModal(
                             imageVector = ArenaIcons.SpreadGrid,
                             contentDescription = null,
                             tint = ArenaGold,
-                            modifier = Modifier.size(20.dp)
+                            modifier = Modifier.size(18.dp)
                         )
-                        Column {
+                        Text(
+                            text = "Hand",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = Color.White,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = ArenaGold.copy(alpha = 0.16f),
+                            border = BorderStroke(1.dp, ArenaGold.copy(alpha = 0.45f))
+                        ) {
                             Text(
-                                text = "Your Hand — Spread View (${handCards.size} Cards)",
-                                style = MaterialTheme.typography.titleMedium,
+                                text = "${handCards.size}",
+                                fontSize = 11.sp,
                                 fontWeight = FontWeight.ExtraBold,
-                                color = Color.White,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Text(
-                                text = "Tap card art or Info to inspect full rules • Use action chips to play, cast, or reveal",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = ArenaOnSurfaceVariantDark,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
+                                color = ArenaGold,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
                             )
                         }
                     }
@@ -2055,29 +2059,39 @@ internal fun CardInspectorSheet(
                                             fontWeight = FontWeight.ExtraBold,
                                             color = ArenaCyan
                                         )
-                                        FlowRow(
-                                            horizontalArrangement = Arrangement.spacedBy(5.dp),
-                                            verticalArrangement = Arrangement.spacedBy(5.dp)
-                                        ) {
-                                            InspectorChipButton("+Loyalty", ArenaGold) { onModifyCounter("Loyalty", 1) }
-                                            InspectorChipButton("−Loyalty", ArenaOnSurfaceVariantDark) { onModifyCounter("Loyalty", -1) }
-                                            InspectorChipButton("+Charge", ArenaCyan) { onModifyCounter("Charge", 1) }
-                                            InspectorChipButton("+Stun", ArenaCrimson) { onModifyCounter("Stun", 1) }
-                                            InspectorChipButton("+Shield", ArenaEmerald) { onModifyCounter("Shield", 1) }
+                                        val presetOtherCounters = listOf(
+                                            "Loyalty" to ArenaGold,
+                                            "Charge" to ArenaCyan,
+                                            "Stun" to ArenaCrimson,
+                                            "Shield" to ArenaEmerald
+                                        )
+                                        val ptCounterKeys = setOf("+1/+1", "-1/-1", "+1/+0", "-1/+0", "+0/+1", "+0/-1")
+                                        val presetNames = presetOtherCounters.map { it.first }.toSet()
+                                        val customOtherCounters = card.counters.entries.filter { (type, value) ->
+                                            value > 0 && type !in ptCounterKeys && type !in presetNames
                                         }
 
-                                        if (card.counters.isNotEmpty()) {
-                                            FlowRow(
-                                                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                                verticalArrangement = Arrangement.spacedBy(4.dp)
-                                            ) {
-                                                card.counters.forEach { (type, value) ->
-                                                    ArenaStatusPill(
-                                                        text = "$type: $value (−1)",
-                                                        color = if (type.startsWith("-1") || type.endsWith("-1")) ArenaCrimson else ArenaCyan,
-                                                        onClick = { onModifyCounter(type, -1) }
-                                                    )
-                                                }
+                                        FlowRow(
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            presetOtherCounters.forEach { (name, color) ->
+                                                InspectorSplitCounterPill(
+                                                    label = name,
+                                                    count = card.counters[name] ?: 0,
+                                                    accent = color,
+                                                    onDecrement = { onModifyCounter(name, -1) },
+                                                    onIncrement = { onModifyCounter(name, 1) }
+                                                )
+                                            }
+                                            customOtherCounters.forEach { (type, value) ->
+                                                InspectorSplitCounterPill(
+                                                    label = type,
+                                                    count = value,
+                                                    accent = ArenaCyan,
+                                                    onDecrement = { onModifyCounter(type, -1) },
+                                                    onIncrement = { onModifyCounter(type, 1) }
+                                                )
                                             }
                                         }
 
@@ -2101,7 +2115,11 @@ internal fun CardInspectorSheet(
                                             )
                                             if (customCounterName.isNotBlank()) {
                                                 InspectorChipButton("+1", ArenaCyan, filled = true) {
-                                                    onModifyCounter(customCounterName.trim(), 1)
+                                                    val trimmed = customCounterName.trim()
+                                                    val normalized = presetOtherCounters
+                                                        .firstOrNull { it.first.equals(trimmed, ignoreCase = true) }
+                                                        ?.first ?: trimmed
+                                                    onModifyCounter(normalized, 1)
                                                     customCounterName = ""
                                                 }
                                             }
@@ -2206,6 +2224,119 @@ internal fun CardInspectorSheet(
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun InspectorSplitCounterPill(
+    label: String,
+    count: Int,
+    accent: Color,
+    modifier: Modifier = Modifier,
+    onDecrement: () -> Unit,
+    onIncrement: () -> Unit
+) {
+    val view = LocalView.current
+    val minusFlash = remember { Animatable(0f) }
+    val plusFlash = remember { Animatable(0f) }
+    val coroutineScope = rememberCoroutineScope()
+
+    val isActive = count > 0
+    val canDecrement = count > 0
+    val anyFlash = maxOf(minusFlash.value, plusFlash.value)
+
+    val leftBg = ArenaCrimson.copy(
+        alpha = ((if (canDecrement) 0.16f else 0.05f) + 0.34f * minusFlash.value).coerceIn(0f, 1f)
+    )
+    val rightBg = accent.copy(
+        alpha = ((if (isActive) 0.26f else 0.14f) + 0.34f * plusFlash.value).coerceIn(0f, 1f)
+    )
+    val borderColor = if (anyFlash > 0.2f) {
+        Color.White.copy(alpha = (0.55f + 0.4f * anyFlash).coerceIn(0f, 1f))
+    } else {
+        accent.copy(alpha = if (isActive) 0.85f else 0.45f)
+    }
+
+    Surface(
+        shape = RoundedCornerShape(999.dp),
+        color = ArenaSurfaceContainerDark,
+        border = BorderStroke(
+            width = if (isActive || anyFlash > 0.1f) 1.25.dp else 1.dp,
+            color = borderColor
+        ),
+        modifier = modifier
+            .graphicsLayer {
+                val scale = 1f - (0.03f * anyFlash)
+                scaleX = scale
+                scaleY = scale
+            }
+            .clip(RoundedCornerShape(999.dp))
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            // Half-and-half background and tap targets (left = −1, right = +1)
+            Row(modifier = Modifier.matchParentSize()) {
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .background(leftBg)
+                        .clickable(enabled = canDecrement) {
+                            performArenaClickHaptic(view)
+                            coroutineScope.launch {
+                                minusFlash.snapTo(1f)
+                                minusFlash.animateTo(0f, animationSpec = tween(durationMillis = 220))
+                            }
+                            onDecrement()
+                        }
+                )
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .background(rightBg)
+                        .clickable {
+                            performArenaClickHaptic(view)
+                            coroutineScope.launch {
+                                plusFlash.snapTo(1f)
+                                plusFlash.animateTo(0f, animationSpec = tween(durationMillis = 220))
+                            }
+                            onIncrement()
+                        }
+                )
+            }
+
+            // Foreground symbols + counter name/count
+            Row(
+                modifier = Modifier
+                    .widthIn(min = 96.dp)
+                    .padding(horizontal = 10.dp, vertical = 5.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "−",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = if (canDecrement) ArenaCrimson else ArenaOnSurfaceVariantDark.copy(alpha = 0.4f)
+                )
+                Text(
+                    text = if (isActive) "$label $count" else label,
+                    fontSize = 10.sp,
+                    fontWeight = if (isActive) FontWeight.ExtraBold else FontWeight.Bold,
+                    color = if (isActive) Color.White else accent,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.padding(horizontal = 8.dp)
+                )
+                Text(
+                    text = "+",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = if (isActive) Color.White else accent
+                )
             }
         }
     }

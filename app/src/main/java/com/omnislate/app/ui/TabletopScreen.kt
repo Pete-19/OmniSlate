@@ -371,13 +371,16 @@ fun TabletopScreen(
     keepScreenOn: Boolean = true,
     showActionTicker: Boolean = true,
     appThemeId: AppThemeId = AppThemeId.ARENA_GOLD,
-    tabletopThemeId: TabletopThemeId = TabletopThemeId.FOLLOW_MENU,
+    tabletopThemeId: TabletopThemeId = TabletopThemeId.COMMANDER_ART,
     customThemeColors: CustomThemePaletteConfig = CustomThemePaletteConfig(),
     customPlaymatPath: String? = null,
     playmatDimAlpha: Float = 0.62f,
     cardSleeveId: CardSleeveId = CardSleeveId.CLASSIC_ARCANE,
     savedCustomThemes: List<SavedCustomThemeSlot> = emptyList(),
     activeDeckThemeNotice: String? = null,
+    activeDeckCoverCardName: String? = null,
+    activeDeckCoverImageUri: String? = null,
+    activeDeckFallbackCoverUri: String? = null,
     onSelectMenuTheme: (AppThemeId) -> Unit = {},
     onSelectTabletopTheme: (TabletopThemeId) -> Unit = {},
     onSelectPlaymatPattern: (PlaymatPattern?) -> Unit = {},
@@ -755,17 +758,31 @@ fun TabletopScreen(
     val isSelectionModeActive = pendingTargetSourceCard != null || pendingAttachSourceCard != null
     val tabletopPalette = LocalTabletopPalette.current
 
-    val commanderBackdropUri = remember(matchState.cards, localPlayer.playerId) {
-        matchState.cards.firstOrNull {
-            !it.isToken &&
-                it.ownerId == localPlayer.playerId &&
-                (it.isCommander || it.zone == GameZone.COMMAND) &&
-                !it.imageUri.isNullOrBlank()
-        }?.imageUri ?: matchState.cards.firstOrNull {
-            !it.isToken &&
-                it.ownerId == localPlayer.playerId &&
-                !it.imageUri.isNullOrBlank()
+    val commanderBackdropUri = remember(
+        matchState.cards,
+        localPlayer.playerId,
+        activeDeckCoverCardName,
+        activeDeckCoverImageUri,
+        activeDeckFallbackCoverUri
+    ) {
+        val localNonTokenCards = matchState.cards.filter {
+            !it.isToken && it.ownerId == localPlayer.playerId
+        }
+        val inMatchCommanderUri = localNonTokenCards.firstOrNull {
+            (it.isCommander || it.zone == GameZone.COMMAND) && !it.imageUri.isNullOrBlank()
         }?.imageUri
+        val explicitCoverMatchesThisMatch = !activeDeckCoverImageUri.isNullOrBlank() && (
+            inMatchCommanderUri == null ||
+                (!activeDeckCoverCardName.isNullOrBlank() &&
+                    localNonTokenCards.any { it.name.equals(activeDeckCoverCardName, ignoreCase = true) }) ||
+                localNonTokenCards.any { it.imageUri == activeDeckCoverImageUri }
+            )
+        when {
+            explicitCoverMatchesThisMatch -> activeDeckCoverImageUri
+            !inMatchCommanderUri.isNullOrBlank() -> inMatchCommanderUri
+            !activeDeckFallbackCoverUri.isNullOrBlank() -> activeDeckFallbackCoverUri
+            else -> localNonTokenCards.firstOrNull { !it.imageUri.isNullOrBlank() }?.imageUri
+        }
     }
     val customPlaymatFile = remember(customPlaymatPath, tabletopThemeId) {
         if (tabletopThemeId == TabletopThemeId.CUSTOM_IMAGE && !customPlaymatPath.isNullOrBlank()) {

@@ -111,10 +111,13 @@ data class AppSettings(
     val defaultDeckFormat: String = PlayFormat.COMMANDER.name,
     val keepScreenOnTabletop: Boolean = true,
     val hapticFeedbackEnabled: Boolean = true,
+    val hapticStrength: Float = 0.65f,
     val tapFlashEnabled: Boolean = true,
+    val tapRippleIntensity: Float = 0.75f,
+    val tapRippleStyle: String = TapRippleStyle.GLOW_RING.name,
     val showActionTickerOnTabletop: Boolean = true,
     val appThemeId: String = AppThemeId.ARENA_GOLD.name,
-    val tabletopThemeId: String = TabletopThemeId.FOLLOW_MENU.name,
+    val tabletopThemeId: String = TabletopThemeId.COMMANDER_ART.name,
     val customPlaymatPath: String? = null,
     val playmatDimAlpha: Float = 0.62f,
     val customMenuPrimaryHex: Long = 0xFFF5B041L,
@@ -247,14 +250,34 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             ).name,
             keepScreenOnTabletop = appPrefs.getBoolean("keep_screen_on_tabletop", true),
             hapticFeedbackEnabled = appPrefs.getBoolean("haptic_feedback_enabled", true),
+            hapticStrength = appPrefs.getFloat("haptic_strength", 0.65f).coerceIn(0.15f, 1.0f),
             tapFlashEnabled = appPrefs.getBoolean("tap_flash_enabled", true),
+            tapRippleIntensity = appPrefs.getFloat("tap_ripple_intensity", 0.75f).coerceIn(0.20f, 1.50f),
+            tapRippleStyle = TapRippleStyle.fromStoredName(
+                appPrefs.getString("tap_ripple_style", TapRippleStyle.GLOW_RING.name)
+            ).name,
             showActionTickerOnTabletop = appPrefs.getBoolean("show_action_ticker", true),
             appThemeId = AppThemeId.fromStoredName(
                 appPrefs.getString("app_theme_id", AppThemeId.ARENA_GOLD.name)
             ).name,
-            tabletopThemeId = TabletopThemeId.fromStoredName(
-                appPrefs.getString("tabletop_theme_id", TabletopThemeId.FOLLOW_MENU.name)
-            ).name,
+            tabletopThemeId = run {
+                val stored = appPrefs.getString("tabletop_theme_id", null)
+                val migrated = appPrefs.getBoolean("migrated_default_commander_backdrop_v1", false)
+                if (!migrated && (stored.isNullOrBlank() || stored == TabletopThemeId.FOLLOW_MENU.name)) {
+                    appPrefs.edit()
+                        .putString("tabletop_theme_id", TabletopThemeId.COMMANDER_ART.name)
+                        .putBoolean("migrated_default_commander_backdrop_v1", true)
+                        .apply()
+                    TabletopThemeId.COMMANDER_ART.name
+                } else {
+                    if (!migrated) {
+                        appPrefs.edit()
+                            .putBoolean("migrated_default_commander_backdrop_v1", true)
+                            .apply()
+                    }
+                    TabletopThemeId.fromStoredName(stored).name
+                }
+            },
             customPlaymatPath = appPrefs.getString("custom_playmat_path", null)
                 ?.takeIf { path -> File(path).exists() },
             playmatDimAlpha = appPrefs.getFloat("playmat_dim_alpha", 0.62f).coerceIn(0.25f, 0.88f),
@@ -282,6 +305,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun updateAppSettings(transform: (AppSettings) -> AppSettings) {
         val updated = transform(_appSettings.value).let { s ->
             s.copy(
+                hapticStrength = s.hapticStrength.coerceIn(0.15f, 1.0f),
+                tapRippleIntensity = s.tapRippleIntensity.coerceIn(0.20f, 1.50f),
+                tapRippleStyle = TapRippleStyle.fromStoredName(s.tapRippleStyle).name,
                 playmatDimAlpha = s.playmatDimAlpha.coerceIn(0.25f, 0.88f),
                 savedCustomThemes = s.savedCustomThemes.take(8)
             )
@@ -299,7 +325,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             .putString("default_deck_format", updated.defaultDeckFormat)
             .putBoolean("keep_screen_on_tabletop", updated.keepScreenOnTabletop)
             .putBoolean("haptic_feedback_enabled", updated.hapticFeedbackEnabled)
+            .putFloat("haptic_strength", updated.hapticStrength)
             .putBoolean("tap_flash_enabled", updated.tapFlashEnabled)
+            .putFloat("tap_ripple_intensity", updated.tapRippleIntensity)
+            .putString("tap_ripple_style", updated.tapRippleStyle)
             .putBoolean("show_action_ticker", updated.showActionTickerOnTabletop)
             .putString("app_theme_id", updated.appThemeId)
             .putString("tabletop_theme_id", updated.tabletopThemeId)
@@ -496,7 +525,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 it.copy(
                     customPlaymatPath = null,
                     tabletopThemeId = if (it.tabletopThemeId == TabletopThemeId.CUSTOM_IMAGE.name) {
-                        TabletopThemeId.FOLLOW_MENU.name
+                        TabletopThemeId.COMMANDER_ART.name
                     } else {
                         it.tabletopThemeId
                     }
@@ -703,6 +732,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _activeMatchState.value = applyPendingGuestActions(authoritative)
                 _isResumingMultiplayerMatch.value = false
                 activeResumeTargetMatchId = null
+                clearGuestSyncLoadingToken()
                 _lobbyRoomState.update { it?.copy(phase = RoomPhase.IN_MATCH) }
                 // Every player in a 2–4P pod saves an authoritative local copy so ANY player can host a future resume!
                 scheduleDebouncedSaveMatch(authoritative, immediate = true)
@@ -942,6 +972,68 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _isImportingDeck = MutableStateFlow(false)
     val isImportingDeck: StateFlow<Boolean> = _isImportingDeck.asStateFlow()
+
+    private val _isStartupDeckLoading = MutableStateFlow(true)
+    val isStartupDeckLoading: StateFlow<Boolean> = _isStartupDeckLoading.asStateFlow()
+
+    private val loadingTokensLock = Any()
+    private val activeLoadingTokens = LinkedHashMap<Long, AppLoadingState>()
+    private var nextLoadingTokenId = 1L
+    private var guestSyncLoadingToken: Long? = null
+    private var deckParseJob: Job? = null
+    private var deckEditorLoadJob: Job? = null
+    private var matchLaunchJob: Job? = null
+
+    private val _activeLoadingState = MutableStateFlow<AppLoadingState?>(null)
+    val activeLoadingState: StateFlow<AppLoadingState?> = _activeLoadingState.asStateFlow()
+
+    private fun publishActiveLoadingStateLocked() {
+        val values = activeLoadingTokens.values
+        _activeLoadingState.value = values.lastOrNull { it.kind == AppLoadingKind.MATCH }
+            ?: values.lastOrNull()
+    }
+
+    private fun beginLoading(
+        kind: AppLoadingKind,
+        title: String,
+        subtitle: String? = null,
+        blocksInput: Boolean = true
+    ): Long = synchronized(loadingTokensLock) {
+        val token = nextLoadingTokenId++
+        activeLoadingTokens[token] = AppLoadingState(
+            kind = kind,
+            title = title,
+            subtitle = subtitle,
+            blocksInput = blocksInput
+        )
+        publishActiveLoadingStateLocked()
+        token
+    }
+
+    private fun updateLoading(
+        token: Long,
+        title: String? = null,
+        subtitle: String? = null
+    ) = synchronized(loadingTokensLock) {
+        val existing = activeLoadingTokens[token] ?: return
+        activeLoadingTokens[token] = existing.copy(
+            title = title ?: existing.title,
+            subtitle = subtitle ?: existing.subtitle
+        )
+        publishActiveLoadingStateLocked()
+    }
+
+    private fun endLoading(token: Long) = synchronized(loadingTokensLock) {
+        if (activeLoadingTokens.remove(token) != null) {
+            publishActiveLoadingStateLocked()
+        }
+    }
+
+    private fun clearGuestSyncLoadingToken() {
+        val token = guestSyncLoadingToken ?: return
+        guestSyncLoadingToken = null
+        endLoading(token)
+    }
 
     private val _savedMatches = MutableStateFlow<List<MatchSummary>>(emptyList())
     val savedMatches: StateFlow<List<MatchSummary>> = _savedMatches.asStateFlow()
@@ -1194,30 +1286,35 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun restoreLastUsedDeckOnStartup() {
         viewModelScope.launch {
-            val rawDecks = persistenceRepository.listSavedDecks()
-            val decks = enrichSavedDecksIfNeeded(rawDecks)
-            _savedDecks.value = decks
-            _backupFolderInfo.value = userDeckBackupManager.getBackupFolderInfo()
-            val lastDeckId = persistenceRepository.loadLastUsedDeckId()
-            val deckToLoad = decks.firstOrNull { it.deckId == lastDeckId } ?: decks.firstOrNull()
-            if (deckToLoad != null) {
-                persistenceRepository.saveLastUsedDeckId(deckToLoad.deckId)
-                _deckNameInput.value = deckToLoad.name
-                _deckInput.value = deckToLoad.rawContent
-                _selectedCommanderName.value = deckToLoad.commanderName
-                parseDeckInput()
-            } else {
-                _deckNameInput.value = ""
-                _deckInput.value = ""
-                _deckParseResult.value = null
-                _selectedCommanderName.value = null
-            }
-
-            // Automatically ensure all existing decks have a user-space backup copy
-            if (decks.isNotEmpty()) {
-                launch {
-                    userDeckBackupManager.syncAllDecks(decks)
+            _isStartupDeckLoading.value = true
+            try {
+                val rawDecks = persistenceRepository.listSavedDecks()
+                val decks = enrichSavedDecksIfNeeded(rawDecks)
+                _savedDecks.value = decks
+                _backupFolderInfo.value = userDeckBackupManager.getBackupFolderInfo()
+                val lastDeckId = persistenceRepository.loadLastUsedDeckId()
+                val deckToLoad = decks.firstOrNull { it.deckId == lastDeckId } ?: decks.firstOrNull()
+                if (deckToLoad != null) {
+                    persistenceRepository.saveLastUsedDeckId(deckToLoad.deckId)
+                    _deckNameInput.value = deckToLoad.name
+                    _deckInput.value = deckToLoad.rawContent
+                    _selectedCommanderName.value = deckToLoad.commanderName
+                    parseDeckInputInternal(showOverlay = false)
+                } else {
+                    _deckNameInput.value = ""
+                    _deckInput.value = ""
+                    _deckParseResult.value = null
+                    _selectedCommanderName.value = null
                 }
+
+                // Automatically ensure all existing decks have a user-space backup copy
+                if (decks.isNotEmpty()) {
+                    launch {
+                        userDeckBackupManager.syncAllDecks(decks)
+                    }
+                }
+            } finally {
+                _isStartupDeckLoading.value = false
             }
         }
     }
@@ -1326,17 +1423,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun loadSavedDeckIntoEditor(deck: SavedDeck) {
-        viewModelScope.launch {
-            val parsed = deckParser.parse(deck.rawContent)
-            val entries = DeckSerializer.fromParseResult(parsed)
-            _deckEditorName.value = deck.name
-            _deckEditorEntries.value = entries
-            _deckEditorFormat.value = PlayFormat.resolve(
-                formatLabel = deck.formatLabel,
-                entries = entries,
-                defaultFallback = PlayFormat.fromStoredName(_appSettings.value.defaultDeckFormat)
+        deckEditorLoadJob?.cancel()
+        deckEditorLoadJob = viewModelScope.launch {
+            val token = beginLoading(
+                kind = AppLoadingKind.DECK,
+                title = "Opening Deck",
+                subtitle = deck.name
             )
-            _deckEditorStatus.value = "Loaded \"${deck.name}\" into Deck Builder"
+            try {
+                val parsed = deckParser.parse(deck.rawContent)
+                val entries = DeckSerializer.fromParseResult(parsed)
+                _deckEditorName.value = deck.name
+                _deckEditorEntries.value = entries
+                _deckEditorFormat.value = PlayFormat.resolve(
+                    formatLabel = deck.formatLabel,
+                    entries = entries,
+                    defaultFallback = PlayFormat.fromStoredName(_appSettings.value.defaultDeckFormat)
+                )
+                _deckEditorStatus.value = "Loaded \"${deck.name}\" into Deck Builder"
+            } finally {
+                endLoading(token)
+            }
         }
     }
 
@@ -1648,26 +1755,36 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun importDeckFromUri(uri: Uri, fallbackFileName: String? = null) {
         viewModelScope.launch {
             _isImportingDeck.value = true
-            val content = withContext(Dispatchers.IO) {
-                runCatching {
-                    getApplication<Application>().contentResolver.openInputStream(uri)
-                        ?.bufferedReader(Charsets.UTF_8)
-                        ?.use { it.readText() }
-                }.getOrNull()
+            val token = beginLoading(
+                kind = AppLoadingKind.DECK,
+                title = "Importing Deck",
+                subtitle = fallbackFileName ?: "Reading deck file..."
+            )
+            try {
+                val content = withContext(Dispatchers.IO) {
+                    runCatching {
+                        getApplication<Application>().contentResolver.openInputStream(uri)
+                            ?.bufferedReader(Charsets.UTF_8)
+                            ?.use { it.readText() }
+                    }.getOrNull()
+                }
+                if (!content.isNullOrBlank()) {
+                    updateLoading(token, subtitle = "Resolving Oracle cards...")
+                    val suggestedName = fallbackFileName
+                        ?.substringBeforeLast(".")
+                        ?.takeIf { it.isNotBlank() }
+                    applyAndPersistImportedDeck(
+                        rawContent = content,
+                        fallbackDeckName = suggestedName ?: "Imported File Deck",
+                        sourceLabel = fallbackFileName ?: "file"
+                    )
+                } else {
+                    _deckImportStatus.value = "Could not read deck file."
+                }
+            } finally {
+                _isImportingDeck.value = false
+                endLoading(token)
             }
-            if (!content.isNullOrBlank()) {
-                val suggestedName = fallbackFileName
-                    ?.substringBeforeLast(".")
-                    ?.takeIf { it.isNotBlank() }
-                applyAndPersistImportedDeck(
-                    rawContent = content,
-                    fallbackDeckName = suggestedName ?: "Imported File Deck",
-                    sourceLabel = fallbackFileName ?: "file"
-                )
-            } else {
-                _deckImportStatus.value = "Could not read deck file."
-            }
-            _isImportingDeck.value = false
         }
     }
 
@@ -1679,12 +1796,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         viewModelScope.launch {
             _isImportingDeck.value = true
-            applyAndPersistImportedDeck(
-                rawContent = trimmed,
-                fallbackDeckName = customDeckName?.trim()?.takeIf { it.isNotEmpty() } ?: "Clipboard Deck",
-                sourceLabel = "clipboard"
+            val token = beginLoading(
+                kind = AppLoadingKind.DECK,
+                title = "Importing Deck",
+                subtitle = customDeckName?.trim()?.takeIf { it.isNotEmpty() } ?: "Resolving clipboard decklist..."
             )
-            _isImportingDeck.value = false
+            try {
+                applyAndPersistImportedDeck(
+                    rawContent = trimmed,
+                    fallbackDeckName = customDeckName?.trim()?.takeIf { it.isNotEmpty() } ?: "Clipboard Deck",
+                    sourceLabel = "clipboard"
+                )
+            } finally {
+                _isImportingDeck.value = false
+                endLoading(token)
+            }
         }
     }
 
@@ -1697,34 +1823,44 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             _isImportingDeck.value = true
             _deckImportStatus.value = "Fetching deck from URL..."
-            val resolvedUrl = resolveDeckDownloadUrl(trimmedUrl)
-            val fetchResult = withContext(Dispatchers.IO) {
-                runCatching {
-                    val response = httpClient.get(resolvedUrl) {
-                        header(HttpHeaders.UserAgent, "OmniSlate/1.0 (Android; Cockatrice-compatible)")
-                        header(HttpHeaders.Accept, "application/json, text/plain, application/xml, */*")
+            val token = beginLoading(
+                kind = AppLoadingKind.DECK,
+                title = "Importing Deck",
+                subtitle = "Fetching decklist from URL..."
+            )
+            try {
+                val resolvedUrl = resolveDeckDownloadUrl(trimmedUrl)
+                val fetchResult = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val response = httpClient.get(resolvedUrl) {
+                            header(HttpHeaders.UserAgent, "OmniSlate/1.0 (Android; Cockatrice-compatible)")
+                            header(HttpHeaders.Accept, "application/json, text/plain, application/xml, */*")
+                        }
+                        if (!response.status.isSuccess()) {
+                            error("HTTP ${response.status.value} from server")
+                        }
+                        response.bodyAsText()
                     }
-                    if (!response.status.isSuccess()) {
-                        error("HTTP ${response.status.value} from server")
+                }
+                fetchResult.onSuccess { body ->
+                    if (body.isBlank()) {
+                        _deckImportStatus.value = "Server returned an empty deck response."
+                    } else {
+                        updateLoading(token, subtitle = "Resolving Oracle cards...")
+                        applyAndPersistImportedDeck(
+                            rawContent = body,
+                            fallbackDeckName = customDeckName?.trim()?.takeIf { it.isNotEmpty() }
+                                ?: guessDeckNameFromUrl(trimmedUrl),
+                            sourceLabel = "URL"
+                        )
                     }
-                    response.bodyAsText()
+                }.onFailure { err ->
+                    _deckImportStatus.value = "Failed to import from URL: ${err.message ?: "Network error"}"
                 }
+            } finally {
+                _isImportingDeck.value = false
+                endLoading(token)
             }
-            fetchResult.onSuccess { body ->
-                if (body.isBlank()) {
-                    _deckImportStatus.value = "Server returned an empty deck response."
-                } else {
-                    applyAndPersistImportedDeck(
-                        rawContent = body,
-                        fallbackDeckName = customDeckName?.trim()?.takeIf { it.isNotEmpty() }
-                            ?: guessDeckNameFromUrl(trimmedUrl),
-                        sourceLabel = "URL"
-                    )
-                }
-            }.onFailure { err ->
-                _deckImportStatus.value = "Failed to import from URL: ${err.message ?: "Network error"}"
-            }
-            _isImportingDeck.value = false
         }
     }
 
@@ -1875,7 +2011,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             persistenceRepository.saveLastUsedDeckId(deck.deckId)
         }
-        parseDeckInput()
+        parseDeckInput(showOverlay = true, loadingDeckName = deck.name)
     }
 
     fun deleteSavedDeck(deckId: String) {
@@ -2041,6 +2177,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         viewModelScope.launch {
             _isSyncingBackupFolder.value = true
+            val token = beginLoading(
+                kind = AppLoadingKind.DECK,
+                title = "Restoring Decks",
+                subtitle = "Reading linked backup folder..."
+            )
             try {
                 val restoredCount = restoreFromTreeUriInternal(treeUri)
                 val allDecks = persistenceRepository.listSavedDecks()
@@ -2053,6 +2194,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             } finally {
                 _isSyncingBackupFolder.value = false
+                endLoading(token)
             }
         }
     }
@@ -2194,18 +2336,45 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
 
 
-    fun parseDeckInput() {
-        viewModelScope.launch {
-            val raw = _deckInput.value
-            if (raw.isBlank()) {
-                _deckParseResult.value = null
-                return@launch
-            }
+    fun parseDeckInput(
+        showOverlay: Boolean = false,
+        loadingDeckName: String? = null
+    ) {
+        deckParseJob?.cancel()
+        deckParseJob = viewModelScope.launch {
+            parseDeckInputInternal(
+                showOverlay = showOverlay,
+                loadingDeckName = loadingDeckName
+            )
+        }
+    }
+
+    private suspend fun parseDeckInputInternal(
+        showOverlay: Boolean,
+        loadingDeckName: String? = null
+    ) {
+        val raw = _deckInput.value
+        if (raw.isBlank()) {
+            _deckParseResult.value = null
+            return
+        }
+        val token = if (showOverlay) {
+            beginLoading(
+                kind = AppLoadingKind.DECK,
+                title = "Loading Deck",
+                subtitle = loadingDeckName?.takeIf { it.isNotBlank() }
+                    ?: _deckNameInput.value.trim().takeIf { it.isNotEmpty() }
+                    ?: "Resolving Oracle cards..."
+            )
+        } else {
+            null
+        }
+        try {
             val result = deckParser.parse(raw)
             val totalCount = result.totalResolvedCount + result.unrecognizedCards.sumOf { it.quantity }
             if (totalCount == 0) {
                 _deckParseResult.value = null
-                return@launch
+                return
             }
             _deckParseResult.value = result
             val resolvedName = result.deckName?.takeIf { it.isNotBlank() } ?: _deckNameInput.value
@@ -2241,6 +2410,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _selectedCard.value = result.resolvedCards.firstOrNull()?.card
             }
             refreshLocalDeckSummaryAndSyncRoom(deckChanged = true)
+        } finally {
+            if (token != null) {
+                endLoading(token)
+            }
         }
     }
 
@@ -2914,101 +3087,110 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         explicitSeatPlayerId: String? = null
     ) {
         viewModelScope.launch {
-            val loaded = persistenceRepository.loadMatch(matchId) ?: return@launch
-            val resolvedHostSeatId = if (!explicitSeatPlayerId.isNullOrBlank() &&
-                loaded.playerById(explicitSeatPlayerId) != null
-            ) {
-                explicitSeatPlayerId
-            } else {
-                when (
-                    val res = MatchResumeCoordinator.resolveLocalSeatForSavedMatch(
-                        matchState = loaded,
-                        localFriendCode = localFriendCode.value,
-                        localDisplayName = _localPlayerDisplayName.value
-                    )
+            val token = beginLoading(
+                kind = AppLoadingKind.MATCH,
+                title = "Loading Saved Match",
+                subtitle = "Preparing multiplayer room..."
+            )
+            try {
+                val loaded = persistenceRepository.loadMatch(matchId) ?: return@launch
+                val resolvedHostSeatId = if (!explicitSeatPlayerId.isNullOrBlank() &&
+                    loaded.playerById(explicitSeatPlayerId) != null
                 ) {
-                    is LocalSeatResolution.Resolved -> res.seat.playerId
-                    is LocalSeatResolution.Ambiguous -> {
-                        _pendingResumeSeatSelectionMatch.value = loaded
-                        return@launch
+                    explicitSeatPlayerId
+                } else {
+                    when (
+                        val res = MatchResumeCoordinator.resolveLocalSeatForSavedMatch(
+                            matchState = loaded,
+                            localFriendCode = localFriendCode.value,
+                            localDisplayName = _localPlayerDisplayName.value
+                        )
+                    ) {
+                        is LocalSeatResolution.Resolved -> res.seat.playerId
+                        is LocalSeatResolution.Ambiguous -> {
+                            _pendingResumeSeatSelectionMatch.value = loaded
+                            return@launch
+                        }
                     }
                 }
-            }
 
-            _pendingResumeSeatSelectionMatch.value = null
-            val plan = MatchResumeCoordinator.buildResumedHostSeatPlan(
-                matchState = loaded,
-                hostSeatPlayerId = resolvedHostSeatId,
-                localFriendCode = localFriendCode.value,
-                localDisplayName = _localPlayerDisplayName.value.trim().takeIf { it.isNotEmpty() }
-            ) ?: return@launch
+                _pendingResumeSeatSelectionMatch.value = null
+                val plan = MatchResumeCoordinator.buildResumedHostSeatPlan(
+                    matchState = loaded,
+                    hostSeatPlayerId = resolvedHostSeatId,
+                    localFriendCode = localFriendCode.value,
+                    localDisplayName = _localPlayerDisplayName.value.trim().takeIf { it.isNotEmpty() }
+                ) ?: return@launch
 
-            pendingGuestJoinActions.clear()
-            guestRoomDecks.clear()
-            guestRoomSeatMeta.clear()
-            resumeSeatVerifications.clear()
-            resumeSeatReportedMeta.clear()
-            resumeConflictMessage = null
-            activeResumeTargetMatchId = loaded.matchId
-            sentResumeHandshakeForRoomId = null
-            seatsWithRealDeck.clear()
-            seenRoomMessageIds.clear()
-            hostHighRollResult = null
-            roomEverHadConnectedGuests = false
+                pendingGuestJoinActions.clear()
+                guestRoomDecks.clear()
+                guestRoomSeatMeta.clear()
+                resumeSeatVerifications.clear()
+                resumeSeatReportedMeta.clear()
+                resumeConflictMessage = null
+                activeResumeTargetMatchId = loaded.matchId
+                sentResumeHandshakeForRoomId = null
+                seatsWithRealDeck.clear()
+                seenRoomMessageIds.clear()
+                hostHighRollResult = null
+                roomEverHadConnectedGuests = false
 
-            lastSyncedMatchIdForClock = plan.updatedMatchState.matchId
-            _matchElapsedSeconds.value = plan.updatedMatchState.elapsedMatchSeconds
-            multiplayerManager.updateLocalMatchElapsedSeconds(plan.updatedMatchState.elapsedMatchSeconds)
-            _activeMatchState.value = plan.updatedMatchState
-            _isResumingMultiplayerMatch.value = true
+                lastSyncedMatchIdForClock = plan.updatedMatchState.matchId
+                _matchElapsedSeconds.value = plan.updatedMatchState.elapsedMatchSeconds
+                multiplayerManager.updateLocalMatchElapsedSeconds(plan.updatedMatchState.elapsedMatchSeconds)
+                _activeMatchState.value = plan.updatedMatchState
+                _isResumingMultiplayerMatch.value = true
 
-            val guestPeerSeats = plan.guestSeats.map { seat ->
-                val cleanCode = seat.friendCode?.let { FriendsRepository.normalizeFriendCode(it) }
-                    ?.takeIf { it.isNotEmpty() }
-                PeerSeatState(
-                    seatPlayerId = seat.playerId,
-                    seatName = if (cleanCode != null) "${seat.name} ($cleanCode)" else seat.name,
-                    friendCode = cleanCode
+                val guestPeerSeats = plan.guestSeats.map { seat ->
+                    val cleanCode = seat.friendCode?.let { FriendsRepository.normalizeFriendCode(it) }
+                        ?.takeIf { it.isNotEmpty() }
+                    PeerSeatState(
+                        seatPlayerId = seat.playerId,
+                        seatName = if (cleanCode != null) "${seat.name} ($cleanCode)" else seat.name,
+                        friendCode = cleanCode
+                    )
+                }
+
+                multiplayerManager.startHostSession(
+                    existingSeats = guestPeerSeats,
+                    explicitRoomId = "room_${plan.updatedMatchState.matchId}",
+                    hostSeatPlayerId = plan.hostSeat.playerId,
+                    resumedMatchId = plan.updatedMatchState.matchId,
+                    resumedStateVersion = plan.updatedMatchState.stateVersion,
+                    resumedTurnNumber = plan.updatedMatchState.turnNumber,
+                    resumedLastUpdatedMs = plan.updatedMatchState.lastUpdatedTimestamp
                 )
-            }
+                multiplayerManager.pingSavedFriends(_savedFriends.value)
 
-            multiplayerManager.startHostSession(
-                existingSeats = guestPeerSeats,
-                explicitRoomId = "room_${plan.updatedMatchState.matchId}",
-                hostSeatPlayerId = plan.hostSeat.playerId,
-                resumedMatchId = plan.updatedMatchState.matchId,
-                resumedStateVersion = plan.updatedMatchState.stateVersion,
-                resumedTurnNumber = plan.updatedMatchState.turnNumber,
-                resumedLastUpdatedMs = plan.updatedMatchState.lastUpdatedTimestamp
-            )
-            multiplayerManager.pingSavedFriends(_savedFriends.value)
-
-            _lobbyRoomState.value = LobbyRoomState(
-                roomId = "room_${plan.updatedMatchState.matchId}",
-                phase = RoomPhase.PRE_MATCH,
-                startingLife = plan.hostSeat.life,
-                startingHandSize = 7,
-                startingPlayerRule = StartingPlayerRule.SEAT,
-                designatedFirstPlayerId = plan.updatedMatchState.activePlayerId,
-                hostSeatPlayerId = plan.hostSeat.playerId,
-                resumedMatchId = plan.updatedMatchState.matchId,
-                resumedStateVersion = plan.updatedMatchState.stateVersion,
-                resumedTurnNumber = plan.updatedMatchState.turnNumber,
-                resumedLastUpdatedTimestamp = plan.updatedMatchState.lastUpdatedTimestamp
-            )
-            rebuildAndBroadcastHostRoomState()
-            _currentDestination.value = AppDestination.GAME_ROOM
-
-            // Proactively send resume invites to all other players in the saved pod whose friendCode is known!
-            for (guestSeat in plan.guestSeats) {
-                val code = guestSeat.friendCode?.let { FriendsRepository.normalizeFriendCode(it) }
-                    ?.takeIf { it.isNotEmpty() } ?: continue
-                multiplayerManager.inviteAndConnectFriend(
-                    friendCode = code,
-                    friendName = guestSeat.name,
-                    matchId = plan.updatedMatchState.matchId,
-                    preferredSeatPlayerId = guestSeat.playerId
+                _lobbyRoomState.value = LobbyRoomState(
+                    roomId = "room_${plan.updatedMatchState.matchId}",
+                    phase = RoomPhase.PRE_MATCH,
+                    startingLife = plan.hostSeat.life,
+                    startingHandSize = 7,
+                    startingPlayerRule = StartingPlayerRule.SEAT,
+                    designatedFirstPlayerId = plan.updatedMatchState.activePlayerId,
+                    hostSeatPlayerId = plan.hostSeat.playerId,
+                    resumedMatchId = plan.updatedMatchState.matchId,
+                    resumedStateVersion = plan.updatedMatchState.stateVersion,
+                    resumedTurnNumber = plan.updatedMatchState.turnNumber,
+                    resumedLastUpdatedTimestamp = plan.updatedMatchState.lastUpdatedTimestamp
                 )
+                rebuildAndBroadcastHostRoomState()
+                _currentDestination.value = AppDestination.GAME_ROOM
+
+                // Proactively send resume invites to all other players in the saved pod whose friendCode is known!
+                for (guestSeat in plan.guestSeats) {
+                    val code = guestSeat.friendCode?.let { FriendsRepository.normalizeFriendCode(it) }
+                        ?.takeIf { it.isNotEmpty() } ?: continue
+                    multiplayerManager.inviteAndConnectFriend(
+                        friendCode = code,
+                        friendName = guestSeat.name,
+                        matchId = plan.updatedMatchState.matchId,
+                        preferredSeatPlayerId = guestSeat.playerId
+                    )
+                }
+            } finally {
+                endLoading(token)
             }
         }
     }
@@ -3150,6 +3332,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         seatsWithRealDeck.clear()
         seenRoomMessageIds.clear()
         dismissIncomingRoomMessagePopup()
+        clearGuestSyncLoadingToken()
         hostHighRollResult = null
         _isLocalGuestReady.value = false
         _lobbyRoomState.value = null
@@ -3701,167 +3884,202 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (_activeMatchState.value != null) {
                 _currentDestination.value = AppDestination.TABLETOP
             } else {
+                clearGuestSyncLoadingToken()
+                val syncToken = beginLoading(
+                    kind = AppLoadingKind.MATCH,
+                    title = "Joining Match",
+                    subtitle = "Syncing board state from Host..."
+                )
+                guestSyncLoadingToken = syncToken
                 multiplayerManager.requestFullSyncFromHost()
+                viewModelScope.launch {
+                    delay(8_000L)
+                    if (guestSyncLoadingToken == syncToken) {
+                        clearGuestSyncLoadingToken()
+                    }
+                }
             }
             return
         }
-        viewModelScope.launch {
-            seatsWithRealDeck.clear()
-            hostLastAckedClientActionIds.clear()
-            val hostSeatId = localSeatPlayerId.value
-            if (_isResumingMultiplayerMatch.value && _activeMatchState.value != null) {
-                val baseResumed = _activeMatchState.value ?: return@launch
-                // Preserve exact original clockwise player order, stamp current hostPlayerId,
-                // and backfill any verified friendCodes onto PlayerState (upgrading legacy saves).
-                val seatById = hostSeats.value.associateBy { it.seatPlayerId }
-                val upgradedPlayers = baseResumed.players.map { player ->
-                    if (player.playerId == hostSeatId) {
-                        player.copy(
-                            name = _localPlayerDisplayName.value.trim().ifEmpty { player.name },
-                            friendCode = player.friendCode?.takeIf { it.isNotBlank() }
-                                ?: localFriendCode.value.takeIf { it.isNotEmpty() }
+        if (matchLaunchJob?.isActive == true) return
+        matchLaunchJob = viewModelScope.launch {
+            val isResuming = _isResumingMultiplayerMatch.value && _activeMatchState.value != null
+            val token = beginLoading(
+                kind = AppLoadingKind.MATCH,
+                title = if (isResuming) "Resuming Match" else "Launching Match",
+                subtitle = if (isResuming) {
+                    "Syncing saved board with pod..."
+                } else {
+                    "Building decks & shuffling libraries..."
+                }
+            )
+            try {
+                seatsWithRealDeck.clear()
+                hostLastAckedClientActionIds.clear()
+                val hostSeatId = localSeatPlayerId.value
+                if (_isResumingMultiplayerMatch.value && _activeMatchState.value != null) {
+                    val baseResumed = _activeMatchState.value ?: return@launch
+                    // Preserve exact original clockwise player order, stamp current hostPlayerId,
+                    // and backfill any verified friendCodes onto PlayerState (upgrading legacy saves).
+                    val seatById = hostSeats.value.associateBy { it.seatPlayerId }
+                    val upgradedPlayers = baseResumed.players.map { player ->
+                        if (player.playerId == hostSeatId) {
+                            player.copy(
+                                name = _localPlayerDisplayName.value.trim().ifEmpty { player.name },
+                                friendCode = player.friendCode?.takeIf { it.isNotBlank() }
+                                    ?: localFriendCode.value.takeIf { it.isNotEmpty() }
+                            )
+                        } else {
+                            val connectedMeta = guestRoomSeatMeta[player.playerId]
+                            val peerSeat = seatById[player.playerId]
+                            player.copy(
+                                name = connectedMeta?.displayName?.takeIf { it.isNotBlank() } ?: player.name,
+                                friendCode = player.friendCode?.takeIf { it.isNotBlank() }
+                                    ?: peerSeat?.friendCode?.takeIf { it.isNotBlank() }
+                                    ?: connectedMeta?.friendCode?.takeIf { it.isNotBlank() }
+                            )
+                        }
+                    }
+                    val pendingJoinsSnapshot = pendingGuestJoinActions.values.toList()
+                    val resumed = withContext(Dispatchers.Default) {
+                        var state = baseResumed.copy(
+                            players = upgradedPlayers,
+                            hostPlayerId = hostSeatId,
+                            isMultiplayerMatch = true
+                        )
+                        for (joinAction in pendingJoinsSnapshot) {
+                            state = GameReducer.reduce(state, joinAction.copy(replaceDeckIfFreshSeat = false))
+                        }
+                        state
+                    }
+                    pendingGuestJoinActions.clear()
+                    seatsWithRealDeck.addAll(resumed.players.filter { it.playerId != hostSeatId }.map { it.playerId })
+                    _lobbyRoomState.update { it?.copy(phase = RoomPhase.IN_MATCH) }
+                    _activeMatchState.value = resumed
+                    multiplayerManager.broadcastStateSnapshot(resumed)
+                    scheduleDebouncedSaveMatch(resumed, immediate = true)
+                    _currentDestination.value = AppDestination.TABLETOP
+                    return@launch
+                }
+
+                val room = _lobbyRoomState.value
+                val startingLife = room?.startingLife ?: _lobbyStartingLife.value
+                val startingHandSize = room?.startingHandSize ?: 7
+
+                val hostPlayer = PlayerState(
+                    playerId = hostSeatId,
+                    name = _localPlayerDisplayName.value.trim().ifEmpty { "Host" },
+                    life = startingLife,
+                    friendCode = localFriendCode.value.takeIf { it.isNotEmpty() },
+                    seatColorIndex = 0
+                )
+
+                // Only launch connected guest seats (don't spawn ghost Goldfish bots for unused empty slots!)
+                val allHostSeats = hostSeats.value
+                val connectedOnly = allHostSeats.filter { it.status == PeerSeatStatus.CONNECTED }
+                val seats = if (connectedOnly.isNotEmpty()) connectedOnly else allHostSeats
+
+                val guestPlayers = seats.mapIndexed { idx, seat ->
+                    val meta = guestRoomSeatMeta[seat.seatPlayerId]
+                    val pendingJoin = pendingGuestJoinActions[seat.seatPlayerId]
+                    PlayerState(
+                        playerId = seat.seatPlayerId,
+                        name = meta?.displayName
+                            ?: pendingJoin?.playerName
+                            ?: "Player ${idx + 2}",
+                        life = startingLife,
+                        friendCode = seat.friendCode ?: meta?.friendCode,
+                        seatColorIndex = (idx + 1) % 4
+                    )
+                }
+
+                val allPlayers = listOf(hostPlayer) + guestPlayers
+                val cardInstances = mutableListOf<CardInstance>()
+
+                val hostPool = buildLocalSessionCardPool(hostSeatId)
+                cardInstances.addAll(hostPool)
+
+                for (seat in seats) {
+                    val roomDeck = guestRoomDecks[seat.seatPlayerId]
+                    val pendingJoin = pendingGuestJoinActions[seat.seatPlayerId]
+                    val chosenGuestDeck = when {
+                        !roomDeck.isNullOrEmpty() -> roomDeck
+                        pendingJoin != null && pendingJoin.deckCards.isNotEmpty() -> pendingJoin.deckCards
+                        else -> null
+                    }
+                    if (chosenGuestDeck != null) {
+                        seatsWithRealDeck.add(seat.seatPlayerId)
+                        cardInstances.addAll(
+                            chosenGuestDeck.map {
+                                it.copy(
+                                    ownerId = seat.seatPlayerId,
+                                    controllerId = seat.seatPlayerId
+                                )
+                            }
                         )
                     } else {
-                        val connectedMeta = guestRoomSeatMeta[player.playerId]
-                        val peerSeat = seatById[player.playerId]
-                        player.copy(
-                            name = connectedMeta?.displayName?.takeIf { it.isNotBlank() } ?: player.name,
-                            friendCode = player.friendCode?.takeIf { it.isNotBlank() }
-                                ?: peerSeat?.friendCode?.takeIf { it.isNotBlank() }
-                                ?: connectedMeta?.friendCode?.takeIf { it.isNotBlank() }
-                        )
-                    }
-                }
-                var resumed = baseResumed.copy(
-                    players = upgradedPlayers,
-                    hostPlayerId = hostSeatId,
-                    isMultiplayerMatch = true
-                )
-                for ((_, joinAction) in pendingGuestJoinActions) {
-                    resumed = GameReducer.reduce(resumed, joinAction.copy(replaceDeckIfFreshSeat = false))
-                }
-                pendingGuestJoinActions.clear()
-                seatsWithRealDeck.addAll(resumed.players.filter { it.playerId != hostSeatId }.map { it.playerId })
-                _lobbyRoomState.update { it?.copy(phase = RoomPhase.IN_MATCH) }
-                _activeMatchState.value = resumed
-                multiplayerManager.broadcastStateSnapshot(resumed)
-                scheduleDebouncedSaveMatch(resumed, immediate = true)
-                _currentDestination.value = AppDestination.TABLETOP
-                return@launch
-            }
-
-            val room = _lobbyRoomState.value
-            val startingLife = room?.startingLife ?: _lobbyStartingLife.value
-            val startingHandSize = room?.startingHandSize ?: 7
-
-            val hostPlayer = PlayerState(
-                playerId = hostSeatId,
-                name = _localPlayerDisplayName.value.trim().ifEmpty { "Host" },
-                life = startingLife,
-                friendCode = localFriendCode.value.takeIf { it.isNotEmpty() },
-                seatColorIndex = 0
-            )
-
-            // Only launch connected guest seats (don't spawn ghost Goldfish bots for unused empty slots!)
-            val allHostSeats = hostSeats.value
-            val connectedOnly = allHostSeats.filter { it.status == PeerSeatStatus.CONNECTED }
-            val seats = if (connectedOnly.isNotEmpty()) connectedOnly else allHostSeats
-
-            val guestPlayers = seats.mapIndexed { idx, seat ->
-                val meta = guestRoomSeatMeta[seat.seatPlayerId]
-                val pendingJoin = pendingGuestJoinActions[seat.seatPlayerId]
-                PlayerState(
-                    playerId = seat.seatPlayerId,
-                    name = meta?.displayName
-                        ?: pendingJoin?.playerName
-                        ?: "Player ${idx + 2}",
-                    life = startingLife,
-                    friendCode = seat.friendCode ?: meta?.friendCode,
-                    seatColorIndex = (idx + 1) % 4
-                )
-            }
-
-            val allPlayers = listOf(hostPlayer) + guestPlayers
-            val cardInstances = mutableListOf<CardInstance>()
-
-            val hostPool = buildLocalSessionCardPool(hostSeatId)
-            cardInstances.addAll(hostPool)
-
-            for (seat in seats) {
-                val roomDeck = guestRoomDecks[seat.seatPlayerId]
-                val pendingJoin = pendingGuestJoinActions[seat.seatPlayerId]
-                val chosenGuestDeck = when {
-                    !roomDeck.isNullOrEmpty() -> roomDeck
-                    pendingJoin != null && pendingJoin.deckCards.isNotEmpty() -> pendingJoin.deckCards
-                    else -> null
-                }
-                if (chosenGuestDeck != null) {
-                    seatsWithRealDeck.add(seat.seatPlayerId)
-                    cardInstances.addAll(
-                        chosenGuestDeck.map {
+                        val oppCards = buildGoldfishOpponentCards().map {
                             it.copy(
+                                instanceId = UUID.randomUUID().toString(),
                                 ownerId = seat.seatPlayerId,
                                 controllerId = seat.seatPlayerId
                             )
                         }
-                    )
-                } else {
-                    val oppCards = buildGoldfishOpponentCards().map {
-                        it.copy(
-                            instanceId = UUID.randomUUID().toString(),
-                            ownerId = seat.seatPlayerId,
-                            controllerId = seat.seatPlayerId
-                        )
+                        cardInstances.addAll(oppCards)
                     }
-                    cardInstances.addAll(oppCards)
                 }
+
+                val resolvedStartingPlayerId = when (room?.startingPlayerRule ?: StartingPlayerRule.RANDOM) {
+                    StartingPlayerRule.HOST -> hostSeatId
+                    StartingPlayerRule.SEAT -> room?.designatedFirstPlayerId
+                        ?.takeIf { cid -> allPlayers.any { it.playerId == cid } }
+                        ?: hostSeatId
+                    StartingPlayerRule.LAST_LOSER -> room?.lastLoserSeatId
+                        ?.takeIf { cid -> allPlayers.any { it.playerId == cid } }
+                        ?: allPlayers.random().playerId
+                    StartingPlayerRule.RANDOM -> allPlayers.random().playerId
+                }
+
+                updateLoading(token, subtitle = "Shuffling libraries & dealing hands...")
+                val matchId = UUID.randomUUID().toString().take(8)
+                val startAction = GameAction.StartMatch(
+                    matchId = matchId,
+                    players = allPlayers,
+                    initialCards = cardInstances,
+                    startingHandSize = startingHandSize,
+                    randomSeed = System.currentTimeMillis(),
+                    isMultiplayerMatch = true,
+                    startingPlayerId = resolvedStartingPlayerId,
+                    allowUndo = room?.allowUndo ?: true,
+                    allowUndoDuringOtherTurns = room?.allowUndoDuringOtherTurns ?: true
+                )
+                val dummyInitial = MatchState(
+                    matchId = matchId,
+                    players = allPlayers,
+                    activePlayerId = resolvedStartingPlayerId,
+                    cards = emptyList(),
+                    isMultiplayerMatch = true,
+                    allowUndo = room?.allowUndo ?: true,
+                    allowUndoDuringOtherTurns = room?.allowUndoDuringOtherTurns ?: true
+                )
+
+                val startedState = withContext(Dispatchers.Default) {
+                    GameReducer.reduce(dummyInitial, startAction)
+                }
+                pendingGuestJoinActions.clear()
+                clearUndoHistory()
+                lastSyncedMatchIdForClock = startedState.matchId
+                _matchElapsedSeconds.value = 0L
+                multiplayerManager.updateLocalMatchElapsedSeconds(0L)
+                _lobbyRoomState.update { it?.copy(phase = RoomPhase.IN_MATCH) }
+                _activeMatchState.value = startedState
+                // Broadcast FIRST so Guests immediately receive the board without waiting on SQLite!
+                multiplayerManager.broadcastStateSnapshot(startedState)
+                scheduleDebouncedSaveMatch(startedState, immediate = true)
+                _currentDestination.value = AppDestination.TABLETOP
+            } finally {
+                endLoading(token)
             }
-
-            val resolvedStartingPlayerId = when (room?.startingPlayerRule ?: StartingPlayerRule.RANDOM) {
-                StartingPlayerRule.HOST -> hostSeatId
-                StartingPlayerRule.SEAT -> room?.designatedFirstPlayerId
-                    ?.takeIf { cid -> allPlayers.any { it.playerId == cid } }
-                    ?: hostSeatId
-                StartingPlayerRule.LAST_LOSER -> room?.lastLoserSeatId
-                    ?.takeIf { cid -> allPlayers.any { it.playerId == cid } }
-                    ?: allPlayers.random().playerId
-                StartingPlayerRule.RANDOM -> allPlayers.random().playerId
-            }
-
-            val matchId = UUID.randomUUID().toString().take(8)
-            val startAction = GameAction.StartMatch(
-                matchId = matchId,
-                players = allPlayers,
-                initialCards = cardInstances,
-                startingHandSize = startingHandSize,
-                randomSeed = System.currentTimeMillis(),
-                isMultiplayerMatch = true,
-                startingPlayerId = resolvedStartingPlayerId,
-                allowUndo = room?.allowUndo ?: true,
-                allowUndoDuringOtherTurns = room?.allowUndoDuringOtherTurns ?: true
-            )
-            val dummyInitial = MatchState(
-                matchId = matchId,
-                players = allPlayers,
-                activePlayerId = resolvedStartingPlayerId,
-                cards = emptyList(),
-                isMultiplayerMatch = true,
-                allowUndo = room?.allowUndo ?: true,
-                allowUndoDuringOtherTurns = room?.allowUndoDuringOtherTurns ?: true
-            )
-
-            val startedState = GameReducer.reduce(dummyInitial, startAction)
-            pendingGuestJoinActions.clear()
-            clearUndoHistory()
-            lastSyncedMatchIdForClock = startedState.matchId
-            _matchElapsedSeconds.value = 0L
-            multiplayerManager.updateLocalMatchElapsedSeconds(0L)
-            _lobbyRoomState.update { it?.copy(phase = RoomPhase.IN_MATCH) }
-            _activeMatchState.value = startedState
-            // Broadcast FIRST so Guests immediately receive the board without waiting on SQLite!
-            multiplayerManager.broadcastStateSnapshot(startedState)
-            scheduleDebouncedSaveMatch(startedState, immediate = true)
-            _currentDestination.value = AppDestination.TABLETOP
         }
     }
 
@@ -3971,123 +4189,139 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun startNewGoldfishMatch(startingLife: Int = 40, playerCount: Int = 2) {
+        if (matchLaunchJob?.isActive == true) return
         multiplayerManager.disconnectAllAndResetToSolo()
         _soloChatMessages.value = emptyList()
-        viewModelScope.launch {
-            val clampedCount = playerCount.coerceIn(2, WebRtcMultiplayerManager.MAX_PLAYERS)
-            val parsed = deckParser.parse(_deckInput.value)
-            _deckParseResult.value = parsed
+        val clampedCount = playerCount.coerceIn(2, WebRtcMultiplayerManager.MAX_PLAYERS)
+        matchLaunchJob = viewModelScope.launch {
+            val token = beginLoading(
+                kind = AppLoadingKind.MATCH,
+                title = "Starting Solo Match",
+                subtitle = "Building $clampedCount-player pod decks..."
+            )
+            try {
+                val parsed = deckParser.parse(_deckInput.value)
+                _deckParseResult.value = parsed
 
-            val candidateSavedDecks = _savedDecks.value.filter { it.rawContent.isNotBlank() }
-            val assignedOpponentDeck = _savedDecks.value.firstOrNull {
-                it.deckId == _selectedOpponentDeckId.value
-            }
-            val unassignedRandomPool = if (assignedOpponentDeck != null && candidateSavedDecks.size > 1) {
-                (candidateSavedDecks.filter { it.deckId != assignedOpponentDeck.deckId }.shuffled() +
-                    listOf(assignedOpponentDeck)).toMutableList()
-            } else {
-                candidateSavedDecks.shuffled().toMutableList()
-            }
-            val opponentSeatDecks: List<SavedDeck?> = (1 until clampedCount).mapIndexed { oppIdx, _ ->
-                if (oppIdx == 0 && assignedOpponentDeck != null) {
-                    assignedOpponentDeck
-                } else if (unassignedRandomPool.isNotEmpty()) {
-                    unassignedRandomPool.removeAt(0)
-                } else if (candidateSavedDecks.isNotEmpty()) {
-                    candidateSavedDecks.random()
+                val candidateSavedDecks = _savedDecks.value.filter { it.rawContent.isNotBlank() }
+                val assignedOpponentDeck = _savedDecks.value.firstOrNull {
+                    it.deckId == _selectedOpponentDeckId.value
+                }
+                val unassignedRandomPool = if (assignedOpponentDeck != null && candidateSavedDecks.size > 1) {
+                    (candidateSavedDecks.filter { it.deckId != assignedOpponentDeck.deckId }.shuffled() +
+                        listOf(assignedOpponentDeck)).toMutableList()
                 } else {
-                    null
+                    candidateSavedDecks.shuffled().toMutableList()
                 }
-            }
-
-            val localPlayer = PlayerState(
-                playerId = LOCAL_PLAYER_ID,
-                name = "You",
-                life = startingLife,
-                seatColorIndex = 0
-            )
-            val opponentPlayers = (1 until clampedCount).mapIndexed { oppIdx, seatIndex ->
-                val seatId = if (seatIndex == 1) OPPONENT_PLAYER_ID else "player_${seatIndex + 1}"
-                val deckShortName = opponentSeatDecks[oppIdx]?.name?.trim()?.take(20)
-                val seatName = when {
-                    !deckShortName.isNullOrBlank() && clampedCount == 2 -> deckShortName
-                    !deckShortName.isNullOrBlank() -> "P${seatIndex + 1} · $deckShortName"
-                    clampedCount == 2 -> "Goldfish Opponent"
-                    else -> "Goldfish P${seatIndex + 1}"
-                }
-                PlayerState(
-                    playerId = seatId,
-                    name = seatName,
-                    life = startingLife,
-                    seatColorIndex = seatIndex % 4
-                )
-            }
-            val allPlayers = listOf(localPlayer) + opponentPlayers
-
-            val chosenCommanderName = _selectedCommanderName.value?.trim()
-            val cardInstances = mutableListOf<CardInstance>()
-            cardInstances.addAll(
-                buildPlayerCardPoolFromParseResult(
-                    parsed = parsed,
-                    ownerId = LOCAL_PLAYER_ID,
-                    chosenCommanderName = chosenCommanderName
-                )
-            )
-
-            // Build each opponent's board & library from its assigned or randomly selected saved deck
-            // (may include the player's own deck; mirrors active deck if no saved decks exist yet)
-            val parsedOpponentCache = mutableMapOf<String, DeckParseResult>()
-            opponentPlayers.forEachIndexed { oppIdx, opp ->
-                val seatDeck = opponentSeatDecks[oppIdx]
-                val oppCards = if (seatDeck != null) {
-                    val oppParsed = parsedOpponentCache.getOrPut(seatDeck.deckId) {
-                        deckParser.parse(seatDeck.rawContent)
+                val opponentSeatDecks: List<SavedDeck?> = (1 until clampedCount).mapIndexed { oppIdx, _ ->
+                    if (oppIdx == 0 && assignedOpponentDeck != null) {
+                        assignedOpponentDeck
+                    } else if (unassignedRandomPool.isNotEmpty()) {
+                        unassignedRandomPool.removeAt(0)
+                    } else if (candidateSavedDecks.isNotEmpty()) {
+                        candidateSavedDecks.random()
+                    } else {
+                        null
                     }
-                    buildPlayerCardPoolFromParseResult(
-                        parsed = oppParsed,
-                        ownerId = opp.playerId,
-                        chosenCommanderName = seatDeck.commanderName
+                }
+
+                val localPlayer = PlayerState(
+                    playerId = LOCAL_PLAYER_ID,
+                    name = "You",
+                    life = startingLife,
+                    seatColorIndex = 0
+                )
+                val opponentPlayers = (1 until clampedCount).mapIndexed { oppIdx, seatIndex ->
+                    val seatId = if (seatIndex == 1) OPPONENT_PLAYER_ID else "player_${seatIndex + 1}"
+                    val deckShortName = opponentSeatDecks[oppIdx]?.name?.trim()?.take(20)
+                    val seatName = when {
+                        !deckShortName.isNullOrBlank() && clampedCount == 2 -> deckShortName
+                        !deckShortName.isNullOrBlank() -> "P${seatIndex + 1} · $deckShortName"
+                        clampedCount == 2 -> "Goldfish Opponent"
+                        else -> "Goldfish P${seatIndex + 1}"
+                    }
+                    PlayerState(
+                        playerId = seatId,
+                        name = seatName,
+                        life = startingLife,
+                        seatColorIndex = seatIndex % 4
                     )
-                } else if (parsed.resolvedCards.isNotEmpty() || parsed.unrecognizedCards.isNotEmpty()) {
+                }
+                val allPlayers = listOf(localPlayer) + opponentPlayers
+
+                val chosenCommanderName = _selectedCommanderName.value?.trim()
+                val cardInstances = mutableListOf<CardInstance>()
+                cardInstances.addAll(
                     buildPlayerCardPoolFromParseResult(
                         parsed = parsed,
-                        ownerId = opp.playerId,
+                        ownerId = LOCAL_PLAYER_ID,
                         chosenCommanderName = chosenCommanderName
                     )
-                } else {
-                    buildGoldfishOpponentCards(ownerId = opp.playerId)
+                )
+
+                // Build each opponent's board & library from its assigned or randomly selected saved deck
+                // (may include the player's own deck; mirrors active deck if no saved decks exist yet)
+                val parsedOpponentCache = mutableMapOf<String, DeckParseResult>()
+                opponentPlayers.forEachIndexed { oppIdx, opp ->
+                    val seatDeck = opponentSeatDecks[oppIdx]
+                    if (seatDeck != null) {
+                        updateLoading(token, subtitle = "Loading ${seatDeck.name}...")
+                    }
+                    val oppCards = if (seatDeck != null) {
+                        val oppParsed = parsedOpponentCache.getOrPut(seatDeck.deckId) {
+                            deckParser.parse(seatDeck.rawContent)
+                        }
+                        buildPlayerCardPoolFromParseResult(
+                            parsed = oppParsed,
+                            ownerId = opp.playerId,
+                            chosenCommanderName = seatDeck.commanderName
+                        )
+                    } else if (parsed.resolvedCards.isNotEmpty() || parsed.unrecognizedCards.isNotEmpty()) {
+                        buildPlayerCardPoolFromParseResult(
+                            parsed = parsed,
+                            ownerId = opp.playerId,
+                            chosenCommanderName = chosenCommanderName
+                        )
+                    } else {
+                        buildGoldfishOpponentCards(ownerId = opp.playerId)
+                    }
+                    cardInstances.addAll(oppCards)
                 }
-                cardInstances.addAll(oppCards)
+
+                updateLoading(token, subtitle = "Shuffling libraries & dealing hands...")
+                val matchId = GOLDFISH_MATCH_ID
+                persistenceRepository.listSavedMatches()
+                    .filter { !it.isMultiplayerMatch && it.matchId != matchId }
+                    .forEach { persistenceRepository.deleteMatch(it.matchId) }
+
+                val startAction = GameAction.StartMatch(
+                    matchId = matchId,
+                    players = allPlayers,
+                    initialCards = cardInstances,
+                    startingHandSize = 7,
+                    randomSeed = System.currentTimeMillis()
+                )
+
+                val dummyInitial = MatchState(
+                    matchId = matchId,
+                    players = allPlayers,
+                    activePlayerId = LOCAL_PLAYER_ID,
+                    cards = emptyList()
+                )
+                val startedState = withContext(Dispatchers.Default) {
+                    GameReducer.reduce(dummyInitial, startAction)
+                }
+                clearUndoHistory()
+                lastSyncedMatchIdForClock = startedState.matchId
+                _matchElapsedSeconds.value = 0L
+                multiplayerManager.updateLocalMatchElapsedSeconds(0L)
+                _activeMatchState.value = startedState
+                persistenceRepository.saveMatch(startedState)
+                refreshSavedMatches()
+                _currentDestination.value = AppDestination.TABLETOP
+            } finally {
+                endLoading(token)
             }
-
-            val matchId = GOLDFISH_MATCH_ID
-            persistenceRepository.listSavedMatches()
-                .filter { !it.isMultiplayerMatch && it.matchId != matchId }
-                .forEach { persistenceRepository.deleteMatch(it.matchId) }
-
-            val startAction = GameAction.StartMatch(
-                matchId = matchId,
-                players = allPlayers,
-                initialCards = cardInstances,
-                startingHandSize = 7,
-                randomSeed = System.currentTimeMillis()
-            )
-
-            val dummyInitial = MatchState(
-                matchId = matchId,
-                players = allPlayers,
-                activePlayerId = LOCAL_PLAYER_ID,
-                cards = emptyList()
-            )
-            val startedState = GameReducer.reduce(dummyInitial, startAction)
-            clearUndoHistory()
-            lastSyncedMatchIdForClock = startedState.matchId
-            _matchElapsedSeconds.value = 0L
-            multiplayerManager.updateLocalMatchElapsedSeconds(0L)
-            _activeMatchState.value = startedState
-            persistenceRepository.saveMatch(startedState)
-            refreshSavedMatches()
-            _currentDestination.value = AppDestination.TABLETOP
         }
     }
 
@@ -4361,72 +4595,87 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun restartCurrentMatch(startingLifeOverride: Int? = null) {
+        if (matchLaunchJob?.isActive == true) return
         val current = _activeMatchState.value ?: return
         if (multiplayerRole.value == MultiplayerRole.GUEST) return
         if (!isEveryMatchPlayerPresent(current)) return
 
-        val hasCommanders = current.cards.any { it.zone == GameZone.COMMAND } ||
-            current.players.any { it.commanderCastCount > 0 }
-        val defaultLife = startingLifeOverride ?: if (hasCommanders) 40 else 20
-
-        val freshPlayers = current.players.map { player ->
-            PlayerState(
-                playerId = player.playerId,
-                name = player.name,
-                life = defaultLife,
-                friendCode = player.friendCode,
-                seatColorIndex = player.seatColorIndex
+        matchLaunchJob = viewModelScope.launch {
+            val token = beginLoading(
+                kind = AppLoadingKind.MATCH,
+                title = "Restarting Match",
+                subtitle = "Reshuffling libraries & dealing hands..."
             )
-        }
+            try {
+                val localChosenCmdTargets = parseCommanderNamesList(_selectedCommanderName.value)
+                val localSeatId = localSeatPlayerId.value
+                val (freshPlayers, rebuiltCards) = withContext(Dispatchers.Default) {
+                    val hasCommanders = current.cards.any { it.zone == GameZone.COMMAND } ||
+                        current.players.any { it.commanderCastCount > 0 }
+                    val defaultLife = startingLifeOverride ?: if (hasCommanders) 40 else 20
 
-        val localChosenCmdTargets = parseCommanderNamesList(_selectedCommanderName.value)
-        val localSeatId = localSeatPlayerId.value
-        val rebuiltCards = mutableListOf<CardInstance>()
-        for (player in current.players) {
-            val ownedNonTokens = current.cards.filter { it.ownerId == player.playerId && !it.isToken }
-            val hasTaggedCommanders = ownedNonTokens.any { it.isCommander || it.zone == GameZone.COMMAND }
-            var placedFallbackCmd = hasTaggedCommanders
-            val placedLocalCmds = mutableSetOf<String>()
-            for (card in ownedNonTokens) {
-                val lowerName = card.name.trim().lowercase()
-                val isCmd = when {
-                    card.isCommander || card.zone == GameZone.COMMAND -> true
-                    !hasTaggedCommanders && player.playerId == localSeatId &&
-                        lowerName in localChosenCmdTargets && lowerName !in placedLocalCmds -> {
-                        placedLocalCmds.add(lowerName)
-                        placedFallbackCmd = true
-                        true
+                    val players = current.players.map { player ->
+                        PlayerState(
+                            playerId = player.playerId,
+                            name = player.name,
+                            life = defaultLife,
+                            friendCode = player.friendCode,
+                            seatColorIndex = player.seatColorIndex
+                        )
                     }
-                    !placedFallbackCmd && hasCommanders &&
-                        card.typeLine.contains("Legendary", ignoreCase = true) &&
-                        (card.typeLine.contains("Creature", ignoreCase = true) ||
-                            card.typeLine.contains("Planeswalker", ignoreCase = true)) -> {
-                        placedFallbackCmd = true
-                        true
+
+                    val cards = mutableListOf<CardInstance>()
+                    for (player in current.players) {
+                        val ownedNonTokens = current.cards.filter { it.ownerId == player.playerId && !it.isToken }
+                        val hasTaggedCommanders = ownedNonTokens.any { it.isCommander || it.zone == GameZone.COMMAND }
+                        var placedFallbackCmd = hasTaggedCommanders
+                        val placedLocalCmds = mutableSetOf<String>()
+                        for (card in ownedNonTokens) {
+                            val lowerName = card.name.trim().lowercase()
+                            val isCmd = when {
+                                card.isCommander || card.zone == GameZone.COMMAND -> true
+                                !hasTaggedCommanders && player.playerId == localSeatId &&
+                                    lowerName in localChosenCmdTargets && lowerName !in placedLocalCmds -> {
+                                    placedLocalCmds.add(lowerName)
+                                    placedFallbackCmd = true
+                                    true
+                                }
+                                !placedFallbackCmd && hasCommanders &&
+                                    card.typeLine.contains("Legendary", ignoreCase = true) &&
+                                    (card.typeLine.contains("Creature", ignoreCase = true) ||
+                                        card.typeLine.contains("Planeswalker", ignoreCase = true)) -> {
+                                    placedFallbackCmd = true
+                                    true
+                                }
+                                else -> false
+                            }
+                            val targetZone = when {
+                                isCmd -> GameZone.COMMAND
+                                card.zone == GameZone.SIDEBOARD -> GameZone.SIDEBOARD
+                                else -> GameZone.LIBRARY
+                            }
+                            cards.add(card.copy(zone = targetZone, isCommander = isCmd))
+                        }
                     }
-                    else -> false
+                    players to cards
                 }
-                val targetZone = when {
-                    isCmd -> GameZone.COMMAND
-                    card.zone == GameZone.SIDEBOARD -> GameZone.SIDEBOARD
-                    else -> GameZone.LIBRARY
-                }
-                rebuiltCards.add(card.copy(zone = targetZone, isCommander = isCmd))
+
+                dispatchAction(
+                    GameAction.StartMatch(
+                        matchId = current.matchId,
+                        players = freshPlayers,
+                        initialCards = rebuiltCards,
+                        startingHandSize = 7,
+                        randomSeed = System.currentTimeMillis(),
+                        isMultiplayerMatch = current.isMultiplayerMatch || multiplayerRole.value != MultiplayerRole.SOLO,
+                        allowUndo = current.allowUndo,
+                        allowUndoDuringOtherTurns = current.allowUndoDuringOtherTurns
+                    )
+                )
+            } finally {
+                endLoading(token)
             }
         }
-
-        dispatchAction(
-            GameAction.StartMatch(
-                matchId = current.matchId,
-                players = freshPlayers,
-                initialCards = rebuiltCards,
-                startingHandSize = 7,
-                randomSeed = System.currentTimeMillis(),
-                isMultiplayerMatch = current.isMultiplayerMatch || multiplayerRole.value != MultiplayerRole.SOLO,
-                allowUndo = current.allowUndo,
-                allowUndoDuringOtherTurns = current.allowUndoDuringOtherTurns
-            )
-        )
     }
 
     suspend fun searchTokens(query: String): List<OracleCard> = withContext(Dispatchers.IO) {
@@ -4573,18 +4822,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun resumeMatch(matchId: String) {
-        viewModelScope.launch {
-            val loaded = persistenceRepository.loadMatch(matchId) ?: return@launch
-            if (loaded.isMultiplayerMatch) {
-                openSavedMatchInHostLobby(matchId)
-                return@launch
+        if (matchLaunchJob?.isActive == true) return
+        matchLaunchJob = viewModelScope.launch {
+            val token = beginLoading(
+                kind = AppLoadingKind.MATCH,
+                title = "Resuming Match",
+                subtitle = "Restoring saved battlefield..."
+            )
+            try {
+                val loaded = persistenceRepository.loadMatch(matchId) ?: return@launch
+                if (loaded.isMultiplayerMatch) {
+                    openSavedMatchInHostLobby(matchId)
+                    return@launch
+                }
+                clearUndoHistory()
+                lastSyncedMatchIdForClock = loaded.matchId
+                _matchElapsedSeconds.value = loaded.elapsedMatchSeconds
+                multiplayerManager.updateLocalMatchElapsedSeconds(loaded.elapsedMatchSeconds)
+                _activeMatchState.value = loaded
+                _currentDestination.value = AppDestination.TABLETOP
+            } finally {
+                endLoading(token)
             }
-            clearUndoHistory()
-            lastSyncedMatchIdForClock = loaded.matchId
-            _matchElapsedSeconds.value = loaded.elapsedMatchSeconds
-            multiplayerManager.updateLocalMatchElapsedSeconds(loaded.elapsedMatchSeconds)
-            _activeMatchState.value = loaded
-            _currentDestination.value = AppDestination.TABLETOP
         }
     }
 

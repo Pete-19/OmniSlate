@@ -33,6 +33,7 @@ import com.omnislate.app.data.network.MultiplayerRole
 import com.omnislate.app.ui.AppDestination
 import com.omnislate.app.ui.ArenaBottomNavigationBar
 import com.omnislate.app.ui.ArenaGlobalTouchFeedbackWrapper
+import com.omnislate.app.ui.ArenaLoadingOverlay
 import com.omnislate.app.ui.GameRoomScreen
 import com.omnislate.app.ui.HomeScreen
 import com.omnislate.app.ui.MainViewModel
@@ -40,6 +41,7 @@ import com.omnislate.app.ui.MultiplayerLobbyScreen
 import com.omnislate.app.ui.RoomMessageTopPopupBanner
 import com.omnislate.app.ui.Slice1Screen
 import com.omnislate.app.ui.TabletopScreen
+import com.omnislate.app.ui.TapRippleStyle
 import com.omnislate.app.ui.resolveEffectiveThemeState
 import com.omnislate.app.ui.theme.OmniSlateTheme
 import okhttp3.OkHttpClient
@@ -67,10 +69,12 @@ class MainActivity : ComponentActivity() {
             val savedDecks by mainViewModel.savedDecks.collectAsStateWithLifecycle()
             val deckNameInput by mainViewModel.deckNameInput.collectAsStateWithLifecycle()
 
-            val effectiveTheme = remember(appSettings, savedDecks, deckNameInput) {
-                val activeDeck = savedDecks.firstOrNull {
+            val activeDeck = remember(savedDecks, deckNameInput) {
+                savedDecks.firstOrNull {
                     deckNameInput.isNotBlank() && deckNameInput.equals(it.name, ignoreCase = true)
                 }
+            }
+            val effectiveTheme = remember(appSettings, activeDeck) {
                 resolveEffectiveThemeState(appSettings = appSettings, activeDeck = activeDeck)
             }
             val activeMenuTheme = effectiveTheme.menuThemeId
@@ -100,6 +104,7 @@ class MainActivity : ComponentActivity() {
                 val incomingRoomMessagePopup by mainViewModel.incomingRoomMessagePopup.collectAsStateWithLifecycle()
                 val matchChatMessages by mainViewModel.matchChatMessages.collectAsStateWithLifecycle()
                 val matchElapsedSeconds by mainViewModel.matchElapsedSeconds.collectAsStateWithLifecycle()
+                val activeLoadingState by mainViewModel.activeLoadingState.collectAsStateWithLifecycle()
 
                 val onlineFriendCount = remember(savedFriends, onlineFriends) {
                     savedFriends.count { onlineFriends[it.friendCode.uppercase()]?.isOnline == true }
@@ -108,7 +113,10 @@ class MainActivity : ComponentActivity() {
                 ArenaGlobalTouchFeedbackWrapper(
                     modifier = Modifier.fillMaxSize(),
                     enableHapticFeedback = appSettings.hapticFeedbackEnabled,
-                    enableVisualTapFlash = appSettings.tapFlashEnabled
+                    hapticStrength = appSettings.hapticStrength,
+                    enableVisualTapFlash = appSettings.tapFlashEnabled,
+                    tapRippleIntensity = appSettings.tapRippleIntensity,
+                    tapRippleStyle = TapRippleStyle.fromStoredName(appSettings.tapRippleStyle)
                 ) {
                     if (destination == AppDestination.TABLETOP && activeMatch != null) {
                         val matchState = activeMatch!!
@@ -129,6 +137,9 @@ class MainActivity : ComponentActivity() {
                             cardSleeveId = activeCardSleeve,
                             savedCustomThemes = appSettings.savedCustomThemes,
                             activeDeckThemeNotice = activeDeckThemeNotice,
+                            activeDeckCoverCardName = activeDeck?.coverCardName,
+                            activeDeckCoverImageUri = activeDeck?.coverCardImageUri,
+                            activeDeckFallbackCoverUri = activeDeck?.effectiveCoverImageUri,
                             customPlaymatPath = appSettings.customPlaymatPath,
                             playmatDimAlpha = appSettings.playmatDimAlpha,
                             onSelectMenuTheme = { theme ->
@@ -223,6 +234,13 @@ class MainActivity : ComponentActivity() {
                             .zIndex(50f)
                             .statusBarsPadding()
                             .padding(top = 8.dp, start = 14.dp, end = 14.dp)
+                    )
+
+                    ArenaLoadingOverlay(
+                        loadingState = activeLoadingState,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .zIndex(60f)
                     )
                 }
             }

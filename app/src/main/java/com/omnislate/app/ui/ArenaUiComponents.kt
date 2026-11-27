@@ -78,17 +78,31 @@ import android.view.HapticFeedbackConstants
 import android.view.View
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
@@ -100,10 +114,12 @@ import androidx.compose.ui.unit.sp
 import com.omnislate.app.data.network.IncomingMatchInvite
 import com.omnislate.app.data.network.RoomChatMessage
 import com.omnislate.app.game.model.formatMatchTimer
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.hypot
+import kotlin.math.roundToInt
 import kotlin.math.sin
 
 object ArenaIcons {
@@ -1510,25 +1526,106 @@ fun ArenaSectionHeader(
     }
 }
 
-fun performArenaClickHaptic(view: View) {
-    runCatching {
-        view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-    }
-    runCatching {
-        val context = view.context ?: return
-        val vibrator: Vibrator? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            val vm = context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager
-            vm?.defaultVibrator
-        } else {
-            @Suppress("DEPRECATION")
-            context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+enum class TapRippleStyle(val displayName: String) {
+    GLOW_RING("Glow Ring"),
+    DOUBLE_WAVE("Double Wave"),
+    SPARK_BURST("Spark Burst"),
+    RUNIC_DIAMOND("Arcane Diamond"),
+    HEX_PULSE("Hex Pulse"),
+    SOFT_BLOOM("Soft Bloom");
+
+    companion object {
+        fun fromStoredName(raw: String?): TapRippleStyle {
+            if (raw.isNullOrBlank()) return GLOW_RING
+            return entries.firstOrNull { it.name.equals(raw.trim(), ignoreCase = true) } ?: GLOW_RING
         }
+    }
+}
+
+object ArenaHapticConfig {
+    @Volatile
+    var enabled: Boolean = true
+
+    @Volatile
+    var strength: Float = 0.65f
+}
+
+private fun resolveSystemVibrator(context: Context?): Vibrator? {
+    if (context == null) return null
+    return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        val vm = context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager
+        vm?.defaultVibrator
+    } else {
+        @Suppress("DEPRECATION")
+        context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+    }
+}
+
+fun performArenaClickHaptic(view: View, strengthOverride: Float? = null) {
+    if (strengthOverride == null && !ArenaHapticConfig.enabled) return
+    val clampedStrength = (strengthOverride ?: ArenaHapticConfig.strength).coerceIn(0.15f, 1.0f)
+
+    var vibratedDirectly = false
+    runCatching {
+        val vibrator = resolveSystemVibrator(view.context)
         if (vibrator?.hasVibrator() == true) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                vibrator.vibrate(VibrationEffect.createPredefined(VibrationEffect.EFFECT_CLICK))
+            if (vibrator.hasAmplitudeControl()) {
+                val durationMs = (8L + (14f * clampedStrength).roundToInt().toLong()).coerceIn(8L, 24L)
+                val amplitude = (28 + (227f * clampedStrength).roundToInt()).coerceIn(28, 255)
+                vibrator.vibrate(VibrationEffect.createOneShot(durationMs, amplitude))
+                vibratedDirectly = true
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val effectId = when {
+                    clampedStrength < 0.40f -> VibrationEffect.EFFECT_TICK
+                    clampedStrength < 0.78f -> VibrationEffect.EFFECT_CLICK
+                    else -> VibrationEffect.EFFECT_HEAVY_CLICK
+                }
+                vibrator.vibrate(VibrationEffect.createPredefined(effectId))
+                vibratedDirectly = true
             } else {
-                vibrator.vibrate(VibrationEffect.createOneShot(14L, 110))
+                val durationMs = (8L + (18f * clampedStrength).roundToInt().toLong()).coerceIn(8L, 26L)
+                vibrator.vibrate(VibrationEffect.createOneShot(durationMs, VibrationEffect.DEFAULT_AMPLITUDE))
+                vibratedDirectly = true
             }
+        }
+    }
+    if (!vibratedDirectly) {
+        runCatching {
+            view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+        }
+    }
+}
+
+/**
+ * Crisp subtle double-pulse haptic nudge used for incoming in-game chat popups.
+ */
+fun performArenaNotificationHaptic(view: View) {
+    if (!ArenaHapticConfig.enabled) return
+    val clampedStrength = ArenaHapticConfig.strength.coerceIn(0.15f, 1.0f)
+    var vibratedDirectly = false
+    runCatching {
+        val vibrator = resolveSystemVibrator(view.context)
+        if (vibrator?.hasVibrator() == true) {
+            val pulse1 = (12L + (10f * clampedStrength).roundToInt().toLong()).coerceIn(12L, 22L)
+            val pulse2 = (16L + (12f * clampedStrength).roundToInt().toLong()).coerceIn(16L, 28L)
+            val timings = longArrayOf(0L, pulse1, 52L, pulse2)
+            if (vibrator.hasAmplitudeControl()) {
+                val amp1 = (45 + (165f * clampedStrength).roundToInt()).coerceIn(45, 210)
+                val amp2 = (60 + (195f * clampedStrength).roundToInt()).coerceIn(60, 255)
+                vibrator.vibrate(VibrationEffect.createWaveform(timings, intArrayOf(0, amp1, 0, amp2), -1))
+                vibratedDirectly = true
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                vibrator.vibrate(VibrationEffect.createPredefined(VibrationEffect.EFFECT_DOUBLE_CLICK))
+                vibratedDirectly = true
+            } else {
+                vibrator.vibrate(VibrationEffect.createWaveform(timings, -1))
+                vibratedDirectly = true
+            }
+        }
+    }
+    if (!vibratedDirectly) {
+        runCatching {
+            view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
         }
     }
 }
@@ -1787,6 +1884,13 @@ fun RoomMessageTopPopupBanner(
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val view = LocalView.current
+    LaunchedEffect(message?.id) {
+        if (message != null) {
+            performArenaNotificationHaptic(view)
+        }
+    }
+
     AnimatedVisibility(
         visible = message != null,
         enter = slideInVertically(initialOffsetY = { -it - 40 }) + fadeIn(),
@@ -2778,25 +2882,192 @@ fun ArenaInlinePagerControl(
 
 private class TapFlashBurst(
     val position: Offset,
+    val style: TapRippleStyle,
     val progress: Animatable<Float, *> = Animatable(0f)
 )
 
+private fun DrawScope.drawTapRippleBurst(
+    position: Offset,
+    progress: Float,
+    style: TapRippleStyle,
+    intensity: Float,
+    primaryColor: Color,
+    secondaryColor: Color
+) {
+    val clampedIntensity = intensity.coerceIn(0.20f, 1.50f)
+    val fade = (1f - progress).coerceIn(0f, 1f)
+    fun scaledAlpha(base: Float): Float = (base * fade * clampedIntensity).coerceIn(0f, 1f)
+    val scaleBoost = 0.86f + (0.20f * clampedIntensity)
+
+    when (style) {
+        TapRippleStyle.GLOW_RING -> {
+            val maxRadius = 26.dp.toPx() * scaleBoost
+            val currentRadius = 7.dp.toPx() + (maxRadius - 7.dp.toPx()) * progress
+            drawCircle(
+                color = secondaryColor.copy(alpha = scaledAlpha(0.30f)),
+                radius = currentRadius,
+                center = position
+            )
+            drawCircle(
+                color = Color.White.copy(alpha = scaledAlpha(0.75f)),
+                radius = currentRadius,
+                center = position,
+                style = Stroke(width = (1.8.dp.toPx() * (0.8f + 0.25f * clampedIntensity)))
+            )
+        }
+
+        TapRippleStyle.DOUBLE_WAVE -> {
+            val outerMax = 30.dp.toPx() * scaleBoost
+            val outerR = 6.dp.toPx() + (outerMax - 6.dp.toPx()) * progress
+            val innerProgress = ((progress - 0.16f) / 0.84f).coerceIn(0f, 1f)
+            val innerR = 4.dp.toPx() + (outerMax * 0.68f - 4.dp.toPx()) * innerProgress
+            drawCircle(
+                color = primaryColor.copy(alpha = scaledAlpha(0.70f)),
+                radius = outerR,
+                center = position,
+                style = Stroke(width = 1.9.dp.toPx())
+            )
+            if (innerProgress > 0f) {
+                val innerFade = (1f - innerProgress).coerceIn(0f, 1f)
+                drawCircle(
+                    color = secondaryColor.copy(alpha = (0.78f * innerFade * clampedIntensity).coerceIn(0f, 1f)),
+                    radius = innerR,
+                    center = position,
+                    style = Stroke(width = 1.5.dp.toPx())
+                )
+            }
+        }
+
+        TapRippleStyle.SPARK_BURST -> {
+            val innerR = (4.dp.toPx() + 14.dp.toPx() * progress) * scaleBoost
+            val outerR = (10.dp.toPx() + 22.dp.toPx() * progress) * scaleBoost
+            drawCircle(
+                color = primaryColor.copy(alpha = scaledAlpha(0.42f)),
+                radius = (9.dp.toPx() * (1f - progress * 0.55f)).coerceAtLeast(1f),
+                center = position
+            )
+            val sparkCount = 8
+            for (i in 0 until sparkCount) {
+                val angle = (i * (2.0 * PI / sparkCount)) + (progress * 0.22)
+                val cosA = cos(angle).toFloat()
+                val sinA = sin(angle).toFloat()
+                val start = Offset(position.x + cosA * innerR, position.y + sinA * innerR)
+                val end = Offset(position.x + cosA * outerR, position.y + sinA * outerR)
+                drawLine(
+                    color = if (i % 2 == 0) {
+                        primaryColor.copy(alpha = scaledAlpha(0.90f))
+                    } else {
+                        Color.White.copy(alpha = scaledAlpha(0.80f))
+                    },
+                    start = start,
+                    end = end,
+                    strokeWidth = (2.1.dp.toPx() * (1f - progress * 0.45f)).coerceAtLeast(1f),
+                    cap = StrokeCap.Round
+                )
+            }
+        }
+
+        TapRippleStyle.RUNIC_DIAMOND -> {
+            val maxR = 26.dp.toPx() * scaleBoost
+            val r = 6.dp.toPx() + (maxR - 6.dp.toPx()) * progress
+            val rot = progress * 0.55f
+            val diamond = Path()
+            for (k in 0 until 4) {
+                val a = k * (PI / 2.0) + rot
+                val px = position.x + (cos(a) * r).toFloat()
+                val py = position.y + (sin(a) * r).toFloat()
+                if (k == 0) diamond.moveTo(px, py) else diamond.lineTo(px, py)
+            }
+            diamond.close()
+            drawPath(
+                path = diamond,
+                color = primaryColor.copy(alpha = scaledAlpha(0.24f))
+            )
+            drawPath(
+                path = diamond,
+                color = primaryColor.copy(alpha = scaledAlpha(0.85f)),
+                style = Stroke(width = 1.8.dp.toPx(), join = StrokeJoin.Miter)
+            )
+            drawCircle(
+                color = Color.White.copy(alpha = scaledAlpha(0.65f)),
+                radius = r * 0.48f,
+                center = position,
+                style = Stroke(width = 1.2.dp.toPx())
+            )
+        }
+
+        TapRippleStyle.HEX_PULSE -> {
+            val maxR = 27.dp.toPx() * scaleBoost
+            val r = 7.dp.toPx() + (maxR - 7.dp.toPx()) * progress
+            val hex = Path()
+            for (k in 0 until 6) {
+                val a = k * (PI / 3.0) + (PI / 6.0)
+                val px = position.x + (cos(a) * r).toFloat()
+                val py = position.y + (sin(a) * r).toFloat()
+                if (k == 0) hex.moveTo(px, py) else hex.lineTo(px, py)
+            }
+            hex.close()
+            drawPath(
+                path = hex,
+                color = secondaryColor.copy(alpha = scaledAlpha(0.24f))
+            )
+            drawPath(
+                path = hex,
+                color = secondaryColor.copy(alpha = scaledAlpha(0.85f)),
+                style = Stroke(width = 1.8.dp.toPx(), join = StrokeJoin.Round)
+            )
+        }
+
+        TapRippleStyle.SOFT_BLOOM -> {
+            val maxR = 34.dp.toPx() * scaleBoost
+            val r = (10.dp.toPx() + (maxR - 10.dp.toPx()) * progress).coerceAtLeast(1f)
+            drawCircle(
+                brush = Brush.radialGradient(
+                    colors = listOf(
+                        primaryColor.copy(alpha = scaledAlpha(0.55f)),
+                        secondaryColor.copy(alpha = scaledAlpha(0.28f)),
+                        Color.Transparent
+                    ),
+                    center = position,
+                    radius = r
+                ),
+                radius = r,
+                center = position
+            )
+        }
+    }
+}
+
 /**
- * Root wrapper that renders a brief visual flash ring and triggers haptic feedback
+ * Root wrapper that renders a configurable visual ripple burst and triggers haptic feedback
  * on every quick tap gesture anywhere in the app so button taps always feel responsive.
  */
 @Composable
 fun ArenaGlobalTouchFeedbackWrapper(
     modifier: Modifier = Modifier,
     enableHapticFeedback: Boolean = true,
+    hapticStrength: Float = 0.65f,
     enableVisualTapFlash: Boolean = true,
+    tapRippleIntensity: Float = 0.75f,
+    tapRippleStyle: TapRippleStyle = TapRippleStyle.GLOW_RING,
     content: @Composable BoxScope.() -> Unit
 ) {
     val view = LocalView.current
     val scope = rememberCoroutineScope()
     val activeBursts = remember { mutableStateListOf<TapFlashBurst>() }
     val latestHapticEnabled by androidx.compose.runtime.rememberUpdatedState(enableHapticFeedback)
+    val latestHapticStrength by androidx.compose.runtime.rememberUpdatedState(hapticStrength)
     val latestFlashEnabled by androidx.compose.runtime.rememberUpdatedState(enableVisualTapFlash)
+    val latestRippleIntensity by androidx.compose.runtime.rememberUpdatedState(tapRippleIntensity)
+    val latestRippleStyle by androidx.compose.runtime.rememberUpdatedState(tapRippleStyle)
+
+    SideEffect {
+        ArenaHapticConfig.enabled = enableHapticFeedback
+        ArenaHapticConfig.strength = hapticStrength.coerceIn(0.15f, 1.0f)
+    }
+
+    val primaryColor = MaterialTheme.colorScheme.primary
+    val secondaryColor = MaterialTheme.colorScheme.secondary
 
     Box(
         modifier = modifier
@@ -2822,15 +3093,18 @@ fun ArenaGlobalTouchFeedbackWrapper(
                                 )
                                 if (dist <= 28.dp.toPx()) {
                                     if (latestHapticEnabled) {
-                                        performArenaClickHaptic(view)
+                                        performArenaClickHaptic(view, strengthOverride = latestHapticStrength)
                                     }
                                     if (latestFlashEnabled) {
-                                        val burst = TapFlashBurst(position = change.position)
+                                        val burst = TapFlashBurst(
+                                            position = change.position,
+                                            style = latestRippleStyle
+                                        )
                                         activeBursts.add(burst)
                                         scope.launch {
                                             burst.progress.animateTo(
                                                 targetValue = 1f,
-                                                animationSpec = tween(durationMillis = 240)
+                                                animationSpec = tween(durationMillis = 270)
                                             )
                                             activeBursts.remove(burst)
                                         }
@@ -2847,24 +3121,416 @@ fun ArenaGlobalTouchFeedbackWrapper(
         if (activeBursts.isNotEmpty()) {
             Canvas(modifier = Modifier.fillMaxSize()) {
                 for (burst in activeBursts) {
-                    val p = burst.progress.value
-                    val alpha = (1f - p).coerceIn(0f, 1f)
-                    val maxRadius = 26.dp.toPx()
-                    val currentRadius = (8.dp.toPx() + (maxRadius - 8.dp.toPx()) * p)
-                    drawCircle(
-                        color = Color(0xFF38BDF8).copy(alpha = alpha * 0.28f),
-                        radius = currentRadius,
-                        center = burst.position
-                    )
-                    drawCircle(
-                        color = Color.White.copy(alpha = alpha * 0.72f),
-                        radius = currentRadius,
-                        center = burst.position,
-                        style = Stroke(width = 2.dp.toPx())
+                    drawTapRippleBurst(
+                        position = burst.position,
+                        progress = burst.progress.value,
+                        style = burst.style,
+                        intensity = latestRippleIntensity,
+                        primaryColor = primaryColor,
+                        secondaryColor = secondaryColor
                     )
                 }
             }
         }
     }
 }
+
+/**
+ * Interactive preview pad for Settings so users can immediately see and feel their
+ * chosen tap ripple style, ripple intensity, and haptic strength.
+ */
+@Composable
+fun ArenaTouchFeedbackPreviewPad(
+    enableHapticFeedback: Boolean,
+    hapticStrength: Float,
+    enableVisualTapFlash: Boolean,
+    tapRippleIntensity: Float,
+    tapRippleStyle: TapRippleStyle,
+    modifier: Modifier = Modifier
+) {
+    val view = LocalView.current
+    val scope = rememberCoroutineScope()
+    val bursts = remember { mutableStateListOf<TapFlashBurst>() }
+    val primaryColor = MaterialTheme.colorScheme.primary
+    val secondaryColor = MaterialTheme.colorScheme.secondary
+    val latestHapticEnabled by androidx.compose.runtime.rememberUpdatedState(enableHapticFeedback)
+    val latestHapticStrength by androidx.compose.runtime.rememberUpdatedState(hapticStrength)
+    val latestFlashEnabled by androidx.compose.runtime.rememberUpdatedState(enableVisualTapFlash)
+    val latestRippleIntensity by androidx.compose.runtime.rememberUpdatedState(tapRippleIntensity)
+    val latestRippleStyle by androidx.compose.runtime.rememberUpdatedState(tapRippleStyle)
+
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLowest,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
+        modifier = modifier
+            .fillMaxWidth()
+            .height(52.dp)
+            .clip(RoundedCornerShape(12.dp))
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .pointerInput(Unit) {
+                    awaitPointerEventScope {
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val change = event.changes.firstOrNull() ?: continue
+                            if (change.pressed && !change.previousPressed) {
+                                if (latestHapticEnabled) {
+                                    performArenaClickHaptic(view, strengthOverride = latestHapticStrength)
+                                }
+                                if (latestFlashEnabled) {
+                                    val burst = TapFlashBurst(
+                                        position = change.position,
+                                        style = latestRippleStyle
+                                    )
+                                    bursts.add(burst)
+                                    scope.launch {
+                                        burst.progress.animateTo(
+                                            targetValue = 1f,
+                                            animationSpec = tween(durationMillis = 270)
+                                        )
+                                        bursts.remove(burst)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = "Tap here to test ${tapRippleStyle.displayName} & haptics",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                fontWeight = FontWeight.SemiBold
+            )
+            if (bursts.isNotEmpty()) {
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    for (burst in bursts) {
+                        drawTapRippleBurst(
+                            position = burst.position,
+                            progress = burst.progress.value,
+                            style = burst.style,
+                            intensity = latestRippleIntensity,
+                            primaryColor = primaryColor,
+                            secondaryColor = secondaryColor
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+enum class AppLoadingKind {
+    DECK,
+    MATCH
+}
+
+data class AppLoadingState(
+    val kind: AppLoadingKind,
+    val title: String,
+    val subtitle: String? = null,
+    val blocksInput: Boolean = true
+)
+
+/**
+ * Custom OmniSlate animated loader featuring dual counter-rotating orbital arcs
+ * around a softly breathing 3-card fanned silhouette.
+ */
+@Composable
+fun ArenaCardOrbitLoader(
+    kind: AppLoadingKind = AppLoadingKind.DECK,
+    modifier: Modifier = Modifier,
+    size: Dp = 64.dp
+) {
+    val primaryColor = MaterialTheme.colorScheme.primary
+    val secondaryColor = MaterialTheme.colorScheme.secondary
+    val cardSurface = MaterialTheme.colorScheme.surfaceContainerHighest
+
+    val infiniteTransition = rememberInfiniteTransition(label = "ArenaCardOrbitLoader")
+    val outerAngle by infiniteTransition.animateFloat(
+        initialValue = 0f,
+        targetValue = 360f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = if (kind == AppLoadingKind.MATCH) 1350 else 1700, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "OuterRingAngle"
+    )
+    val innerAngle by infiniteTransition.animateFloat(
+        initialValue = 360f,
+        targetValue = 0f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = if (kind == AppLoadingKind.MATCH) 1900 else 2300, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "InnerRingAngle"
+    )
+    val fanPulse by infiniteTransition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 900, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "CardFanPulse"
+    )
+
+    Canvas(modifier = modifier.size(size)) {
+        val diameter = this.size.minDimension
+        val center = Offset(this.size.width / 2f, this.size.height / 2f)
+        val outerStroke = (diameter * 0.055f).coerceAtLeast(2.2f)
+        val innerStroke = (diameter * 0.042f).coerceAtLeast(1.8f)
+
+        // Subtle ambient core glow
+        drawCircle(
+            brush = Brush.radialGradient(
+                colors = listOf(
+                    primaryColor.copy(alpha = 0.22f + 0.12f * fanPulse),
+                    secondaryColor.copy(alpha = 0.08f),
+                    Color.Transparent
+                ),
+                center = center,
+                radius = diameter * 0.48f
+            ),
+            radius = diameter * 0.48f,
+            center = center
+        )
+
+        // Faint static guide ring
+        drawCircle(
+            color = primaryColor.copy(alpha = 0.15f),
+            radius = diameter * 0.45f,
+            center = center,
+            style = Stroke(width = outerStroke * 0.7f)
+        )
+
+        // Outer rotating arc (primary)
+        val outerInset = outerStroke
+        val outerArcSize = Size(diameter - outerInset * 2f, diameter - outerInset * 2f)
+        drawArc(
+            color = primaryColor,
+            startAngle = outerAngle,
+            sweepAngle = 115f,
+            useCenter = false,
+            topLeft = Offset(outerInset, outerInset),
+            size = outerArcSize,
+            style = Stroke(width = outerStroke, cap = StrokeCap.Round)
+        )
+        drawArc(
+            color = primaryColor.copy(alpha = 0.35f),
+            startAngle = outerAngle + 180f,
+            sweepAngle = 60f,
+            useCenter = false,
+            topLeft = Offset(outerInset, outerInset),
+            size = outerArcSize,
+            style = Stroke(width = outerStroke * 0.85f, cap = StrokeCap.Round)
+        )
+
+        // Inner counter-rotating arc (secondary)
+        val innerInset = diameter * 0.135f
+        val innerArcSize = Size(diameter - innerInset * 2f, diameter - innerInset * 2f)
+        drawArc(
+            color = secondaryColor.copy(alpha = 0.9f),
+            startAngle = innerAngle,
+            sweepAngle = 95f,
+            useCenter = false,
+            topLeft = Offset(innerInset, innerInset),
+            size = innerArcSize,
+            style = Stroke(width = innerStroke, cap = StrokeCap.Round)
+        )
+
+        // Animated 3-card fan in the center
+        val cardWidth = diameter * 0.24f
+        val cardHeight = cardWidth / 0.714f
+        val cardCorner = CornerRadius(diameter * 0.045f, diameter * 0.045f)
+        val cardTopLeft = Offset(center.x - cardWidth / 2f, center.y - cardHeight / 2f)
+        val fanSpreadDeg = 11f + (10f * fanPulse)
+        val cardBorder = (diameter * 0.025f).coerceAtLeast(1.2f)
+
+        // Left fanned card
+        rotate(degrees = -fanSpreadDeg, pivot = Offset(center.x, center.y + cardHeight * 0.35f)) {
+            drawRoundRect(
+                color = cardSurface,
+                topLeft = cardTopLeft,
+                size = Size(cardWidth, cardHeight),
+                cornerRadius = cardCorner
+            )
+            drawRoundRect(
+                color = secondaryColor.copy(alpha = 0.7f),
+                topLeft = cardTopLeft,
+                size = Size(cardWidth, cardHeight),
+                cornerRadius = cardCorner,
+                style = Stroke(width = cardBorder)
+            )
+        }
+
+        // Right fanned card
+        rotate(degrees = fanSpreadDeg, pivot = Offset(center.x, center.y + cardHeight * 0.35f)) {
+            drawRoundRect(
+                color = cardSurface,
+                topLeft = cardTopLeft,
+                size = Size(cardWidth, cardHeight),
+                cornerRadius = cardCorner
+            )
+            drawRoundRect(
+                color = secondaryColor.copy(alpha = 0.7f),
+                topLeft = cardTopLeft,
+                size = Size(cardWidth, cardHeight),
+                cornerRadius = cardCorner,
+                style = Stroke(width = cardBorder)
+            )
+        }
+
+        // Center hero card (slightly elevated on pulse)
+        val centerLift = -diameter * 0.035f * fanPulse
+        val heroTopLeft = Offset(cardTopLeft.x, cardTopLeft.y + centerLift)
+        drawRoundRect(
+            color = cardSurface,
+            topLeft = heroTopLeft,
+            size = Size(cardWidth, cardHeight),
+            cornerRadius = cardCorner
+        )
+        drawRoundRect(
+            color = primaryColor,
+            topLeft = heroTopLeft,
+            size = Size(cardWidth, cardHeight),
+            cornerRadius = cardCorner,
+            style = Stroke(width = cardBorder * 1.25f)
+        )
+        // Small inner emblem pip on center card
+        drawCircle(
+            color = primaryColor.copy(alpha = 0.65f + 0.35f * fanPulse),
+            radius = cardWidth * 0.18f,
+            center = Offset(center.x, center.y + centerLift)
+        )
+    }
+}
+
+/**
+ * Global animated loading overlay for deck parsing/importing and match initialization/resumption.
+ * Applies a brief display debounce (~100 ms) so instant operations never flicker, while immediately
+ * blocking duplicate input while active.
+ */
+@Composable
+fun ArenaLoadingOverlay(
+    loadingState: AppLoadingState?,
+    modifier: Modifier = Modifier
+) {
+    var visibleCardState by remember { mutableStateOf<AppLoadingState?>(null) }
+
+    LaunchedEffect(loadingState) {
+        if (loadingState == null) {
+            visibleCardState = null
+        } else if (visibleCardState != null) {
+            // Already visible — update text immediately without re-debouncing
+            visibleCardState = loadingState
+        } else {
+            delay(100L)
+            visibleCardState = loadingState
+        }
+    }
+
+    val blocksNow = loadingState?.blocksInput == true
+    val cardState = visibleCardState
+
+    Box(modifier = modifier) {
+        // Immediate input guard while loading is active to prevent duplicate taps
+        if (blocksNow && cardState == null) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = {}
+                    )
+            )
+        }
+
+        AnimatedVisibility(
+            visible = cardState != null,
+            enter = fadeIn(tween(150)) + scaleIn(initialScale = 0.94f, animationSpec = tween(170)),
+            exit = fadeOut(tween(180)) + scaleOut(targetScale = 0.96f, animationSpec = tween(160)),
+            modifier = Modifier.fillMaxSize()
+        ) {
+            val shown = cardState ?: return@AnimatedVisibility
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.56f))
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = {}
+                    ),
+                contentAlignment = Alignment.Center
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(22.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    border = BorderStroke(
+                        1.5.dp,
+                        MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)
+                    ),
+                    shadowElevation = 18.dp,
+                    modifier = Modifier
+                        .padding(horizontal = 24.dp)
+                        .widthIn(min = 240.dp, max = 330.dp)
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 22.dp, vertical = 20.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        ArenaCardOrbitLoader(
+                            kind = shown.kind,
+                            size = 64.dp
+                        )
+
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text(
+                                text = shown.title,
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.ExtraBold,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                textAlign = TextAlign.Center,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            if (!shown.subtitle.isNullOrBlank()) {
+                                Text(
+                                    text = shown.subtitle,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    textAlign = TextAlign.Center,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+
+                        LinearProgressIndicator(
+                            modifier = Modifier
+                                .fillMaxWidth(0.72f)
+                                .height(4.dp)
+                                .clip(RoundedCornerShape(999.dp)),
+                            color = MaterialTheme.colorScheme.primary,
+                            trackColor = MaterialTheme.colorScheme.surfaceContainerHighest
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
 

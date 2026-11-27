@@ -53,6 +53,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -81,6 +83,8 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalView
+import kotlin.math.roundToInt
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -126,6 +130,7 @@ fun HomeScreen(
     val syncProgress by viewModel.syncProgress.collectAsStateWithLifecycle()
     val deckNameInput by viewModel.deckNameInput.collectAsStateWithLifecycle()
     val deckParseResult by viewModel.deckParseResult.collectAsStateWithLifecycle()
+    val isStartupDeckLoading by viewModel.isStartupDeckLoading.collectAsStateWithLifecycle()
     val selectedCommanderName by viewModel.selectedCommanderName.collectAsStateWithLifecycle()
     val savedDecks by viewModel.savedDecks.collectAsStateWithLifecycle()
     val backupFolderInfo by viewModel.backupFolderInfo.collectAsStateWithLifecycle()
@@ -392,6 +397,7 @@ fun HomeScreen(
             HeroPlayAndDeckCard(
                 deckNameInput = deckNameInput,
                 parseResult = parseResult,
+                isStartupDeckLoading = isStartupDeckLoading,
                 selectedCommanderName = selectedCommanderName,
                 customCoverImageUri = activeSavedDeck?.coverCardImageUri,
                 savedDecksCount = savedDecks.size,
@@ -980,11 +986,12 @@ fun HomeScreen(
                                 ?: rc.card.imageUriNormal?.takeIf { it.isNotBlank() }
                         }
             }
-            fromParsed
+            activeSavedDeck?.coverCardImageUri?.takeIf { it.isNotBlank() }
+                ?: fromParsed
                 ?: activeSavedDeck?.commanderImageUri?.takeIf { it.isNotBlank() }
                 ?: activeSavedDeck?.effectiveCoverImageUri?.takeIf { it.isNotBlank() }
-                ?: savedDecks.firstOrNull { !it.commanderImageUri.isNullOrBlank() }?.commanderImageUri
                 ?: savedDecks.firstOrNull { !it.effectiveCoverImageUri.isNullOrBlank() }?.effectiveCoverImageUri
+                ?: savedDecks.firstOrNull { !it.commanderImageUri.isNullOrBlank() }?.commanderImageUri
         }
         AppSettingsDialog(
             appSettings = appSettings,
@@ -1150,6 +1157,7 @@ fun HomeScreen(
 private fun HeroPlayAndDeckCard(
     deckNameInput: String,
     parseResult: DeckParseResult?,
+    isStartupDeckLoading: Boolean,
     selectedCommanderName: String?,
     customCoverImageUri: String?,
     savedDecksCount: Int,
@@ -1214,7 +1222,43 @@ private fun HeroPlayAndDeckCard(
                 .padding(18.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            if (!hasActiveDeck) {
+            if (!hasActiveDeck && isStartupDeckLoading) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    ArenaCardOrbitLoader(
+                        kind = AppLoadingKind.DECK,
+                        size = 54.dp
+                    )
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        ArenaStatusPill(
+                            text = "LOADING DECK",
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        Text(
+                            text = deckNameInput.trim().ifEmpty { "Loading Saved Deck..." },
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        LinearProgressIndicator(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(4.dp)
+                                .clip(RoundedCornerShape(999.dp)),
+                            color = MaterialTheme.colorScheme.primary,
+                            trackColor = MaterialTheme.colorScheme.surfaceContainerHighest
+                        )
+                    }
+                }
+            } else if (!hasActiveDeck) {
                 // Empty / No Active Deck Selector State
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -4290,23 +4334,164 @@ private fun AppSettingsDialog(
                             }
                         )
 
+                        val settingsView = LocalView.current
+                        val selectedRippleStyle = remember(appSettings.tapRippleStyle) {
+                            TapRippleStyle.fromStoredName(appSettings.tapRippleStyle)
+                        }
+
                         SettingsToggleRow(
                             title = "Haptic Touch Feedback",
-                            subtitle = "Subtle vibration confirmation on taps",
+                            subtitle = "Vibration confirmation on taps & incoming chat popups",
                             checked = appSettings.hapticFeedbackEnabled,
                             onCheckedChange = { enabled ->
                                 onUpdateSettings { it.copy(hapticFeedbackEnabled = enabled) }
+                                if (enabled) {
+                                    performArenaClickHaptic(
+                                        settingsView,
+                                        strengthOverride = appSettings.hapticStrength
+                                    )
+                                }
                             }
                         )
 
+                        AnimatedVisibility(visible = appSettings.hapticFeedbackEnabled) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = 6.dp, end = 4.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "Haptic Strength",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                    Text(
+                                        text = "${(appSettings.hapticStrength * 100f).roundToInt()}%",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                                Slider(
+                                    value = appSettings.hapticStrength.coerceIn(0.15f, 1.0f),
+                                    onValueChange = { strength ->
+                                        onUpdateSettings { it.copy(hapticStrength = strength.coerceIn(0.15f, 1.0f)) }
+                                    },
+                                    onValueChangeFinished = {
+                                        performArenaClickHaptic(
+                                            settingsView,
+                                            strengthOverride = appSettings.hapticStrength
+                                        )
+                                    },
+                                    valueRange = 0.15f..1.0f,
+                                    colors = SliderDefaults.colors(
+                                        thumbColor = MaterialTheme.colorScheme.primary,
+                                        activeTrackColor = MaterialTheme.colorScheme.primary
+                                    ),
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
+                        }
+
                         SettingsToggleRow(
                             title = "Visual Tap Ripple Flash",
-                            subtitle = "Show a brief glow ring wherever you tap",
+                            subtitle = "Show an animated touch ripple wherever you tap",
                             checked = appSettings.tapFlashEnabled,
                             onCheckedChange = { enabled ->
                                 onUpdateSettings { it.copy(tapFlashEnabled = enabled) }
                             }
                         )
+
+                        AnimatedVisibility(visible = appSettings.tapFlashEnabled) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = 6.dp, end = 4.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = "Tap Ripple Intensity",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = MaterialTheme.colorScheme.onSurface
+                                        )
+                                        Text(
+                                            text = "${(appSettings.tapRippleIntensity * 100f).roundToInt()}%",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.Bold,
+                                            color = MaterialTheme.colorScheme.secondary
+                                        )
+                                    }
+                                    Slider(
+                                        value = appSettings.tapRippleIntensity.coerceIn(0.20f, 1.50f),
+                                        onValueChange = { intensity ->
+                                            onUpdateSettings {
+                                                it.copy(tapRippleIntensity = intensity.coerceIn(0.20f, 1.50f))
+                                            }
+                                        },
+                                        valueRange = 0.20f..1.50f,
+                                        colors = SliderDefaults.colors(
+                                            thumbColor = MaterialTheme.colorScheme.secondary,
+                                            activeTrackColor = MaterialTheme.colorScheme.secondary
+                                        ),
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                }
+
+                                Text(
+                                    text = "Ripple Style",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                LazyRow(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    items(TapRippleStyle.entries, key = { it.name }) { style ->
+                                        val isSelected = style == selectedRippleStyle
+                                        FilterChip(
+                                            selected = isSelected,
+                                            onClick = {
+                                                onUpdateSettings { it.copy(tapRippleStyle = style.name) }
+                                            },
+                                            label = {
+                                                Text(
+                                                    text = style.displayName,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    fontWeight = if (isSelected) FontWeight.ExtraBold else FontWeight.Medium
+                                                )
+                                            }
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        AnimatedVisibility(
+                            visible = appSettings.hapticFeedbackEnabled || appSettings.tapFlashEnabled
+                        ) {
+                            ArenaTouchFeedbackPreviewPad(
+                                enableHapticFeedback = appSettings.hapticFeedbackEnabled,
+                                hapticStrength = appSettings.hapticStrength,
+                                enableVisualTapFlash = appSettings.tapFlashEnabled,
+                                tapRippleIntensity = appSettings.tapRippleIntensity,
+                                tapRippleStyle = selectedRippleStyle,
+                                modifier = Modifier.padding(top = 4.dp)
+                            )
+                        }
                     }
 
                     // 6. Storage & Cache Maintenance

@@ -1673,7 +1673,7 @@ class ExampleUnitTest {
             com.omnislate.app.ui.theme.AppThemeId.fromStoredName("unknown_theme")
         )
         assertEquals(
-            com.omnislate.app.ui.theme.TabletopThemeId.FOLLOW_MENU,
+            com.omnislate.app.ui.theme.TabletopThemeId.COMMANDER_ART,
             com.omnislate.app.ui.theme.TabletopThemeId.fromStoredName("unknown_playmat")
         )
 
@@ -1754,8 +1754,14 @@ class ExampleUnitTest {
         )
         assertTrue(isExtractedDark)
 
-        // 3. Independent PlaymatPattern override (12 patterns) & intensity slider propagation
-        assertEquals(12, com.omnislate.app.ui.theme.PlaymatPattern.entries.size)
+        // 3. Independent PlaymatPattern override (21 fine & classic patterns) & intensity slider propagation
+        assertEquals(21, com.omnislate.app.ui.theme.PlaymatPattern.entries.size)
+        for (pattern in com.omnislate.app.ui.theme.PlaymatPattern.entries) {
+            assertEquals(
+                pattern,
+                com.omnislate.app.ui.theme.PlaymatPattern.fromNullableStoredName(pattern.name)
+            )
+        }
         val patternOverrideConfig = com.omnislate.app.ui.theme.CustomThemePaletteConfig(
             playmatPatternOverride = com.omnislate.app.ui.theme.PlaymatPattern.RUNIC_CIRCLE.name,
             playmatPatternIntensity = 1.65f
@@ -1770,8 +1776,12 @@ class ExampleUnitTest {
         assertEquals(1.65f, velvetWithRunes.patternIntensity, 0.001f)
         assertNull(com.omnislate.app.ui.theme.PlaymatPattern.fromNullableStoredName(null))
         assertEquals(
-            com.omnislate.app.ui.theme.PlaymatPattern.HEX_MESH,
-            com.omnislate.app.ui.theme.PlaymatPattern.fromNullableStoredName("HEX_MESH")
+            com.omnislate.app.ui.theme.PlaymatPattern.PEBBLED_LEATHER,
+            com.omnislate.app.ui.theme.PlaymatPattern.fromNullableStoredName("PEBBLED_LEATHER")
+        )
+        assertEquals(
+            com.omnislate.app.ui.theme.PlaymatPattern.CRT_SCANLINES,
+            com.omnislate.app.ui.theme.PlaymatPattern.fromNullableStoredName("CRT_SCANLINES")
         )
 
         // 4. Card sleeves (Classic MTG Back, 10 Ravnica Guilds, & 10 Solid Textured sleeves) round-trip cleanly

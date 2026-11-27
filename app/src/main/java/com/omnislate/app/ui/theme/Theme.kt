@@ -25,7 +25,7 @@ val ArenaShapes = Shapes(
 @Composable
 fun OmniSlateTheme(
     appThemeId: AppThemeId = AppThemeId.ARENA_GOLD,
-    tabletopThemeId: TabletopThemeId = TabletopThemeId.FOLLOW_MENU,
+    tabletopThemeId: TabletopThemeId = TabletopThemeId.COMMANDER_ART,
     customColors: CustomThemePaletteConfig = CustomThemePaletteConfig(),
     cardSleeveId: CardSleeveId = CardSleeveId.CLASSIC_ARCANE,
     content: @Composable () -> Unit

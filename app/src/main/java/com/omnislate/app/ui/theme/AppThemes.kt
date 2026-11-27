@@ -49,9 +49,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalContext
@@ -196,17 +198,26 @@ enum class AppThemeId(
 
 enum class PlaymatPattern(val displayName: String) {
     NONE("Clean"),
-    SUBTLE_GRID("Arcane Grid"),
     FELT_WEAVE("LGS Felt"),
-    NYX_STARS("Nyx Stars"),
+    PEBBLED_LEATHER("Leather"),
     WOOD_GRAIN("Tavern Wood"),
-    EMBER_GLOW("Ember Glow"),
+    CRT_SCANLINES("TV Scanlines"),
+    CARBON_FIBER("Carbon Fiber"),
+    LINEN_CANVAS("Woven Linen"),
+    BRUSHED_METAL("Brushed Slate"),
+    SLATE_SPECKLE("Fine Stone"),
+    DIAMOND_KNURL("Diamond Knurl"),
+    DOT_MATRIX("Micro Dots"),
+    DRAGON_SCALES("Fine Scales"),
+    SUBTLE_GRID("Arcane Grid"),
     HEX_MESH("Hedron Hex"),
-    RUNIC_CIRCLE("Spell Circle"),
-    MARBLE_VEINS("Marble Veins"),
-    TOPOGRAPHIC("Leyline Waves"),
     CHEVRON_WEAVE("Herringbone"),
-    PHYREXIAN_CIRCUIT("Aether Circuit");
+    TOPOGRAPHIC("Leyline Waves"),
+    MARBLE_VEINS("Marble Veins"),
+    PHYREXIAN_CIRCUIT("Aether Circuit"),
+    NYX_STARS("Nyx Stars"),
+    EMBER_GLOW("Ember Glow"),
+    RUNIC_CIRCLE("Spell Circle");
 
     companion object {
         fun fromNullableStoredName(raw: String?): PlaymatPattern? {
@@ -278,8 +289,8 @@ enum class TabletopThemeId(
         swatchAccent = Color(0xFFE5A952)
     ),
     COMMANDER_ART(
-        displayName = "Commander Art",
-        subtitle = "Your commander behind board",
+        displayName = "Deck / Cmdr Art",
+        subtitle = "Commander or cover card art",
         swatchTop = Color(0xFF2A2140),
         swatchBottom = Color(0xFF111827),
         swatchAccent = Color(0xFFFFCA62),
@@ -303,8 +314,8 @@ enum class TabletopThemeId(
 
     companion object {
         fun fromStoredName(raw: String?): TabletopThemeId {
-            if (raw.isNullOrBlank()) return FOLLOW_MENU
-            return entries.firstOrNull { it.name.equals(raw.trim(), ignoreCase = true) } ?: FOLLOW_MENU
+            if (raw.isNullOrBlank()) return COMMANDER_ART
+            return entries.firstOrNull { it.name.equals(raw.trim(), ignoreCase = true) } ?: COMMANDER_ART
         }
     }
 }
@@ -1016,17 +1027,17 @@ fun PlaymatPatternCanvas(
             PlaymatPattern.NONE -> Unit
 
             PlaymatPattern.SUBTLE_GRID -> {
-                val step = (minDim * 0.18f).coerceIn(16.dp.toPx(), 34.dp.toPx())
-                val lineColor = palette.patternTint.copy(alpha = scaledAlpha(0.14f))
+                val step = (minDim * 0.10f).coerceIn(10.dp.toPx(), 18.dp.toPx())
+                val lineColor = palette.patternTint.copy(alpha = scaledAlpha(0.13f))
                 val majorColor = palette.patternTint.copy(alpha = scaledAlpha(0.22f))
                 var xi = 0
                 var x = 0f
                 while (x <= w) {
                     drawLine(
-                        if (xi % 3 == 0) majorColor else lineColor,
+                        if (xi % 4 == 0) majorColor else lineColor,
                         Offset(x, 0f),
                         Offset(x, h),
-                        strokeWidth = if (xi % 3 == 0) 1.4f else 1f
+                        strokeWidth = if (xi % 4 == 0) 1.25f else 0.85f
                     )
                     x += step
                     xi++
@@ -1035,26 +1046,26 @@ fun PlaymatPatternCanvas(
                 var y = 0f
                 while (y <= h) {
                     drawLine(
-                        if (yi % 3 == 0) majorColor else lineColor,
+                        if (yi % 4 == 0) majorColor else lineColor,
                         Offset(0f, y),
                         Offset(w, y),
-                        strokeWidth = if (yi % 3 == 0) 1.4f else 1f
+                        strokeWidth = if (yi % 4 == 0) 1.25f else 0.85f
                     )
                     y += step
                     yi++
                 }
-                // Arcane center medallion rings
+                // Subtle arcane center medallion rings
                 drawCircle(
-                    color = palette.patternTint.copy(alpha = scaledAlpha(0.22f)),
-                    radius = minDim * 0.32f,
+                    color = palette.patternTint.copy(alpha = scaledAlpha(0.18f)),
+                    radius = minDim * 0.30f,
                     center = Offset(w * 0.5f, h * 0.5f),
-                    style = Stroke(width = 1.8f)
+                    style = Stroke(width = 1.4f)
                 )
                 drawCircle(
-                    color = palette.accentSecondary.copy(alpha = scaledAlpha(0.16f)),
-                    radius = minDim * 0.20f,
+                    color = palette.accentSecondary.copy(alpha = scaledAlpha(0.13f)),
+                    radius = minDim * 0.18f,
                     center = Offset(w * 0.5f, h * 0.5f),
-                    style = Stroke(width = 1.2f)
+                    style = Stroke(width = 1.0f)
                 )
             }
 
@@ -1072,12 +1083,382 @@ fun PlaymatPatternCanvas(
                 drawRect(
                     color = palette.accentPrimary.copy(alpha = scaledAlpha(0.28f)),
                     topLeft = Offset(inset, inset),
-                    size = androidx.compose.ui.geometry.Size(
+                    size = Size(
                         (w - inset * 2).coerceAtLeast(1f),
                         (h - inset * 2).coerceAtLeast(1f)
                     ),
                     style = Stroke(width = 1.8f)
                 )
+            }
+
+            PlaymatPattern.PEBBLED_LEATHER -> {
+                val cell = (minDim * 0.085f).coerceIn(7.dp.toPx(), 11.dp.toPx())
+                val shadowColor = Color.Black.copy(alpha = scaledAlpha(0.26f))
+                val rimColor = palette.patternTint.copy(alpha = scaledAlpha(0.17f))
+                val sheenColor = Color.White.copy(alpha = scaledAlpha(0.08f))
+                val maxCols = ((w / cell).toInt() + 2).coerceAtMost(140)
+                val maxRows = ((h / cell).toInt() + 2).coerceAtMost(90)
+                for (row in 0 until maxRows) {
+                    val rowOffset = if (row % 2 == 0) 0f else cell * 0.5f
+                    val baseY = row * cell * 0.88f
+                    for (col in 0 until maxCols) {
+                        val hash = (row * 73 + col * 37 + row * col * 11) and 0xFF
+                        val jx = (((hash and 0x0F) / 15f) - 0.5f) * cell * 0.28f
+                        val jy = ((((hash ushr 4) and 0x0F) / 15f) - 0.5f) * cell * 0.28f
+                        val cx = col * cell + rowOffset + jx
+                        val cy = baseY + jy
+                        if (cx < -cell || cx > w + cell || cy < -cell || cy > h + cell) continue
+                        val rx = cell * (0.36f + (hash % 4) * 0.035f)
+                        val ry = cell * (0.31f + ((hash / 4) % 4) * 0.032f)
+                        drawOval(
+                            color = shadowColor,
+                            topLeft = Offset(cx - rx + 0.9f, cy - ry + 1.0f),
+                            size = Size(rx * 2f, ry * 2f),
+                            style = Stroke(width = 1.25f)
+                        )
+                        drawOval(
+                            color = rimColor,
+                            topLeft = Offset(cx - rx, cy - ry),
+                            size = Size(rx * 2f, ry * 2f),
+                            style = Stroke(width = 1.0f)
+                        )
+                        if (hash % 3 == 0) {
+                            drawCircle(
+                                color = sheenColor,
+                                radius = (rx * 0.28f).coerceAtLeast(0.8f),
+                                center = Offset(cx - rx * 0.28f, cy - ry * 0.26f)
+                            )
+                        }
+                    }
+                }
+                // Subtle perimeter saddle stitching on full-size playmat
+                if (minDim >= 56.dp.toPx()) {
+                    val inset = (minDim * 0.045f).coerceIn(5.dp.toPx(), 10.dp.toPx())
+                    val dashLen = 5.dp.toPx()
+                    val gapLen = 4.dp.toPx()
+                    drawRect(
+                        color = palette.accentPrimary.copy(alpha = scaledAlpha(0.28f)),
+                        topLeft = Offset(inset, inset),
+                        size = Size(
+                            (w - inset * 2f).coerceAtLeast(1f),
+                            (h - inset * 2f).coerceAtLeast(1f)
+                        ),
+                        style = Stroke(
+                            width = 1.4f,
+                            pathEffect = PathEffect.dashPathEffect(floatArrayOf(dashLen, gapLen), 0f)
+                        )
+                    )
+                }
+            }
+
+            PlaymatPattern.CRT_SCANLINES -> {
+                val pitch = (minDim * 0.045f).coerceIn(3.dp.toPx(), 4.5.dp.toPx())
+                val darkBand = Color.Black.copy(alpha = scaledAlpha(0.32f))
+                val phosphorLine = palette.patternTint.copy(alpha = scaledAlpha(0.11f))
+                val subPixelLine = Color.White.copy(alpha = scaledAlpha(0.035f))
+
+                var y = 0f
+                var rowIdx = 0
+                while (y < h && rowIdx < 320) {
+                    drawLine(
+                        color = darkBand,
+                        start = Offset(0f, y),
+                        end = Offset(w, y),
+                        strokeWidth = (pitch * 0.46f).coerceAtLeast(1.2f)
+                    )
+                    drawLine(
+                        color = phosphorLine,
+                        start = Offset(0f, y + pitch * 0.5f),
+                        end = Offset(w, y + pitch * 0.5f),
+                        strokeWidth = 0.9f
+                    )
+                    y += pitch
+                    rowIdx++
+                }
+                // Subtle aperture-grille vertical micro-lines
+                val xStep = (pitch * 2.6f).coerceAtLeast(7.dp.toPx())
+                var x = 0f
+                var colIdx = 0
+                while (x < w && colIdx < 160) {
+                    drawLine(
+                        color = subPixelLine,
+                        start = Offset(x, 0f),
+                        end = Offset(x, h),
+                        strokeWidth = 0.8f
+                    )
+                    x += xStep
+                    colIdx++
+                }
+                // Subtle CRT screen edge vignette
+                drawRect(
+                    brush = Brush.radialGradient(
+                        colors = listOf(
+                            Color.Transparent,
+                            Color.Transparent,
+                            Color.Black.copy(alpha = scaledAlpha(0.26f))
+                        ),
+                        center = Offset(w * 0.5f, h * 0.5f),
+                        radius = maxOf(w, h) * 0.68f
+                    )
+                )
+            }
+
+            PlaymatPattern.CARBON_FIBER -> {
+                val cell = (minDim * 0.075f).coerceIn(6.dp.toPx(), 10.dp.toPx())
+                val darkCell = Color.Black.copy(alpha = scaledAlpha(0.25f))
+                val sheenPrimary = palette.patternTint.copy(alpha = scaledAlpha(0.19f))
+                val sheenHighlight = Color.White.copy(alpha = scaledAlpha(0.08f))
+                val maxCols = ((w / cell).toInt() + 1).coerceAtMost(140)
+                val maxRows = ((h / cell).toInt() + 1).coerceAtMost(90)
+                for (row in 0 until maxRows) {
+                    val y = row * cell
+                    for (col in 0 until maxCols) {
+                        val x = col * cell
+                        val phase = (row + col) % 2
+                        if (phase == 0) {
+                            drawRect(
+                                color = darkCell,
+                                topLeft = Offset(x, y),
+                                size = Size(cell * 0.92f, cell * 0.48f)
+                            )
+                            drawLine(
+                                color = sheenPrimary,
+                                start = Offset(x + 1f, y + cell * 0.72f),
+                                end = Offset(x + cell * 0.9f, y + cell * 0.72f),
+                                strokeWidth = (cell * 0.24f).coerceAtLeast(1.2f)
+                            )
+                            drawLine(
+                                color = sheenHighlight,
+                                start = Offset(x + 1f, y + cell * 0.60f),
+                                end = Offset(x + cell * 0.85f, y + cell * 0.60f),
+                                strokeWidth = 0.8f
+                            )
+                        } else {
+                            drawRect(
+                                color = darkCell,
+                                topLeft = Offset(x, y),
+                                size = Size(cell * 0.48f, cell * 0.92f)
+                            )
+                            drawLine(
+                                color = sheenPrimary,
+                                start = Offset(x + cell * 0.72f, y + 1f),
+                                end = Offset(x + cell * 0.72f, y + cell * 0.9f),
+                                strokeWidth = (cell * 0.24f).coerceAtLeast(1.2f)
+                            )
+                            drawLine(
+                                color = sheenHighlight,
+                                start = Offset(x + cell * 0.60f, y + 1f),
+                                end = Offset(x + cell * 0.60f, y + cell * 0.85f),
+                                strokeWidth = 0.8f
+                            )
+                        }
+                    }
+                }
+            }
+
+            PlaymatPattern.LINEN_CANVAS -> {
+                val step = (minDim * 0.065f).coerceIn(5.5.dp.toPx(), 9.dp.toPx())
+                val warpLight = palette.patternTint.copy(alpha = scaledAlpha(0.16f))
+                val weftLight = palette.patternTint.copy(alpha = scaledAlpha(0.11f))
+                val creviceDark = Color.Black.copy(alpha = scaledAlpha(0.20f))
+                val maxCols = ((w / step).toInt() + 1).coerceAtMost(150)
+                val maxRows = ((h / step).toInt() + 1).coerceAtMost(95)
+                for (row in 0 until maxRows) {
+                    val y = row * step
+                    for (col in 0 until maxCols) {
+                        val x = col * step
+                        if ((row + col) % 2 == 0) {
+                            // Horizontal weft thread over
+                            drawLine(
+                                color = warpLight,
+                                start = Offset(x + step * 0.1f, y + step * 0.5f),
+                                end = Offset(x + step * 0.9f, y + step * 0.5f),
+                                strokeWidth = 1.35f
+                            )
+                            drawLine(
+                                color = creviceDark,
+                                start = Offset(x + step * 0.1f, y + step * 0.75f),
+                                end = Offset(x + step * 0.9f, y + step * 0.75f),
+                                strokeWidth = 0.8f
+                            )
+                        } else {
+                            // Vertical warp thread over
+                            drawLine(
+                                color = weftLight,
+                                start = Offset(x + step * 0.5f, y + step * 0.1f),
+                                end = Offset(x + step * 0.5f, y + step * 0.9f),
+                                strokeWidth = 1.35f
+                            )
+                            drawLine(
+                                color = creviceDark,
+                                start = Offset(x + step * 0.75f, y + step * 0.1f),
+                                end = Offset(x + step * 0.75f, y + step * 0.9f),
+                                strokeWidth = 0.8f
+                            )
+                        }
+                    }
+                }
+            }
+
+            PlaymatPattern.BRUSHED_METAL -> {
+                val stepY = (minDim * 0.038f).coerceIn(2.6.dp.toPx(), 4.2.dp.toPx())
+                val streakLight = palette.patternTint.copy(alpha = scaledAlpha(0.13f))
+                val streakBright = Color.White.copy(alpha = scaledAlpha(0.08f))
+                val streakDark = Color.Black.copy(alpha = scaledAlpha(0.18f))
+
+                // Soft anisotropic brushed sheen across playmat
+                drawRect(
+                    brush = Brush.linearGradient(
+                        colors = listOf(
+                            Color.Transparent,
+                            palette.patternTint.copy(alpha = scaledAlpha(0.09f)),
+                            Color.Transparent,
+                            Color.White.copy(alpha = scaledAlpha(0.05f)),
+                            Color.Transparent
+                        ),
+                        start = Offset(0f, 0f),
+                        end = Offset(w, h)
+                    )
+                )
+                var y = 0f
+                var row = 0
+                while (y < h && row < 280) {
+                    val segCount = 4
+                    for (s in 0 until segCount) {
+                        val hash = (row * 53 + s * 97 + 19) and 0xFF
+                        val startFrac = ((s.toFloat() / segCount) + ((hash and 0x1F) / 256f)).coerceIn(0f, 0.95f)
+                        val lenFrac = (0.14f + ((hash ushr 5) / 24f)).coerceAtMost(1f - startFrac)
+                        val x1 = w * startFrac
+                        val x2 = w * (startFrac + lenFrac)
+                        val color = when (hash % 4) {
+                            0 -> streakDark
+                            1 -> streakBright
+                            else -> streakLight
+                        }
+                        drawLine(
+                            color = color,
+                            start = Offset(x1, y),
+                            end = Offset(x2, y),
+                            strokeWidth = if (hash % 5 == 0) 1.25f else 0.85f
+                        )
+                    }
+                    y += stepY
+                    row++
+                }
+            }
+
+            PlaymatPattern.SLATE_SPECKLE -> {
+                val cell = (minDim * 0.09f).coerceIn(8.dp.toPx(), 13.dp.toPx())
+                val darkGrain = Color.Black.copy(alpha = scaledAlpha(0.30f))
+                val midGrain = palette.patternTint.copy(alpha = scaledAlpha(0.20f))
+                val quartzSparkle = palette.accentPrimary.copy(alpha = scaledAlpha(0.26f))
+                val maxCols = ((w / cell).toInt() + 1).coerceAtMost(120)
+                val maxRows = ((h / cell).toInt() + 1).coerceAtMost(80)
+                for (row in 0 until maxRows) {
+                    for (col in 0 until maxCols) {
+                        val h1 = (row * 89 + col * 43 + 17) and 0xFF
+                        val h2 = (row * 31 + col * 71 + 59) and 0xFF
+                        val x1 = col * cell + (h1 % 100) / 100f * cell
+                        val y1 = row * cell + ((h1 * 7) % 100) / 100f * cell
+                        drawCircle(
+                            color = darkGrain,
+                            radius = 1.0f + (h1 % 3) * 0.45f,
+                            center = Offset(x1, y1)
+                        )
+                        val x2 = col * cell + (h2 % 100) / 100f * cell
+                        val y2 = row * cell + ((h2 * 11) % 100) / 100f * cell
+                        drawCircle(
+                            color = if ((h1 + h2) % 7 == 0) quartzSparkle else midGrain,
+                            radius = 0.85f + (h2 % 3) * 0.38f,
+                            center = Offset(x2, y2)
+                        )
+                    }
+                }
+            }
+
+            PlaymatPattern.DIAMOND_KNURL -> {
+                val step = (minDim * 0.08f).coerceIn(7.dp.toPx(), 11.dp.toPx())
+                val ridgeLight = palette.patternTint.copy(alpha = scaledAlpha(0.17f))
+                val grooveDark = Color.Black.copy(alpha = scaledAlpha(0.24f))
+                val glint = Color.White.copy(alpha = scaledAlpha(0.09f))
+                var offset = -h
+                var guard = 0
+                while (offset <= w + h && guard < 240) {
+                    drawLine(grooveDark, Offset(offset, 0f), Offset(offset + h, h), strokeWidth = 1.3f)
+                    drawLine(ridgeLight, Offset(offset + 1.4f, 0f), Offset(offset + h + 1.4f, h), strokeWidth = 0.9f)
+                    drawLine(grooveDark, Offset(offset + h, 0f), Offset(offset, h), strokeWidth = 1.3f)
+                    drawLine(ridgeLight, Offset(offset + h + 1.4f, 0f), Offset(offset + 1.4f, h), strokeWidth = 0.9f)
+                    offset += step
+                    guard++
+                }
+                // Subtle specular pinpoints at diamond crests
+                val maxCols = ((w / step).toInt() + 1).coerceAtMost(120)
+                val maxRows = ((h / step).toInt() + 1).coerceAtMost(80)
+                for (row in 0 until maxRows) {
+                    val xOff = if (row % 2 == 0) 0f else step * 0.5f
+                    val cy = row * step * 0.5f
+                    for (col in 0 until maxCols) {
+                        val cx = col * step + xOff
+                        if (cx <= w && cy <= h) {
+                            drawCircle(glint, radius = 0.85f, center = Offset(cx, cy))
+                        }
+                    }
+                }
+            }
+
+            PlaymatPattern.DOT_MATRIX -> {
+                val step = (minDim * 0.075f).coerceIn(6.5.dp.toPx(), 10.dp.toPx())
+                val dotShadow = Color.Black.copy(alpha = scaledAlpha(0.30f))
+                val dotRim = palette.patternTint.copy(alpha = scaledAlpha(0.19f))
+                val r = (step * 0.17f).coerceIn(1.1f, 2.1f)
+                val maxCols = ((w / step).toInt() + 2).coerceAtMost(140)
+                val maxRows = ((h / (step * 0.866f)).toInt() + 2).coerceAtMost(100)
+                for (row in 0 until maxRows) {
+                    val xOff = if (row % 2 == 0) 0f else step * 0.5f
+                    val cy = row * step * 0.866f
+                    for (col in 0 until maxCols) {
+                        val cx = col * step + xOff
+                        if (cx <= w + r && cy <= h + r) {
+                            drawCircle(dotRim, radius = r, center = Offset(cx + 0.7f, cy + 0.7f))
+                            drawCircle(dotShadow, radius = r, center = Offset(cx, cy))
+                        }
+                    }
+                }
+            }
+
+            PlaymatPattern.DRAGON_SCALES -> {
+                val sw = (minDim * 0.105f).coerceIn(9.dp.toPx(), 15.dp.toPx())
+                val sh = sw * 0.54f
+                val arcLight = palette.patternTint.copy(alpha = scaledAlpha(0.20f))
+                val arcShadow = Color.Black.copy(alpha = scaledAlpha(0.26f))
+                val arcAccent = palette.accentPrimary.copy(alpha = scaledAlpha(0.11f))
+                val maxCols = ((w / sw).toInt() + 2).coerceAtMost(120)
+                val maxRows = ((h / sh).toInt() + 2).coerceAtMost(90)
+                for (row in 0 until maxRows) {
+                    val xOff = if (row % 2 == 0) 0f else sw * 0.5f
+                    val topY = row * sh - sh * 0.5f
+                    for (col in -1 until maxCols) {
+                        val leftX = col * sw + xOff
+                        drawArc(
+                            color = arcShadow,
+                            startAngle = 0f,
+                            sweepAngle = 180f,
+                            useCenter = false,
+                            topLeft = Offset(leftX, topY + 1.3f),
+                            size = Size(sw, sw * 0.86f),
+                            style = Stroke(width = 1.5f)
+                        )
+                        drawArc(
+                            color = if ((row + col) % 4 == 0) arcAccent else arcLight,
+                            startAngle = 0f,
+                            sweepAngle = 180f,
+                            useCenter = false,
+                            topLeft = Offset(leftX, topY),
+                            size = Size(sw, sw * 0.86f),
+                            style = Stroke(width = 1.05f)
+                        )
+                    }
+                }
             }
 
             PlaymatPattern.NYX_STARS -> {
@@ -1131,29 +1512,76 @@ fun PlaymatPatternCanvas(
             }
 
             PlaymatPattern.WOOD_GRAIN -> {
-                val plankCount = if (h < 120f) 5 else 8
-                val plankH = h / plankCount
-                val seamColor = Color.Black.copy(alpha = scaledAlpha(0.34f))
-                val bevelHighlight = palette.patternTint.copy(alpha = scaledAlpha(0.14f))
-                val grainColor = palette.patternTint.copy(alpha = scaledAlpha(0.16f))
+                val plankH = (minDim * 0.16f).coerceIn(13.dp.toPx(), 26.dp.toPx())
+                val plankCount = ((h / plankH).toInt() + 1).coerceIn(3, 22)
+                val actualPlankH = h / plankCount
+                val seamColor = Color.Black.copy(alpha = scaledAlpha(0.32f))
+                val bevelHighlight = palette.patternTint.copy(alpha = scaledAlpha(0.15f))
+                val grainLight = palette.patternTint.copy(alpha = scaledAlpha(0.15f))
+                val grainDark = Color.Black.copy(alpha = scaledAlpha(0.18f))
+                val finePore = Color.Black.copy(alpha = scaledAlpha(0.22f))
+                val fibersPerPlank = if (actualPlankH < 18.dp.toPx()) 4 else 6
+                val xSteps = if (w < 140f) 10 else 18
+
                 for (i in 0 until plankCount) {
-                    val y = plankH * i
+                    val y0 = actualPlankH * i
                     if (i > 0) {
-                        drawLine(seamColor, Offset(0f, y), Offset(w, y), strokeWidth = 2f)
-                        drawLine(bevelHighlight, Offset(0f, y + 2f), Offset(w, y + 2f), strokeWidth = 1f)
+                        drawLine(seamColor, Offset(0f, y0), Offset(w, y0), strokeWidth = 1.6f)
+                        drawLine(bevelHighlight, Offset(0f, y0 + 1.4f), Offset(w, y0 + 1.4f), strokeWidth = 0.85f)
                     }
-                    drawLine(
-                        grainColor,
-                        Offset(0f, y + plankH * 0.28f),
-                        Offset(w, y + plankH * (if (i % 2 == 0) 0.38f else 0.22f)),
-                        strokeWidth = 1.2f
-                    )
-                    drawLine(
-                        palette.patternTint.copy(alpha = scaledAlpha(0.11f)),
-                        Offset(0f, y + plankH * 0.68f),
-                        Offset(w, y + plankH * (if (i % 2 == 0) 0.60f else 0.74f)),
-                        strokeWidth = 1.1f
-                    )
+                    // Rich undulating organic grain fibers within each plank
+                    val phase = i * 1.37f
+                    val knotX = w * (((i * 41 + 23) % 76) / 100f + 0.12f)
+                    val knotY = y0 + actualPlankH * (0.35f + (i % 3) * 0.14f)
+                    for (f in 0 until fibersPerPlank) {
+                        val frac = (f + 0.6f) / (fibersPerPlank + 0.3f)
+                        val baseY = y0 + actualPlankH * frac
+                        val amp = actualPlankH * (0.045f + (f % 2) * 0.025f)
+                        val path = Path()
+                        for (s in 0..xSteps) {
+                            val t = s / xSteps.toFloat()
+                            val x = w * t
+                            val dxKnot = (x - knotX) / (w * 0.11f).coerceAtLeast(12f)
+                            val knotDeflect = if (kotlin.math.abs(dxKnot) < 1.8f) {
+                                val bell = (1f - (dxKnot * dxKnot) / 3.24f).coerceAtLeast(0f)
+                                val dir = if (baseY >= knotY) 1f else -1f
+                                dir * bell * actualPlankH * 0.14f
+                            } else {
+                                0f
+                            }
+                            val wave = sin(t * Math.PI * (2.2 + (i % 3) * 0.5) + phase + f * 0.85).toFloat() * amp
+                            val y = (baseY + wave + knotDeflect).coerceIn(y0 + 1.5f, y0 + actualPlankH - 1.5f)
+                            if (s == 0) path.moveTo(x, y) else path.lineTo(x, y)
+                        }
+                        drawPath(
+                            path = path,
+                            color = if ((f + i) % 2 == 0) grainLight else grainDark,
+                            style = Stroke(width = if (f % 3 == 0) 1.15f else 0.8f)
+                        )
+                    }
+                    // Subtle wood knot & micro wood-pore flecks
+                    if (i % 2 == 0 && actualPlankH >= 15.dp.toPx()) {
+                        val krx = (actualPlankH * 0.42f).coerceIn(5f, 16f)
+                        val kry = (actualPlankH * 0.15f).coerceIn(2.2f, 6f)
+                        drawOval(
+                            color = grainDark,
+                            topLeft = Offset(knotX - krx, knotY - kry),
+                            size = Size(krx * 2f, kry * 2f),
+                            style = Stroke(width = 1.0f)
+                        )
+                        drawOval(
+                            color = grainLight,
+                            topLeft = Offset(knotX - krx * 0.55f, knotY - kry * 0.55f),
+                            size = Size(krx * 1.1f, kry * 1.1f),
+                            style = Stroke(width = 0.8f)
+                        )
+                    }
+                    for (p in 0 until 6) {
+                        val px = w * (((i * 29 + p * 53 + 11) % 94) / 100f + 0.03f)
+                        val py = y0 + actualPlankH * (((i * 17 + p * 37) % 80) / 100f + 0.10f)
+                        val plen = (4.dp.toPx() + (p % 3) * 3.dp.toPx())
+                        drawLine(finePore, Offset(px, py), Offset((px + plen).coerceAtMost(w), py), strokeWidth = 0.75f)
+                    }
                 }
             }
 
@@ -1169,15 +1597,15 @@ fun PlaymatPatternCanvas(
                         radius = maxOf(w, h) * 0.68f
                     )
                 )
-                for (i in 0 until 34) {
-                    val fx = ((i * 59 + 13) % 83) / 83f
-                    val fy = ((i * 37 + 23) % 79) / 79f
+                for (i in 0 until 46) {
+                    val fx = ((i * 59 + 13) % 89) / 89f
+                    val fy = ((i * 37 + 23) % 83) / 83f
                     val isHot = i % 3 == 0
                     val pt = Offset(w * fx, h * fy)
                     if (isHot) {
                         drawCircle(
                             color = palette.patternTint.copy(alpha = scaledAlpha(0.22f)),
-                            radius = 5.5f,
+                            radius = 4.6f,
                             center = pt
                         )
                     }
@@ -1187,23 +1615,24 @@ fun PlaymatPatternCanvas(
                         } else {
                             palette.patternTint.copy(alpha = scaledAlpha(0.34f))
                         },
-                        radius = if (isHot) 2.2f else 1.4f,
+                        radius = if (isHot) 1.9f else 1.2f,
                         center = pt
                     )
                 }
             }
 
             PlaymatPattern.HEX_MESH -> {
-                val r = (minDim * 0.14f).coerceIn(11.dp.toPx(), 24.dp.toPx())
+                val r = (minDim * 0.085f).coerceIn(7.dp.toPx(), 13.dp.toPx())
                 val dx = r * 1.5f
                 val dy = r * 1.732f
-                val hexColor = palette.patternTint.copy(alpha = scaledAlpha(0.19f))
-                val nodeColor = palette.accentSecondary.copy(alpha = scaledAlpha(0.26f))
+                val hexColor = palette.patternTint.copy(alpha = scaledAlpha(0.18f))
+                val nodeColor = palette.accentSecondary.copy(alpha = scaledAlpha(0.24f))
                 var col = 0
                 var cx = 0f
-                while (cx < w + r) {
+                while (cx < w + r && col < 120) {
                     var cy = if (col % 2 == 0) 0f else dy * 0.5f
-                    while (cy < h + r) {
+                    var row = 0
+                    while (cy < h + r && row < 80) {
                         val hex = Path()
                         for (k in 0 until 6) {
                             val angle = Math.toRadians(60.0 * k)
@@ -1212,11 +1641,12 @@ fun PlaymatPatternCanvas(
                             if (k == 0) hex.moveTo(px, py) else hex.lineTo(px, py)
                         }
                         hex.close()
-                        drawPath(hex, color = hexColor, style = Stroke(width = 1.15f))
-                        if ((col + (cy / dy).toInt()) % 3 == 0) {
-                            drawCircle(nodeColor, radius = 1.8f, center = Offset(cx, cy))
+                        drawPath(hex, color = hexColor, style = Stroke(width = 0.95f))
+                        if ((col + row) % 4 == 0) {
+                            drawCircle(nodeColor, radius = 1.35f, center = Offset(cx, cy))
                         }
                         cy += dy
+                        row++
                     }
                     cx += dx
                     col++
@@ -1262,77 +1692,84 @@ fun PlaymatPatternCanvas(
             }
 
             PlaymatPattern.MARBLE_VEINS -> {
-                val veinPrimary = palette.patternTint.copy(alpha = scaledAlpha(0.24f))
-                val veinSecondary = palette.accentPrimary.copy(alpha = scaledAlpha(0.18f))
-                val veinShadow = Color.Black.copy(alpha = scaledAlpha(0.20f))
-                val veinCount = 7
+                val veinPrimary = palette.patternTint.copy(alpha = scaledAlpha(0.22f))
+                val veinSecondary = palette.accentPrimary.copy(alpha = scaledAlpha(0.15f))
+                val veinFine = palette.patternTint.copy(alpha = scaledAlpha(0.11f))
+                val veinShadow = Color.Black.copy(alpha = scaledAlpha(0.18f))
+                val veinCount = if (h < 120f) 7 else 12
                 for (v in 0 until veinCount) {
-                    val startY = h * ((v * 0.17f + 0.06f) % 1f)
+                    val startY = h * ((v * 0.13f + 0.04f) % 1f)
                     val path = Path().apply {
                         moveTo(0f, startY)
-                        val segW = w / 6f
-                        for (s in 1..6) {
+                        val segW = w / 8f
+                        for (s in 1..8) {
                             val x = segW * s
-                            val wave = sin((s * 1.15 + v * 1.9)).toFloat() * (h * 0.14f)
-                            val y = (startY + wave + (s * h * 0.035f * if (v % 2 == 0) 1f else -1f))
+                            val wave = sin((s * 1.15 + v * 1.9)).toFloat() * (h * 0.09f)
+                            val y = (startY + wave + (s * h * 0.022f * if (v % 2 == 0) 1f else -1f))
                                 .coerceIn(0f, h)
                             lineTo(x, y)
                         }
                     }
-                    drawPath(path, color = veinShadow, style = Stroke(width = 3.2f))
+                    if (v % 2 == 0) {
+                        drawPath(path, color = veinShadow, style = Stroke(width = 2.4f))
+                    }
                     drawPath(
                         path,
-                        color = if (v % 2 == 0) veinPrimary else veinSecondary,
-                        style = Stroke(width = if (v % 3 == 0) 1.8f else 1.1f)
+                        color = when {
+                            v % 3 == 0 -> veinPrimary
+                            v % 2 == 0 -> veinSecondary
+                            else -> veinFine
+                        },
+                        style = Stroke(width = if (v % 3 == 0) 1.4f else 0.85f)
                     )
                 }
             }
 
             PlaymatPattern.TOPOGRAPHIC -> {
-                val bandCount = if (h < 120f) 6 else 11
-                val contourPrimary = palette.patternTint.copy(alpha = scaledAlpha(0.20f))
-                val contourSecondary = palette.accentSecondary.copy(alpha = scaledAlpha(0.14f))
+                val bandCount = if (h < 120f) 9 else 18
+                val contourPrimary = palette.patternTint.copy(alpha = scaledAlpha(0.18f))
+                val contourSecondary = palette.accentSecondary.copy(alpha = scaledAlpha(0.12f))
                 for (b in 0 until bandCount) {
                     val baseY = (h / (bandCount + 1)) * (b + 1)
                     val path = Path()
-                    val steps = 20
+                    val steps = 24
                     for (s in 0..steps) {
                         val t = s / steps.toFloat()
                         val x = w * t
-                        val wave = sin(t * Math.PI * 3.0 + b * 0.75).toFloat() * (minDim * 0.055f) +
-                            cos(t * Math.PI * 5.0 - b * 0.4).toFloat() * (minDim * 0.025f)
+                        val wave = sin(t * Math.PI * 4.0 + b * 0.65).toFloat() * (minDim * 0.032f) +
+                            cos(t * Math.PI * 7.0 - b * 0.35).toFloat() * (minDim * 0.015f)
                         val y = baseY + wave
                         if (s == 0) path.moveTo(x, y) else path.lineTo(x, y)
                     }
                     drawPath(
                         path,
                         color = if (b % 2 == 0) contourPrimary else contourSecondary,
-                        style = Stroke(width = if (b % 3 == 0) 1.6f else 1.1f)
+                        style = Stroke(width = if (b % 4 == 0) 1.35f else 0.85f)
                     )
                 }
             }
 
             PlaymatPattern.CHEVRON_WEAVE -> {
-                val stepX = (minDim * 0.16f).coerceIn(12.dp.toPx(), 24.dp.toPx())
-                val stepY = stepX * 0.62f
-                val lightChev = palette.patternTint.copy(alpha = scaledAlpha(0.18f))
-                val darkChev = Color.Black.copy(alpha = scaledAlpha(0.20f))
+                val stepX = (minDim * 0.10f).coerceIn(8.dp.toPx(), 14.dp.toPx())
+                val stepY = stepX * 0.58f
+                val lightChev = palette.patternTint.copy(alpha = scaledAlpha(0.17f))
+                val darkChev = Color.Black.copy(alpha = scaledAlpha(0.21f))
                 var row = 0
                 var y = -stepY
-                while (y < h + stepY) {
+                while (y < h + stepY && row < 120) {
                     val path = Path()
                     var x = 0f
                     var up = true
                     path.moveTo(0f, y)
                     while (x <= w + stepX) {
                         x += stepX * 0.5f
-                        path.lineTo(x, if (up) y - stepY * 0.45f else y + stepY * 0.45f)
+                        path.lineTo(x, if (up) y - stepY * 0.44f else y + stepY * 0.44f)
                         up = !up
                     }
                     drawPath(
                         path,
                         color = if (row % 2 == 0) lightChev else darkChev,
-                        style = Stroke(width = 1.4f)
+                        style = Stroke(width = 1.1f)
                     )
                     y += stepY
                     row++
@@ -1340,14 +1777,14 @@ fun PlaymatPatternCanvas(
             }
 
             PlaymatPattern.PHYREXIAN_CIRCUIT -> {
-                val traceColor = palette.patternTint.copy(alpha = scaledAlpha(0.21f))
-                val nodeColor = palette.accentPrimary.copy(alpha = scaledAlpha(0.34f))
-                val rows = if (h < 120f) 4 else 7
+                val traceColor = palette.patternTint.copy(alpha = scaledAlpha(0.18f))
+                val nodeColor = palette.accentPrimary.copy(alpha = scaledAlpha(0.30f))
+                val rows = if (h < 120f) 6 else 13
                 val rowH = h / (rows + 1)
                 for (r in 1..rows) {
                     val y = rowH * r
-                    val jogX = w * (((r * 29 + 17) % 68) / 100f + 0.16f)
-                    val jogEndX = (jogX + minDim * 0.14f).coerceAtMost(w * 0.92f)
+                    val jogX = w * (((r * 29 + 17) % 68) / 100f + 0.14f)
+                    val jogEndX = (jogX + minDim * 0.08f).coerceAtMost(w * 0.94f)
                     val nextY = (y + if (r % 2 == 0) rowH * 0.48f else -rowH * 0.48f).coerceIn(4f, h - 4f)
                     val trace = Path().apply {
                         moveTo(0f, y)
@@ -1355,10 +1792,10 @@ fun PlaymatPatternCanvas(
                         lineTo(jogEndX, nextY)
                         lineTo(w, nextY)
                     }
-                    drawPath(trace, color = traceColor, style = Stroke(width = 1.35f))
-                    drawCircle(nodeColor, radius = 2.6f, center = Offset(jogX, y))
-                    drawCircle(nodeColor, radius = 2.6f, center = Offset(jogEndX, nextY))
-                    drawCircle(Color.Black.copy(alpha = scaledAlpha(0.45f)), radius = 1.1f, center = Offset(jogX, y))
+                    drawPath(trace, color = traceColor, style = Stroke(width = 1.05f))
+                    drawCircle(nodeColor, radius = 2.0f, center = Offset(jogX, y))
+                    drawCircle(nodeColor, radius = 2.0f, center = Offset(jogEndX, nextY))
+                    drawCircle(Color.Black.copy(alpha = scaledAlpha(0.45f)), radius = 0.85f, center = Offset(jogX, y))
                 }
             }
         }
