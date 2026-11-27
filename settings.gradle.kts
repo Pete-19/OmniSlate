@@ -23,4 +23,6 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "PhaseShift"
+include(":shared")
 include(":app")
+include(":desktop")

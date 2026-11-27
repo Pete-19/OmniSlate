@@ -3843,7 +3843,8 @@ private fun BattlefieldCardTile(
         }
 
         // Cockatrice Annotation Ribbon (Bottom-Start or Center)
-        if (!card.annotation.isNullOrBlank()) {
+        val cardAnnotation = card.annotation
+        if (!cardAnnotation.isNullOrBlank()) {
             Surface(
                 color = ArenaGoldContainer.copy(alpha = 0.92f),
                 shape = RoundedCornerShape(3.dp),
@@ -3852,7 +3853,7 @@ private fun BattlefieldCardTile(
                     .padding(2.dp)
             ) {
                 Text(
-                    text = card.annotation,
+                    text = cardAnnotation,
                     fontSize = 6.5.sp,
                     fontWeight = FontWeight.Bold,
                     color = ArenaGold,

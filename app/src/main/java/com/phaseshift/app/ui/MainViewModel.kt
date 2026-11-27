@@ -18,6 +18,7 @@ import com.phaseshift.app.data.network.NetworkEnvelope
 import com.phaseshift.app.data.network.PeerSeatState
 import com.phaseshift.app.data.network.PeerSeatStatus
 import com.phaseshift.app.data.network.PublicDeckSummary
+import com.phaseshift.app.data.network.fromEditorEntries
 import com.phaseshift.app.data.network.ResumeSeatVerification
 import com.phaseshift.app.data.network.RoomChatMessage
 import com.phaseshift.app.data.network.RoomPhase
@@ -733,8 +734,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     pruneAcknowledgedGuestActions(applied.clientActionId)
                 }
                 _activeMatchState.value = applyPendingGuestActions(nextAuth)
-                val flushNow = applied.action is GameAction.ConcedePlayer ||
-                    (applied.action is GameAction.AdvancePhase && applied.action.passTurn)
+                val appliedAction = applied.action
+                val flushNow = appliedAction is GameAction.ConcedePlayer ||
+                    (appliedAction is GameAction.AdvancePhase && appliedAction.passTurn)
                 scheduleDebouncedSaveMatch(nextAuth, immediate = flushNow)
             }
         },
@@ -3509,10 +3511,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     senderSeatId = targetSeatId
                 )
             }
-            if (!update.chatMessage.isNullOrBlank()) {
+            val incomingChat = update.chatMessage
+            if (!incomingChat.isNullOrBlank()) {
                 appendRoomChatOnHost(
                     senderName = guestDisplay,
-                    text = update.chatMessage.take(180),
+                    text = incomingChat.take(180),
                     isSystemEvent = false,
                     senderSeatId = targetSeatId
                 )

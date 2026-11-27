@@ -615,16 +615,17 @@ internal fun RoomSeatCard(
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    if (!seat.isHost && seat.isConnected && !seat.transportLabel.isNullOrBlank()) {
+                    val transport = seat.transportLabel
+                    if (!seat.isHost && seat.isConnected && !transport.isNullOrBlank()) {
                         ArenaStatusPill(
                             text = when {
-                                seat.transportLabel.contains("WebRTC", ignoreCase = true) -> "WebRTC"
-                                seat.transportLabel.contains("Wi-Fi", ignoreCase = true) -> "Wi-Fi"
+                                transport.contains("WebRTC", ignoreCase = true) -> "WebRTC"
+                                transport.contains("Wi-Fi", ignoreCase = true) -> "Wi-Fi"
                                 else -> "Relay"
                             },
                             color = when {
-                                seat.transportLabel.contains("WebRTC", ignoreCase = true) ||
-                                    seat.transportLabel.contains("Wi-Fi", ignoreCase = true) -> MaterialTheme.colorScheme.tertiary
+                                transport.contains("WebRTC", ignoreCase = true) ||
+                                    transport.contains("Wi-Fi", ignoreCase = true) -> MaterialTheme.colorScheme.tertiary
                                 else -> MaterialTheme.colorScheme.secondary
                             }
                         )
@@ -978,9 +979,10 @@ internal fun DeckProfileDialog(
                                     fontWeight = FontWeight.Bold
                                 )
                                 ManaCostPipsRow(manaCost = summary.commanderManaCost, pipSize = 14.dp)
-                                if (!summary.commanderTypeLine.isNullOrBlank()) {
+                                val commanderType = summary.commanderTypeLine
+                                if (!commanderType.isNullOrBlank()) {
                                     Text(
-                                        text = summary.commanderTypeLine,
+                                        text = commanderType,
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.secondary
                                     )

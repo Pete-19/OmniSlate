@@ -2735,7 +2735,7 @@ internal fun SavedDeckLargeCard(
                                     modifier = Modifier.size(14.dp)
                                 )
                                 Text(
-                                    text = deck.commanderName,
+                                    text = deck.commanderName.orEmpty(),
                                     style = MaterialTheme.typography.labelMedium,
                                     fontWeight = FontWeight.Bold,
                                     color = MaterialTheme.colorScheme.onSurface,
