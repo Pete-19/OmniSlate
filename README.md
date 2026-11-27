@@ -4,6 +4,16 @@
 
 ---
 
+## Download
+
+Grab the latest pre-built Android APK from the [GitHub Releases](https://github.com/Pete-19/OmniSlate/releases/latest) page:
+
+1. Download the `OmniSlate-v*.apk` file on your Android device (Android 8.0 / API 26 or newer).
+2. Open the downloaded `.apk` and allow installation from your browser/file manager if prompted.
+3. Launch **OmniSlate** — on first launch, sync the Scryfall Oracle database from the home screen to enable offline card lookup and deck imports.
+
+---
+
 ## Features
 
 ### Tabletop Sandbox & Match Engine
