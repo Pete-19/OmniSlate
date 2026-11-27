@@ -22,7 +22,7 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "PhaseShift"
+rootProject.name = "OmniSlate"
 include(":shared")
 include(":app")
 include(":desktop")

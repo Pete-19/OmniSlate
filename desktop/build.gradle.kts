@@ -39,14 +39,14 @@ dependencies {
 
 compose.desktop {
     application {
-        mainClass = "com.phaseshift.desktop.MainKt"
+        mainClass = "com.omnislate.desktop.MainKt"
 
         nativeDistributions {
             targetFormats(TargetFormat.Dmg, TargetFormat.Msi, TargetFormat.Deb)
-            packageName = "PhaseShift"
+            packageName = "OmniSlate"
             packageVersion = "1.0.0"
-            description = "PhaseShift MTG Tabletop — Desktop Edition"
-            vendor = "PhaseShift"
+            description = "OmniSlate MTG Tabletop — Desktop Edition"
+            vendor = "OmniSlate"
         }
     }
 }

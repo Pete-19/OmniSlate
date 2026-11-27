@@ -6,13 +6,13 @@ plugins {
 }
 
 android {
-    namespace = "com.phaseshift.app"
+    namespace = "com.omnislate.app"
     compileSdk {
         version = release(37)
     }
 
     defaultConfig {
-        applicationId = "com.phaseshift.app"
+        applicationId = "com.omnislate.app"
         minSdk = 26
         targetSdk = 37
         versionCode = 1
