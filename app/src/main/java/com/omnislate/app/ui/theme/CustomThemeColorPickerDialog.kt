@@ -26,6 +26,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
@@ -185,6 +186,7 @@ fun CustomThemeColorPickerDialog(
     var statusNote by remember { mutableStateOf<String?>(null) }
     var showSaveSlotInput by remember { mutableStateOf(false) }
     var saveSlotNameDraft by remember { mutableStateOf("") }
+    var slotPendingDeletion by remember { mutableStateOf<SavedCustomThemeSlot?>(null) }
     // Collapsible sections inside Color Picker to keep the editor clean
     var textureExpanded by remember { mutableStateOf(false) }
     var factionsExpanded by remember { mutableStateOf(false) }
@@ -969,8 +971,7 @@ fun CustomThemeColorPickerDialog(
                                                 modifier = Modifier
                                                     .clip(CircleShape)
                                                     .clickable {
-                                                        onDeleteCustomThemeSlot(slot.id)
-                                                        statusNote = "Removed slot \"${slot.name}\""
+                                                        slotPendingDeletion = slot
                                                     }
                                                     .padding(horizontal = 3.dp)
                                             )
@@ -1041,6 +1042,47 @@ fun CustomThemeColorPickerDialog(
                 }
             }
         }
+    }
+
+    val pendingDeleteSlot = slotPendingDeletion
+    if (pendingDeleteSlot != null) {
+        AlertDialog(
+            onDismissRequest = { slotPendingDeletion = null },
+            title = {
+                Text(
+                    text = "Delete Theme \"${pendingDeleteSlot.name}\"?",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Text(
+                    text = "Permanently remove this saved custom theme preset?",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onDeleteCustomThemeSlot(pendingDeleteSlot.id)
+                        statusNote = "Removed slot \"${pendingDeleteSlot.name}\""
+                        slotPendingDeletion = null
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError
+                    )
+                ) {
+                    Text("Delete Theme", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { slotPendingDeletion = null }) {
+                    Text("Cancel")
+                }
+            }
+        )
     }
 }
 

@@ -3764,6 +3764,7 @@ private fun AppSettingsDialog(
 ) {
     var copiedFriendCode by remember { mutableStateOf(false) }
     var cacheStatusMessage by remember { mutableStateOf<String?>(null) }
+    var showClearCacheConfirm by remember { mutableStateOf(false) }
 
     var backupExpanded by rememberSaveable { mutableStateOf(false) }
     var profileExpanded by rememberSaveable { mutableStateOf(false) }
@@ -4516,9 +4517,7 @@ private fun AppSettingsDialog(
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                         OutlinedButton(
-                            onClick = {
-                                onClearImageCache { msg -> cacheStatusMessage = msg }
-                            },
+                            onClick = { showClearCacheConfirm = true },
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(38.dp)
@@ -4619,6 +4618,45 @@ private fun AppSettingsDialog(
 
     if (showLicensesDialog) {
         OpenSourceLicensesDialog(onDismiss = { showLicensesDialog = false })
+    }
+
+    if (showClearCacheConfirm) {
+        AlertDialog(
+            onDismissRequest = { showClearCacheConfirm = false },
+            title = {
+                Text(
+                    text = "Clear Card Image Cache?",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Text(
+                    text = "Remove all offline cached card art? Card images will need to be re-downloaded when viewed.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showClearCacheConfirm = false
+                        onClearImageCache { msg -> cacheStatusMessage = msg }
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError
+                    )
+                ) {
+                    Text("Clear Cache", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearCacheConfirm = false }) {
+                    Text("Cancel")
+                }
+            }
+        )
     }
 }
 

@@ -1925,14 +1925,30 @@ fun TabletopScreen(
                                 ArenaStatusPill(
                                     text = "Return to Room",
                                     color = ArenaCyan,
-                                    onClick = onReturnToRoom
+                                    onClick = {
+                                        pendingConfirm = PendingConfirmation(
+                                            title = "Return All Players to Room?",
+                                            message = "Bring everyone back to the Post-Match Game Room to swap decks, sideboard, or adjust rules?",
+                                            confirmLabel = "Return to Room",
+                                            confirmColor = ArenaCyan,
+                                            onConfirm = onReturnToRoom
+                                        )
+                                    }
                                 )
                             }
                             if (!isGuestPeer) {
                                 ArenaStatusPill(
                                     text = "Rematch",
                                     color = ArenaEmerald,
-                                    onClick = onRestartMatch
+                                    onClick = {
+                                        pendingConfirm = PendingConfirmation(
+                                            title = "Start New Game / Rematch?",
+                                            message = "Reset the board, life totals, and shuffle decks for a fresh match?",
+                                            confirmLabel = "Start Rematch",
+                                            confirmColor = ArenaGold,
+                                            onConfirm = onRestartMatch
+                                        )
+                                    }
                                 )
                             }
                             ArenaStatusPill(

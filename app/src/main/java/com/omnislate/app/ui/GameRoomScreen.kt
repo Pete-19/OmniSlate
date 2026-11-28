@@ -93,6 +93,7 @@ fun GameRoomScreen(
     var showSideboardModal by remember { mutableStateOf(false) }
     var showInviteFriendsDialog by remember { mutableStateOf(false) }
     var inspectedRoomSeat by remember { mutableStateOf<RoomSeatInfo?>(null) }
+    var seatPendingKick by remember { mutableStateOf<RoomSeatInfo?>(null) }
     var showForceLaunchConfirm by remember { mutableStateOf(false) }
     var showResumeWarningConfirm by remember { mutableStateOf(false) }
     var showLeaveRoomConfirm by remember { mutableStateOf(false) }
@@ -431,7 +432,7 @@ fun GameRoomScreen(
                                 canMoveDown = guestIdx >= 0 && guestIdx < guestSeatsOnly.lastIndex,
                                 onMoveUp = { viewModel.moveRoomSeatOrder(seat.seatPlayerId, -1) },
                                 onMoveDown = { viewModel.moveRoomSeatOrder(seat.seatPlayerId, 1) },
-                                onRemoveOrKick = { viewModel.removeOrKickRoomGuestSeat(seat.seatPlayerId) },
+                                onRemoveOrKick = { seatPendingKick = seat },
                                 onReinviteSeat = { viewModel.reinviteResumedMatchSeat(seat.seatPlayerId) },
                                 onInspectDeck = { inspectedRoomSeat = it }
                             )
@@ -955,6 +956,46 @@ fun GameRoomScreen(
             seat = targetSeat,
             canViewFullCardList = canViewFull,
             onDismiss = { inspectedRoomSeat = null }
+        )
+    }
+
+    val pendingKickSeat = seatPendingKick
+    if (pendingKickSeat != null) {
+        AlertDialog(
+            onDismissRequest = { seatPendingKick = null },
+            title = {
+                Text(
+                    text = "Remove \"${pendingKickSeat.displayName}\" from Room?",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Text(
+                    text = "This will disconnect ${pendingKickSeat.displayName} from the current Game Room.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        viewModel.removeOrKickRoomGuestSeat(pendingKickSeat.seatPlayerId)
+                        seatPendingKick = null
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError
+                    )
+                ) {
+                    Text("Remove Player", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { seatPendingKick = null }) {
+                    Text("Cancel")
+                }
+            }
         )
     }
 

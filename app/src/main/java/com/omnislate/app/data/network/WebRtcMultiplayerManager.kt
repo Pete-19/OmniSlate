@@ -2198,14 +2198,21 @@ class WebRtcMultiplayerManager(
         }
 
         val senderCode = FriendsRepository.normalizeFriendCode(packet.senderCode)
-        if (senderCode.isNotEmpty()) {
+        val isMailboxPacket = packet.type == "FRIEND_REQUEST" ||
+            packet.type == "FRIEND_ACCEPT" ||
+            packet.type == "FRIEND_DENY"
+        if (senderCode.isNotEmpty() && !isMailboxPacket) {
             val isPresencePacket = packet.type == "HELLO" || packet.type == "HELLO_ACK" ||
                 packet.type == "INVITE" || packet.type == "AUTO_OFFER"
             _onlineFriends.update { current ->
                 val existing = current[senderCode]
                 current + (senderCode to FriendOnlineStatus(
                     friendCode = senderCode,
-                    displayName = packet.senderName.ifBlank { existing?.displayName ?: "Friend $senderCode" },
+                    displayName = FriendsRepository.pickBetterDisplayName(
+                        existing = existing?.displayName,
+                        incoming = packet.senderName,
+                        fallback = "Friend $senderCode"
+                    ),
                     isOnline = true,
                     isSameWifiLan = packet.lanIp != null && existing?.isSameWifiLan == true,
                     lanIp = packet.lanIp ?: existing?.lanIp,
@@ -2293,6 +2300,14 @@ class WebRtcMultiplayerManager(
             }
             "FRIEND_ACCEPT" -> {
                 if (senderCode.isNotEmpty()) {
+                    val myCode = _localFriendCode.value
+                    if (myCode.isNotEmpty()) {
+                        // Consume & clear the retained mailbox slot so stale old FRIEND_ACCEPT packets
+                        // never replay on future app launches and overwrite newer display names!
+                        scope.launch {
+                            mqttSignalClient.clearRetained(friendRequestMailboxTopic(myCode, senderCode))
+                        }
+                    }
                     onFriendRequestAccepted(senderCode, packet.senderName, packet.lanIp)
                 }
             }
@@ -3053,7 +3068,11 @@ class WebRtcMultiplayerManager(
                                 val prev = map[senderCode]
                                 map + (senderCode to FriendOnlineStatus(
                                     friendCode = senderCode,
-                                    displayName = parsed.senderName,
+                                    displayName = FriendsRepository.pickBetterDisplayName(
+                                        existing = prev?.displayName,
+                                        incoming = parsed.senderName,
+                                        fallback = "Friend $senderCode"
+                                    ),
                                     isOnline = true,
                                     isSameWifiLan = true,
                                     lanIp = senderIp,

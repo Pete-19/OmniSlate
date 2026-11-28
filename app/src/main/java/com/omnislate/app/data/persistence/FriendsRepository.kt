@@ -100,7 +100,11 @@ class FriendsRepository(rootDir: File) {
             val prev = current[existingIdx]
             current[existingIdx] = prev.copy(
                 friendCode = code,
-                displayName = displayName.trim().ifEmpty { prev.displayName },
+                displayName = pickBetterDisplayName(
+                    existing = prev.displayName,
+                    incoming = displayName,
+                    fallback = prev.displayName
+                ),
                 lastKnownLanIp = lastKnownLanIp ?: prev.lastKnownLanIp,
                 status = status ?: prev.status
             )
@@ -134,12 +138,11 @@ class FriendsRepository(rootDir: File) {
         if (existingIdx < 0) return@withContext current
 
         val prev = current[existingIdx]
-        val cleanName = displayName.trim()
-        val updatedName = if (cleanName.isNotEmpty() && !cleanName.startsWith("Player (", ignoreCase = true)) {
-            cleanName
-        } else {
-            prev.displayName
-        }
+        val updatedName = pickBetterDisplayName(
+            existing = prev.displayName,
+            incoming = displayName,
+            fallback = prev.displayName
+        )
         current[existingIdx] = prev.copy(
             displayName = updatedName,
             lastKnownLanIp = lastKnownLanIp ?: prev.lastKnownLanIp
@@ -177,7 +180,11 @@ class FriendsRepository(rootDir: File) {
             }
             current[existingIdx] = prev.copy(
                 friendCode = code,
-                displayName = displayName.trim().ifEmpty { prev.displayName },
+                displayName = pickBetterDisplayName(
+                    existing = prev.displayName,
+                    incoming = displayName,
+                    fallback = prev.displayName
+                ),
                 lastKnownLanIp = lastKnownLanIp ?: prev.lastKnownLanIp,
                 status = nextStatus
             )
@@ -207,9 +214,12 @@ class FriendsRepository(rootDir: File) {
         val existingIdx = current.indexOfFirst { it.friendCode.equals(code, ignoreCase = true) }
         if (existingIdx >= 0) {
             val prev = current[existingIdx]
-            val cleanName = displayName?.trim()?.takeIf { it.isNotEmpty() }
             current[existingIdx] = prev.copy(
-                displayName = cleanName ?: prev.displayName,
+                displayName = pickBetterDisplayName(
+                    existing = prev.displayName,
+                    incoming = displayName,
+                    fallback = prev.displayName
+                ),
                 lastKnownLanIp = lastKnownLanIp ?: prev.lastKnownLanIp,
                 status = FriendRelationStatus.CONFIRMED
             )
@@ -248,6 +258,34 @@ class FriendsRepository(rootDir: File) {
                     append(CODE_ALPHABET[Random.nextInt(CODE_ALPHABET.length)])
                 }
             }
+        }
+
+        fun isPlaceholderDisplayName(name: String?): Boolean {
+            val trimmed = name?.trim().orEmpty()
+            if (trimmed.isEmpty()) return true
+            if (trimmed.equals("Player", ignoreCase = true)) return true
+            if (trimmed.equals("Player 1", ignoreCase = true)) return true
+            if (trimmed.startsWith("Player (", ignoreCase = true)) return true
+            if (trimmed.startsWith("Friend ", ignoreCase = true)) return true
+            return false
+        }
+
+        /**
+         * Picks the best display name without ever letting a default placeholder
+         * ("Player", "Player 1", "Player (CODE)", "Friend CODE") overwrite a real saved name.
+         */
+        fun pickBetterDisplayName(
+            existing: String?,
+            incoming: String?,
+            fallback: String
+        ): String {
+            val cleanIncoming = incoming?.trim().orEmpty()
+            val cleanExisting = existing?.trim().orEmpty()
+            if (!isPlaceholderDisplayName(cleanIncoming)) return cleanIncoming
+            if (!isPlaceholderDisplayName(cleanExisting)) return cleanExisting
+            if (cleanIncoming.isNotEmpty()) return cleanIncoming
+            if (cleanExisting.isNotEmpty()) return cleanExisting
+            return fallback
         }
     }
 }

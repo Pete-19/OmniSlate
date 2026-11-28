@@ -109,6 +109,8 @@ fun MultiplayerLobbyScreen(
     var newFriendCodeInput by remember { mutableStateOf("") }
     var copiedMyCode by remember { mutableStateOf(false) }
     var showAddFriendForm by remember { mutableStateOf(false) }
+    var friendPendingRemoval by remember { mutableStateOf<SavedFriend?>(null) }
+    var matchPendingDeletion by remember { mutableStateOf<MatchSummary?>(null) }
 
     val hasSavedCustomName = remember(localPlayerName) {
         val trimmed = localPlayerName.trim()
@@ -624,7 +626,7 @@ fun MultiplayerLobbyScreen(
                                 onConfirmRequest = { viewModel.confirmFriendRequest(friend.friendCode) },
                                 onDenyOrCancelRequest = { viewModel.denyOrCancelFriendRequest(friend.friendCode) },
                                 onResendRequest = { viewModel.addFriendByCode(friend.friendCode) },
-                                onRemove = { viewModel.removeSavedFriend(friend.friendCode) }
+                                onRemove = { friendPendingRemoval = friend }
                             )
                         }
                     }
@@ -687,7 +689,7 @@ fun MultiplayerLobbyScreen(
                                 onSmartResume = { viewModel.smartResumeMultiplayerMatch(summary.matchId) },
                                 onHostInstead = { viewModel.openSavedMatchInHostLobby(summary.matchId) },
                                 onCancelWait = viewModel::cancelWaitingToJoinResumedMatch,
-                                onDelete = { viewModel.deleteSavedMatch(summary.matchId) }
+                                onDelete = { matchPendingDeletion = summary }
                             )
                         }
                     }
@@ -736,6 +738,101 @@ fun MultiplayerLobbyScreen(
             }
         )
     }
+
+    val pendingRemoveFriend = friendPendingRemoval
+    if (pendingRemoveFriend != null) {
+        val resolvedName = com.omnislate.app.data.persistence.FriendsRepository.pickBetterDisplayName(
+            existing = pendingRemoveFriend.displayName,
+            incoming = onlineFriends[pendingRemoveFriend.friendCode.uppercase()]?.displayName,
+            fallback = pendingRemoveFriend.displayName
+        )
+        AlertDialog(
+            onDismissRequest = { friendPendingRemoval = null },
+            title = {
+                Text(
+                    text = "Remove \"$resolvedName\" from Friends?",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Text(
+                    text = "Remove $resolvedName (${pendingRemoveFriend.friendCode}) from your friends list? You'll need to re-add their friend code to invite or reconnect with them later.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        viewModel.removeSavedFriend(pendingRemoveFriend.friendCode)
+                        friendPendingRemoval = null
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError
+                    )
+                ) {
+                    Text("Remove Friend", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { friendPendingRemoval = null }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+
+    val pendingDeleteMatch = matchPendingDeletion
+    if (pendingDeleteMatch != null) {
+        val playersLabel = pendingDeleteMatch.playerSeats
+            .map { it.name }
+            .ifEmpty { pendingDeleteMatch.playerNames }
+            .joinToString(" vs. ")
+        AlertDialog(
+            onDismissRequest = { matchPendingDeletion = null },
+            title = {
+                Text(
+                    text = "Delete Saved Match?",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Text(
+                    text = "Permanently delete \"$playersLabel\" (Turn ${pendingDeleteMatch.turnNumber} • #${pendingDeleteMatch.matchId}) from your saved matches? This cannot be undone.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        viewModel.deleteSavedMatch(pendingDeleteMatch.matchId)
+                        matchPendingDeletion = null
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError
+                    )
+                ) {
+                    Icon(
+                        imageVector = ArenaIcons.Trash,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Delete Match", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { matchPendingDeletion = null }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
 }
 
 @Composable
@@ -775,8 +872,11 @@ private fun SavedFriendDirectoryRow(
         }
     }
 
-    val resolvedFriendName = onlineStatus?.displayName?.trim()?.takeIf { it.isNotEmpty() }
-        ?: friend.displayName
+    val resolvedFriendName = com.omnislate.app.data.persistence.FriendsRepository.pickBetterDisplayName(
+        existing = friend.displayName,
+        incoming = onlineStatus?.displayName,
+        fallback = friend.displayName
+    )
 
     val avatarInitial = resolvedFriendName.trim().firstOrNull()?.uppercaseChar()?.toString() ?: "?"
 

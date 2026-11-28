@@ -1121,4 +1121,25 @@ class MultiplayerScalingUnitTest {
 
         assertTrue(decoded[3] is com.omnislate.app.data.network.Mqtt311Codec.DecodedPacket.PingResp)
     }
+
+    @Test
+    fun friendsRepository_preservesRealDisplayNameAgainstPlaceholderOverwrites() {
+        val repo = com.omnislate.app.data.persistence.FriendsRepository
+        assertTrue(repo.isPlaceholderDisplayName(""))
+        assertTrue(repo.isPlaceholderDisplayName("Player"))
+        assertTrue(repo.isPlaceholderDisplayName("Player 1"))
+        assertTrue(repo.isPlaceholderDisplayName("Player (K7M9P2)"))
+        assertTrue(repo.isPlaceholderDisplayName("Friend K7M9P2"))
+        assertFalse(repo.isPlaceholderDisplayName("Alex"))
+
+        // Real saved name must never be overwritten by generic placeholders
+        assertEquals("Alex", repo.pickBetterDisplayName("Alex", "Player 1", "Friend K7M9P2"))
+        assertEquals("Alex", repo.pickBetterDisplayName("Alex", "Player", "Friend K7M9P2"))
+        assertEquals("Alex", repo.pickBetterDisplayName("Alex", "Player (K7M9P2)", "Friend K7M9P2"))
+        assertEquals("Alex", repo.pickBetterDisplayName("Alex", "", "Friend K7M9P2"))
+
+        // Real incoming name upgrades a placeholder OR updates to a new real name
+        assertEquals("Alex", repo.pickBetterDisplayName("Player (K7M9P2)", "Alex", "Friend K7M9P2"))
+        assertEquals("Alex Prime", repo.pickBetterDisplayName("Alex", "Alex Prime", "Friend K7M9P2"))
+    }
 }

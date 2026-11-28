@@ -25,6 +25,9 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
@@ -33,6 +36,7 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.material3.dynamicLightColorScheme
@@ -1931,6 +1935,7 @@ fun ThemeAppearanceSelectorSection(
     compact: Boolean = false
 ) {
     var colorPickerTarget by remember { mutableStateOf<CustomThemeEditorTarget?>(null) }
+    var showClearPlaymatConfirm by remember { mutableStateOf(false) }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var isExtractingArtPalette by remember { mutableStateOf(false) }
@@ -2207,7 +2212,7 @@ fun ThemeAppearanceSelectorSection(
                         }
                         if (!customPlaymatPath.isNullOrBlank()) {
                             OutlinedButton(
-                                onClick = onClearCustomPlaymatPhoto,
+                                onClick = { showClearPlaymatConfirm = true },
                                 modifier = Modifier.height(36.dp),
                                 contentPadding = PaddingValues(horizontal = 10.dp)
                             ) {
@@ -2651,6 +2656,45 @@ fun ThemeAppearanceSelectorSection(
                     colorPickerTarget = null
                 },
                 onDismiss = { colorPickerTarget = null }
+            )
+        }
+
+        if (showClearPlaymatConfirm) {
+            AlertDialog(
+                onDismissRequest = { showClearPlaymatConfirm = false },
+                title = {
+                    Text(
+                        text = "Remove Custom Playmat?",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold
+                    )
+                },
+                text = {
+                    Text(
+                        text = "Clear your saved custom playmat photo? You can choose a new photo anytime.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            showClearPlaymatConfirm = false
+                            onClearCustomPlaymatPhoto()
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.error,
+                            contentColor = MaterialTheme.colorScheme.onError
+                        )
+                    ) {
+                        Text("Remove Playmat", fontWeight = FontWeight.Bold)
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showClearPlaymatConfirm = false }) {
+                        Text("Cancel")
+                    }
+                }
             )
         }
     }

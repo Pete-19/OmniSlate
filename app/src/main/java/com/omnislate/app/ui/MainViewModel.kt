@@ -1695,7 +1695,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun saveAndEquipEditorDeck() {
+    fun saveEditorDeck() {
         val entries = _deckEditorEntries.value.filter { it.quantity > 0 }
         val cleanName = _deckEditorName.value.trim().ifEmpty { "Custom Deck" }
         val chosenFormat = _deckEditorFormat.value
@@ -1705,14 +1705,132 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         viewModelScope.launch {
             val serialized = DeckSerializer.toPlaintext(deckName = cleanName, entries = entries)
-            applyAndPersistImportedDeck(
-                rawContent = serialized,
-                fallbackDeckName = cleanName,
-                sourceLabel = "Deck Builder",
-                explicitFormatOverride = chosenFormat
+            val parsed = deckParser.parse(serialized)
+            val totalCount = parsed.totalResolvedCount + parsed.unrecognizedCards.sumOf { it.quantity }
+            if (totalCount == 0) {
+                _deckEditorStatus.value = "Add at least 1 valid card before saving."
+                return@launch
+            }
+
+            val explicitCommanders = (
+                parsed.commanderCards.map { it.card.name } +
+                    parsed.unrecognizedCards.filter { it.zone == DeckZone.COMMANDER }.map { it.name }
+                ).distinctBy { it.lowercase() }
+            val chosenCommander = when {
+                explicitCommanders.isNotEmpty() -> explicitCommanders.joinToString(" & ")
+                else -> parsed.resolvedCards.firstOrNull {
+                    it.card.typeLine.contains("Legendary", ignoreCase = true)
+                }?.card?.name
+            }
+
+            val existingDeck = _savedDecks.value
+                .firstOrNull { it.name.equals(cleanName, ignoreCase = true) }
+            val existingId = existingDeck?.deckId
+                ?: UUID.randomUUID().toString().take(8)
+
+            val editorList = DeckSerializer.fromParseResult(parsed)
+            val summary = PublicDeckSummary.fromEditorEntries(
+                deckName = cleanName,
+                formatLabel = chosenFormat.shortLabel,
+                entries = editorList
             )
+            val spotlightUri = summary.commanderImageUri
+                ?: editorList.firstOrNull { it.card?.imageUriNormal != null }?.card?.imageUriNormal
+            val (embeddedCoverName, embeddedCoverUri) =
+                UserDeckBackupManager.extractCoverCardMetadata(serialized)
+
+            val savedDeck = SavedDeck(
+                deckId = existingId,
+                name = cleanName,
+                commanderName = chosenCommander,
+                rawContent = serialized,
+                formatLabel = chosenFormat.shortLabel,
+                cardCount = totalCount,
+                commanderImageUri = spotlightUri,
+                colorIdentity = summary.colorIdentity,
+                averageCmc = summary.averageCmc,
+                mainboardCount = summary.mainboardCount,
+                sideboardCount = summary.sideboardCount,
+                creatureCount = summary.creatureCount,
+                spellCount = summary.spellCount,
+                artifactEnchantmentCount = summary.artifactEnchantmentCount,
+                landCount = summary.landCount,
+                coverCardName = existingDeck?.coverCardName ?: embeddedCoverName,
+                coverCardImageUri = existingDeck?.coverCardImageUri ?: embeddedCoverUri,
+                preferredTabletopThemeId = existingDeck?.preferredTabletopThemeId,
+                preferredPlaymatPattern = existingDeck?.preferredPlaymatPattern,
+                preferredCardSleeveId = existingDeck?.preferredCardSleeveId,
+                preferredCustomThemeSlotId = existingDeck?.preferredCustomThemeSlotId
+            )
+            persistenceRepository.saveDeck(savedDeck)
+            _savedDecks.value = persistenceRepository.listSavedDecks()
+            viewModelScope.launch {
+                userDeckBackupManager.backupDeck(savedDeck)
+            }
+            _deckEditorName.value = cleanName
+            _deckEditorFormat.value = chosenFormat
+            _deckEditorEntries.value = editorList
+
+            // If this deck is already the currently equipped deck, keep the equipped copy up to date too
+            if (_deckNameInput.value.equals(cleanName, ignoreCase = true)) {
+                _deckInput.value = serialized
+                _deckParseResult.value = parsed
+                _selectedCommanderName.value = chosenCommander
+                _sessionSideboardEntries.value = editorList
+                _hasSessionSideboardSwaps.value = false
+                refreshLocalDeckSummaryAndSyncRoom(deckChanged = true)
+            }
             _deckEditorStatus.value =
-                "Saved & equipped \"$cleanName\" (${entries.sumOf { it.quantity }} cards • ${chosenFormat.shortLabel})"
+                "Saved \"$cleanName\" ($totalCount cards • ${chosenFormat.shortLabel}) to Deck Library"
+        }
+    }
+
+    fun equipEditorDeck() {
+        val entries = _deckEditorEntries.value.filter { it.quantity > 0 }
+        val cleanName = _deckEditorName.value.trim().ifEmpty { "Custom Deck" }
+        val chosenFormat = _deckEditorFormat.value
+        if (entries.isEmpty()) {
+            _deckEditorStatus.value = "Add at least 1 card before equipping."
+            return
+        }
+        viewModelScope.launch {
+            val serialized = DeckSerializer.toPlaintext(deckName = cleanName, entries = entries)
+            val parsed = deckParser.parse(serialized)
+            val totalCount = parsed.totalResolvedCount + parsed.unrecognizedCards.sumOf { it.quantity }
+            if (totalCount == 0) {
+                _deckEditorStatus.value = "Add at least 1 valid card before equipping."
+                return@launch
+            }
+
+            val explicitCommanders = (
+                parsed.commanderCards.map { it.card.name } +
+                    parsed.unrecognizedCards.filter { it.zone == DeckZone.COMMANDER }.map { it.name }
+                ).distinctBy { it.lowercase() }
+            val chosenCommander = when {
+                explicitCommanders.isNotEmpty() -> explicitCommanders.joinToString(" & ")
+                else -> parsed.resolvedCards.firstOrNull {
+                    it.card.typeLine.contains("Legendary", ignoreCase = true)
+                }?.card?.name
+            }
+
+            val editorList = DeckSerializer.fromParseResult(parsed)
+            _deckInput.value = serialized
+            _deckParseResult.value = parsed
+            _deckNameInput.value = cleanName
+            _selectedCommanderName.value = chosenCommander
+            if (_selectedCard.value == null) {
+                _selectedCard.value = parsed.resolvedCards.firstOrNull()?.card
+            }
+            _sessionSideboardEntries.value = editorList
+            _hasSessionSideboardSwaps.value = false
+
+            _savedDecks.value
+                .firstOrNull { it.name.equals(cleanName, ignoreCase = true) }
+                ?.let { persistenceRepository.saveLastUsedDeckId(it.deckId) }
+
+            refreshLocalDeckSummaryAndSyncRoom(deckChanged = true)
+            _deckEditorStatus.value =
+                "Equipped \"$cleanName\" for Solo & Multiplayer ($totalCount cards • ${chosenFormat.shortLabel})"
         }
     }
 

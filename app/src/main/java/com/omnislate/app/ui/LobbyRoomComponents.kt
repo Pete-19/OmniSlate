@@ -2180,6 +2180,7 @@ internal fun RoomInviteFriendsDialog(
 ) {
     var newFriendCodeInput by remember { mutableStateOf("") }
     var copiedMyCode by remember { mutableStateOf(false) }
+    var friendPendingRemoval by remember { mutableStateOf<SavedFriend?>(null) }
     val scrollState = rememberScrollState()
 
     Dialog(
@@ -2378,7 +2379,7 @@ internal fun RoomInviteFriendsDialog(
                                         onDenyOrCancelRequest = { onDenyOrCancelFriendRequest(friend.friendCode) },
                                         onResendRequest = { onAddFriendByCode(friend.friendCode) },
                                         onInviteAndConnect = { onInviteAndConnectFriend(friend) },
-                                        onRemove = { onRemoveFriend(friend.friendCode) }
+                                        onRemove = { friendPendingRemoval = friend }
                                     )
                                 }
                             }
@@ -2387,6 +2388,51 @@ internal fun RoomInviteFriendsDialog(
                 }
             }
         }
+    }
+
+    val pendingRemoveFriend = friendPendingRemoval
+    if (pendingRemoveFriend != null) {
+        val resolvedName = com.omnislate.app.data.persistence.FriendsRepository.pickBetterDisplayName(
+            existing = pendingRemoveFriend.displayName,
+            incoming = onlineFriends[pendingRemoveFriend.friendCode.uppercase()]?.displayName,
+            fallback = pendingRemoveFriend.displayName
+        )
+        AlertDialog(
+            onDismissRequest = { friendPendingRemoval = null },
+            title = {
+                Text(
+                    text = "Remove \"$resolvedName\" from Friends?",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Text(
+                    text = "Remove $resolvedName (${pendingRemoveFriend.friendCode}) from your friends list? You'll need to re-add their friend code to invite or reconnect with them later.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onRemoveFriend(pendingRemoveFriend.friendCode)
+                        friendPendingRemoval = null
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError
+                    )
+                ) {
+                    Text("Remove Friend", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { friendPendingRemoval = null }) {
+                    Text("Cancel")
+                }
+            }
+        )
     }
 }
 
@@ -2428,8 +2474,11 @@ internal fun RoomFriendInviteRow(
         }
     }
 
-    val resolvedFriendName = onlineStatus?.displayName?.trim()?.takeIf { it.isNotEmpty() }
-        ?: friend.displayName
+    val resolvedFriendName = com.omnislate.app.data.persistence.FriendsRepository.pickBetterDisplayName(
+        existing = friend.displayName,
+        incoming = onlineStatus?.displayName,
+        fallback = friend.displayName
+    )
     val avatarInitial = resolvedFriendName.trim().firstOrNull()?.uppercaseChar()?.toString() ?: "?"
 
     Surface(
