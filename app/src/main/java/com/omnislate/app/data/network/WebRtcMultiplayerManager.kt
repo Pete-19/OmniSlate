@@ -1,6 +1,7 @@
 package com.omnislate.app.data.network
 
 import android.content.Context
+import com.omnislate.app.data.persistence.FriendRelationStatus
 import com.omnislate.app.data.persistence.FriendsRepository
 import com.omnislate.app.data.persistence.SavedFriend
 import com.omnislate.app.game.model.GameAction
@@ -22,15 +23,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
-import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
-import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
-import okhttp3.Response
-import okhttp3.WebSocket
-import okhttp3.WebSocketListener
 import org.webrtc.DataChannel
 import org.webrtc.IceCandidate
 import org.webrtc.MediaConstraints
@@ -258,10 +251,22 @@ class WebRtcMultiplayerManager(
     private val _waitingToJoinResumedMatchId = MutableStateFlow<String?>(null)
     val waitingToJoinResumedMatchId: StateFlow<String?> = _waitingToJoinResumedMatchId.asStateFlow()
 
-    // Inbox WebSocket + Room WebSocket + Unified Bi-Directional LAN TCP sockets
-    private var inboxWebSocket: WebSocket? = null
-    private var activeRoomId: String? = null
-    private var roomWebSocket: WebSocket? = null
+    // Dual-broker MQTT-over-WebSocket signaling + Unified Bi-Directional LAN TCP sockets
+    private val mqttSignalClient: MqttWebSocketSignalClient by lazy {
+        MqttWebSocketSignalClient(
+            okHttpClient = okHttpClient,
+            scope = scope,
+            onMessageReceived = { topic, payloadUtf8, retained ->
+                handleIncomingMqttMessage(topic, payloadUtf8, retained)
+            },
+            onAnyBrokerConnected = {
+                onSignalBrokerConnected()
+            }
+        )
+    }
+    @Volatile private var subscribedInboxCode: String? = null
+    @Volatile private var activeRoomId: String? = null
+    @Volatile private var subscribedRoomTopic: String? = null
 
     private var lanServerSocket: ServerSocket? = null
     private var lanServerPort: Int = 0
@@ -347,8 +352,10 @@ class WebRtcMultiplayerManager(
         val codeChanged = _localFriendCode.value != cleanCode
         _localFriendCode.value = cleanCode
 
-        if (codeChanged || inboxWebSocket == null) {
+        if (codeChanged || subscribedInboxCode != cleanCode) {
             startInboxSubscription(cleanCode)
+        } else {
+            mqttSignalClient.ensureConnected()
         }
         startLanServicesIfNeeded()
         startPresenceHeartbeatWatchdogIfNeeded()
@@ -410,6 +417,7 @@ class WebRtcMultiplayerManager(
         lastSavedFriendsForPing = savedFriends
         val myCode = _localFriendCode.value
         if (myCode.isEmpty()) return
+        mqttSignalClient.ensureConnected()
         val myIp = getLocalIpv4Address()
         val hostedMatchId = effectiveHostedMatchId()
         val isAdvertisingMatch = !hostedMatchId.isNullOrBlank()
@@ -418,7 +426,21 @@ class WebRtcMultiplayerManager(
             sendLanPresenceBroadcast()
             for (friend in savedFriends) {
                 val targetCode = FriendsRepository.normalizeFriendCode(friend.friendCode)
-                if (targetCode.isNotEmpty() && !targetCode.equals(myCode, ignoreCase = true)) {
+                if (targetCode.isEmpty() || targetCode.equals(myCode, ignoreCase = true)) continue
+                if (friend.status == FriendRelationStatus.SENT) {
+                    // Automatically re-deliver pending outgoing friend requests on Scan / reconnect!
+                    val reqPacket = FriendSignalPacket(
+                        packetId = UUID.randomUUID().toString(),
+                        type = "FRIEND_REQUEST",
+                        senderCode = myCode,
+                        senderName = _localDisplayName.value,
+                        targetCode = targetCode,
+                        lanIp = myIp,
+                        lanPort = lanServerPort.takeIf { it > 0 }
+                    )
+                    sendSignalPacketToFriend(targetCode, reqPacket)
+                    publishRetainedFriendMailbox(targetCode, myCode, reqPacket)
+                } else if (friend.status == FriendRelationStatus.CONFIRMED) {
                     sendSignalPacketToFriend(
                         targetFriendCode = targetCode,
                         packet = FriendSignalPacket(
@@ -628,19 +650,23 @@ class WebRtcMultiplayerManager(
         val targetCode = FriendsRepository.normalizeFriendCode(friendCode)
         val myCode = _localFriendCode.value
         if (targetCode.length < 4 || myCode.isEmpty() || targetCode.equals(myCode, ignoreCase = true)) return
+        mqttSignalClient.ensureConnected()
         scope.launch {
-            sendSignalPacketToFriend(
-                targetFriendCode = targetCode,
-                packet = FriendSignalPacket(
-                    packetId = UUID.randomUUID().toString(),
-                    type = "FRIEND_REQUEST",
-                    senderCode = myCode,
-                    senderName = _localDisplayName.value,
-                    targetCode = targetCode,
-                    lanIp = getLocalIpv4Address(),
-                    lanPort = lanServerPort.takeIf { it > 0 }
-                )
+            val packet = FriendSignalPacket(
+                packetId = UUID.randomUUID().toString(),
+                type = "FRIEND_REQUEST",
+                senderCode = myCode,
+                senderName = _localDisplayName.value,
+                targetCode = targetCode,
+                lanIp = getLocalIpv4Address(),
+                lanPort = lanServerPort.takeIf { it > 0 }
             )
+            // 1. Live inbox delivery (<100ms if friend is online)
+            sendSignalPacketToFriend(targetFriendCode = targetCode, packet = packet)
+            // 2. Retained offline mailbox (delivered automatically the instant friend opens the app!)
+            publishRetainedFriendMailbox(targetCode, myCode, packet)
+            // 3. Same-Wi-Fi LAN UDP delivery (works even without internet)
+            sendLanPacketBroadcast(packet)
         }
     }
 
@@ -648,19 +674,22 @@ class WebRtcMultiplayerManager(
         val targetCode = FriendsRepository.normalizeFriendCode(friendCode)
         val myCode = _localFriendCode.value
         if (targetCode.length < 4 || myCode.isEmpty() || targetCode.equals(myCode, ignoreCase = true)) return
+        mqttSignalClient.ensureConnected()
         scope.launch {
-            sendSignalPacketToFriend(
-                targetFriendCode = targetCode,
-                packet = FriendSignalPacket(
-                    packetId = UUID.randomUUID().toString(),
-                    type = "FRIEND_ACCEPT",
-                    senderCode = myCode,
-                    senderName = _localDisplayName.value,
-                    targetCode = targetCode,
-                    lanIp = getLocalIpv4Address(),
-                    lanPort = lanServerPort.takeIf { it > 0 }
-                )
+            // Clear the incoming retained request slot on our own mailbox
+            mqttSignalClient.clearRetained(friendRequestMailboxTopic(myCode, targetCode))
+            val packet = FriendSignalPacket(
+                packetId = UUID.randomUUID().toString(),
+                type = "FRIEND_ACCEPT",
+                senderCode = myCode,
+                senderName = _localDisplayName.value,
+                targetCode = targetCode,
+                lanIp = getLocalIpv4Address(),
+                lanPort = lanServerPort.takeIf { it > 0 }
             )
+            sendSignalPacketToFriend(targetFriendCode = targetCode, packet = packet)
+            publishRetainedFriendMailbox(targetCode, myCode, packet)
+            sendLanPacketBroadcast(packet)
         }
     }
 
@@ -668,17 +697,20 @@ class WebRtcMultiplayerManager(
         val targetCode = FriendsRepository.normalizeFriendCode(friendCode)
         val myCode = _localFriendCode.value
         if (targetCode.length < 4 || myCode.isEmpty() || targetCode.equals(myCode, ignoreCase = true)) return
+        mqttSignalClient.ensureConnected()
         scope.launch {
-            sendSignalPacketToFriend(
-                targetFriendCode = targetCode,
-                packet = FriendSignalPacket(
-                    packetId = UUID.randomUUID().toString(),
-                    type = "FRIEND_DENY",
-                    senderCode = myCode,
-                    senderName = _localDisplayName.value,
-                    targetCode = targetCode
-                )
+            // Clear any incoming request they left for us AND any pending outgoing request we left for them
+            mqttSignalClient.clearRetained(friendRequestMailboxTopic(myCode, targetCode))
+            mqttSignalClient.clearRetained(friendRequestMailboxTopic(targetCode, myCode))
+            val packet = FriendSignalPacket(
+                packetId = UUID.randomUUID().toString(),
+                type = "FRIEND_DENY",
+                senderCode = myCode,
+                senderName = _localDisplayName.value,
+                targetCode = targetCode
             )
+            sendSignalPacketToFriend(targetFriendCode = targetCode, packet = packet)
+            sendLanPacketBroadcast(packet)
         }
     }
 
@@ -1639,10 +1671,8 @@ class WebRtcMultiplayerManager(
     private fun startPresenceHeartbeatWatchdogIfNeeded() {
         if (presenceWatchdogJob != null) return
         presenceWatchdogJob = scope.launch {
-            var tickCount = 0L
             while (isActive) {
                 delay(PRESENCE_HEARTBEAT_INTERVAL_MS)
-                tickCount += 1L
                 val now = System.currentTimeMillis()
                 when (_role.value) {
                     MultiplayerRole.HOST -> {
@@ -1657,7 +1687,7 @@ class WebRtcMultiplayerManager(
                         }
                         if (expiredAny || localAtTabletop || remotePresentGuestSeats.isNotEmpty()) {
                             recomputeHostPresentPlayerIdsAndBroadcast(
-                                forceRelay = expiredAny || (tickCount % 3L == 0L)
+                                forceRelay = expiredAny
                             )
                         }
                     }
@@ -1679,7 +1709,7 @@ class WebRtcMultiplayerManager(
                                     elapsedMatchSeconds = localMatchElapsedSeconds
                                 ),
                                 senderSeatId = seatId,
-                                forceRelay = hostExpired || (tickCount % 3L == 0L)
+                                forceRelay = hostExpired
                             )
                         }
                     }
@@ -1691,11 +1721,13 @@ class WebRtcMultiplayerManager(
 
     private fun healTransportsIfNeeded() {
         val myCode = _localFriendCode.value
-        if (myCode.isNotEmpty() && inboxWebSocket == null) {
+        if (myCode.isNotEmpty() && subscribedInboxCode != myCode) {
             startInboxSubscription(myCode)
+        } else {
+            mqttSignalClient.ensureConnected()
         }
         val room = activeRoomId
-        if (!room.isNullOrBlank() && roomWebSocket == null) {
+        if (!room.isNullOrBlank() && subscribedRoomTopic != roomTopic(room)) {
             joinSharedRoomWebSocket(room)
         }
         sendLanPresenceBroadcast()
@@ -2073,86 +2105,77 @@ class WebRtcMultiplayerManager(
 
     private fun startInboxSubscription(myFriendCode: String) {
         if (myFriendCode.isEmpty()) return
-        runCatching { inboxWebSocket?.close(1000, "Switching code") }
-        val wsUrl = "wss://ntfy.sh/${inboxTopic(myFriendCode)}/ws"
-        val request = Request.Builder().url(wsUrl).build()
-        inboxWebSocket = okHttpClient.newWebSocket(
-            request,
-            object : WebSocketListener() {
-                override fun onOpen(webSocket: WebSocket, response: Response) {
-                    if (lastSavedFriendsForPing.isNotEmpty()) {
-                        pingSavedFriends(lastSavedFriendsForPing)
-                    } else {
-                        sendLanPresenceBroadcast()
-                    }
-                    val waitingMatchId = _waitingToJoinResumedMatchId.value
-                    if (!waitingMatchId.isNullOrBlank() && waitingResumePeerCodes.isNotEmpty()) {
-                        sendResumeJoinRequestToPeers(
-                            matchId = waitingMatchId,
-                            peerFriendCodes = waitingResumePeerCodes,
-                            localStateVersion = waitingResumeLocalVersion,
-                            localTurnNumber = waitingResumeLocalTurn,
-                            localLastUpdatedMs = waitingResumeLocalLastUpdatedMs
-                        )
-                    }
-                }
+        val prevCode = subscribedInboxCode
+        if (prevCode != null && !prevCode.equals(myFriendCode, ignoreCase = true)) {
+            mqttSignalClient.unsubscribe(inboxTopic(prevCode))
+            mqttSignalClient.unsubscribe(friendRequestWildcardTopic(prevCode))
+        }
+        subscribedInboxCode = myFriendCode
+        mqttSignalClient.start(myFriendCode)
+        mqttSignalClient.subscribe(inboxTopic(myFriendCode))
+        mqttSignalClient.subscribe(friendRequestWildcardTopic(myFriendCode))
+    }
 
-                override fun onMessage(webSocket: WebSocket, text: String) {
-                    handleRawNtfyWsMessage(text)
-                }
-
-                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                    scope.launch {
-                        delay(3_000L)
-                        if (_localFriendCode.value == myFriendCode) {
-                            startInboxSubscription(myFriendCode)
-                        }
-                    }
-                }
-            }
-        )
+    private fun onSignalBrokerConnected() {
+        if (lastSavedFriendsForPing.isNotEmpty()) {
+            pingSavedFriends(lastSavedFriendsForPing)
+        } else {
+            sendLanPresenceBroadcast()
+        }
+        val waitingMatchId = _waitingToJoinResumedMatchId.value
+        if (!waitingMatchId.isNullOrBlank() && waitingResumePeerCodes.isNotEmpty()) {
+            sendResumeJoinRequestToPeers(
+                matchId = waitingMatchId,
+                peerFriendCodes = waitingResumePeerCodes,
+                localStateVersion = waitingResumeLocalVersion,
+                localTurnNumber = waitingResumeLocalTurn,
+                localLastUpdatedMs = waitingResumeLocalLastUpdatedMs
+            )
+        }
     }
 
     private fun joinSharedRoomWebSocket(roomId: String) {
         val cleanRoom = roomId.replace(Regex("[^A-Za-z0-9_-]"), "")
-        if (cleanRoom.isEmpty() || (activeRoomId == cleanRoom && roomWebSocket != null)) return
-        activeRoomId = cleanRoom
-        runCatching { roomWebSocket?.close(1000, "Switching room") }
-        val wsUrl = "wss://ntfy.sh/${roomTopic(cleanRoom)}/ws"
-        val request = Request.Builder().url(wsUrl).build()
-        roomWebSocket = okHttpClient.newWebSocket(
-            request,
-            object : WebSocketListener() {
-                override fun onMessage(webSocket: WebSocket, text: String) {
-                    handleRawNtfyWsMessage(text)
-                }
-
-                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                    scope.launch {
-                        delay(3_000L)
-                        if (activeRoomId == cleanRoom) {
-                            roomWebSocket = null
-                            joinSharedRoomWebSocket(cleanRoom)
-                        }
-                    }
-                }
+        if (cleanRoom.isEmpty()) return
+        val newTopic = roomTopic(cleanRoom)
+        if (activeRoomId == cleanRoom && subscribedRoomTopic == newTopic) {
+            mqttSignalClient.ensureConnected()
+            return
+        }
+        subscribedRoomTopic?.let { oldTopic ->
+            if (oldTopic != newTopic) {
+                mqttSignalClient.unsubscribe(oldTopic)
             }
-        )
+        }
+        activeRoomId = cleanRoom
+        subscribedRoomTopic = newTopic
+        val myCode = _localFriendCode.value
+        if (myCode.isNotEmpty()) {
+            mqttSignalClient.start(myCode)
+        }
+        mqttSignalClient.subscribe(newTopic)
     }
 
-    private fun handleRawNtfyWsMessage(rawJsonLine: String) {
-        val ntfyObj = runCatching { signalJson.parseToJsonElement(rawJsonLine).jsonObject }.getOrNull() ?: return
-        val eventType = ntfyObj["event"]?.jsonPrimitive?.content ?: return
-        if (eventType != "message") return
-        val messageBody = ntfyObj["message"]?.jsonPrimitive?.content ?: return
+    private fun handleIncomingMqttMessage(topic: String, payloadUtf8: String, retained: Boolean) {
+        if (payloadUtf8.isBlank()) return
         val packet = runCatching {
-            signalJson.decodeFromString(FriendSignalPacket.serializer(), messageBody)
+            signalJson.decodeFromString(FriendSignalPacket.serializer(), payloadUtf8)
         }.getOrNull() ?: return
         handleIncomingSignalPacket(packet)
+        // Consume one-shot retained FRIEND_ACCEPT / FRIEND_DENY mailbox notifications once delivered
+        if (retained && topic.contains("/fr/") && (packet.type == "FRIEND_ACCEPT" || packet.type == "FRIEND_DENY")) {
+            mqttSignalClient.clearRetained(topic)
+        }
     }
 
     private fun handleIncomingSignalPacket(packet: FriendSignalPacket) {
-        if (packet.senderCode.equals(_localFriendCode.value, ignoreCase = true)) return
+        val myCode = _localFriendCode.value
+        if (packet.senderCode.equals(myCode, ignoreCase = true)) return
+        if (packet.targetCode.isNotBlank() && myCode.isNotEmpty() &&
+            !packet.targetCode.equals(myCode, ignoreCase = true)
+        ) {
+            return
+        }
         if (!processedPacketIds.add(packet.packetId)) return
 
         // Reassemble chunked packets if type == "CHUNK"
@@ -2910,23 +2933,55 @@ class WebRtcMultiplayerManager(
         postSignalPacketChunked(inboxTopic(cleanTarget), packet)
     }
 
+    private fun publishRetainedFriendMailbox(
+        targetFriendCode: String,
+        senderFriendCode: String,
+        packet: FriendSignalPacket
+    ) {
+        val cleanTarget = FriendsRepository.normalizeFriendCode(targetFriendCode)
+        val cleanSender = FriendsRepository.normalizeFriendCode(senderFriendCode)
+        if (cleanTarget.isEmpty() || cleanSender.isEmpty()) return
+        runCatching {
+            val payloadJson = signalJson.encodeToString(FriendSignalPacket.serializer(), packet)
+            mqttSignalClient.publish(
+                topic = friendRequestMailboxTopic(cleanTarget, cleanSender),
+                payloadUtf8 = payloadJson,
+                retain = true
+            )
+        }
+    }
+
+    private fun sendLanPacketBroadcast(packet: FriendSignalPacket) {
+        runCatching {
+            val bytes = signalJson.encodeToString(FriendSignalPacket.serializer(), packet)
+                .toByteArray(Charsets.UTF_8)
+            DatagramSocket().use { udp ->
+                udp.broadcast = true
+                udp.send(
+                    DatagramPacket(
+                        bytes,
+                        bytes.size,
+                        InetAddress.getByName("255.255.255.255"),
+                        LAN_UDP_PORT
+                    )
+                )
+            }
+        }
+    }
+
     /**
-     * Posts a [FriendSignalPacket] to `ntfy.sh/$topic`.
-     * Automatically splits packets > 2400 characters into numbered `CHUNK` messages so `ntfy.sh`
-     * never converts large `JoinSeat` or `StateSnapshot` packets into file attachments!
+     * Publishes a [FriendSignalPacket] over persistent dual-broker MQTT WebSockets.
+     * Automatically splits oversized packets (> 48 KB) into numbered `CHUNK` messages so even huge
+     * 4-player Commander snapshots deliver cleanly with zero daily rate limits.
      */
     private fun postSignalPacketChunked(topic: String, packet: FriendSignalPacket) {
         scope.launch {
             runCatching {
                 val fullJson = signalJson.encodeToString(FriendSignalPacket.serializer(), packet)
-                if (fullJson.length <= MAX_NTFY_CHUNK_CHARS) {
-                    val request = Request.Builder()
-                        .url("https://ntfy.sh/$topic")
-                        .post(fullJson.toRequestBody("text/plain; charset=utf-8".toMediaType()))
-                        .build()
-                    okHttpClient.newCall(request).execute().close()
+                if (fullJson.length <= MAX_SIGNAL_CHUNK_CHARS) {
+                    mqttSignalClient.publish(topic, fullJson, retain = false)
                 } else {
-                    val chunks = fullJson.chunked(MAX_NTFY_CHUNK_CHARS)
+                    val chunks = fullJson.chunked(MAX_SIGNAL_CHUNK_CHARS)
                     val groupId = packet.packetId
                     for ((idx, piece) in chunks.withIndex()) {
                         val chunkPacket = FriendSignalPacket(
@@ -2942,11 +2997,7 @@ class WebRtcMultiplayerManager(
                             chunkData = piece
                         )
                         val chunkBody = signalJson.encodeToString(FriendSignalPacket.serializer(), chunkPacket)
-                        val request = Request.Builder()
-                            .url("https://ntfy.sh/$topic")
-                            .post(chunkBody.toRequestBody("text/plain; charset=utf-8".toMediaType()))
-                            .build()
-                        okHttpClient.newCall(request).execute().close()
+                        mqttSignalClient.publish(topic, chunkBody, retain = false)
                     }
                 }
             }
@@ -3390,8 +3441,8 @@ class WebRtcMultiplayerManager(
         synchronized(relayLock) {
             pendingRelayPacket = null
         }
-        runCatching { roomWebSocket?.close(1000, "Leaving match") }
-        roomWebSocket = null
+        subscribedRoomTopic?.let { mqttSignalClient.unsubscribe(it) }
+        subscribedRoomTopic = null
         activeRoomId = null
         stopWaitingResumeRetryLoop()
         stopHostResumePresenceLoop()
@@ -3416,10 +3467,16 @@ class WebRtcMultiplayerManager(
     }
 
     private fun inboxTopic(friendCode: String): String =
-        "arena_tabletop_fc_${friendCode.lowercase()}"
+        "omnislate/v1/fc/${friendCode.lowercase()}/inbox"
+
+    private fun friendRequestMailboxTopic(targetCode: String, senderCode: String): String =
+        "omnislate/v1/fc/${targetCode.lowercase()}/fr/${senderCode.lowercase()}"
+
+    private fun friendRequestWildcardTopic(friendCode: String): String =
+        "omnislate/v1/fc/${friendCode.lowercase()}/fr/+"
 
     private fun roomTopic(roomId: String): String =
-        "arena_tabletop_rm_${roomId.lowercase()}"
+        "omnislate/v1/rm/${roomId.lowercase()}"
 
     private fun getLocalIpv4Address(): String? {
         return runCatching {
@@ -3448,7 +3505,7 @@ class WebRtcMultiplayerManager(
         private const val DATA_CHANNEL_LABEL = "mtg-sync"
         private const val ICE_GATHER_TIMEOUT_MS = 1_800L
         private const val LAN_UDP_PORT = 45454
-        private const val MAX_NTFY_CHUNK_CHARS = 2400
+        private const val MAX_SIGNAL_CHUNK_CHARS = 48_000
         private const val SNAPSHOT_RELAY_DEBOUNCE_MS = 140L
         private const val PRESENCE_HEARTBEAT_INTERVAL_MS = 1_800L
         private const val PRESENCE_LEASE_TIMEOUT_MS = 5_200L

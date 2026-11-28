@@ -1071,4 +1071,54 @@ class MultiplayerScalingUnitTest {
         assertEquals("Drew Sol Ring", decodedDrawLog.visibleMessageFor("p1"))
         assertEquals("Drew 1 card", decodedDrawLog.visibleMessageFor("p2"))
     }
+
+    @Test
+    fun mqtt311Codec_roundTripsPublishRetainedMultiByteLengthAndFragmentedFrames() {
+        val codec = com.omnislate.app.data.network.Mqtt311Codec
+        val connectBytes = codec.encodeConnect("os_test_123", keepAliveSeconds = 30)
+        assertEquals(0x10, connectBytes[0].toInt() and 0xFF)
+
+        val subBytes = codec.encodeSubscribe(7, listOf("omnislate/v1/fc/abc123/inbox", "omnislate/v1/fc/abc123/fr/+"))
+        assertEquals(0x82, subBytes[0].toInt() and 0xFF)
+
+        // Small retained friend-request publish
+        val smallTopic = "omnislate/v1/fc/bob123/fr/alice1"
+        val smallPayload = """{"type":"FRIEND_REQUEST","senderCode":"ALICE1"}""".toByteArray(Charsets.UTF_8)
+        val retainedFrame = codec.encodePublish(smallTopic, smallPayload, retain = true)
+
+        // Large 22 KB snapshot publish (forces 3-byte MQTT Remaining Length varint)
+        val largeTopic = "omnislate/v1/rm/room_test"
+        val largePayload = "X".repeat(22_000).toByteArray(Charsets.UTF_8)
+        val largeFrame = codec.encodePublish(largeTopic, largePayload, retain = false)
+
+        // Combine CONNACK + retained PUBLISH + large PUBLISH + PINGRESP into one stream and feed in odd 137-byte chunks
+        val connAck = byteArrayOf(0x20, 0x02, 0x00, 0x00)
+        val pingResp = byteArrayOf(0xD0.toByte(), 0x00)
+        val combined = connAck + retainedFrame + largeFrame + pingResp
+
+        val decoder = com.omnislate.app.data.network.Mqtt311Codec.StreamDecoder()
+        val decoded = mutableListOf<com.omnislate.app.data.network.Mqtt311Codec.DecodedPacket>()
+        var idx = 0
+        while (idx < combined.size) {
+            val end = minOf(idx + 137, combined.size)
+            decoded += decoder.appendAndDecode(combined.copyOfRange(idx, end))
+            idx = end
+        }
+
+        assertEquals(4, decoded.size)
+        assertTrue(decoded[0] is com.omnislate.app.data.network.Mqtt311Codec.DecodedPacket.ConnAck)
+        assertEquals(0, (decoded[0] as com.omnislate.app.data.network.Mqtt311Codec.DecodedPacket.ConnAck).returnCode)
+
+        val pub1 = (decoded[1] as com.omnislate.app.data.network.Mqtt311Codec.DecodedPacket.Publish).publish
+        assertEquals(smallTopic, pub1.topic)
+        assertTrue(pub1.retained)
+        assertEquals(String(smallPayload, Charsets.UTF_8), String(pub1.payload, Charsets.UTF_8))
+
+        val pub2 = (decoded[2] as com.omnislate.app.data.network.Mqtt311Codec.DecodedPacket.Publish).publish
+        assertEquals(largeTopic, pub2.topic)
+        assertFalse(pub2.retained)
+        assertEquals(22_000, pub2.payload.size)
+
+        assertTrue(decoded[3] is com.omnislate.app.data.network.Mqtt311Codec.DecodedPacket.PingResp)
+    }
 }
