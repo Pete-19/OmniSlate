@@ -396,13 +396,14 @@ object MatchResumeCoordinator {
     }
 
     /**
-     * Deterministic conflict-free tie-breaker when two peers simultaneously tap "Host Resume"
-     * for the exact same `matchId`.
+     * Deterministic conflict-free tie-breaker when two peers simultaneously tap "Resume Match"
+     * for the exact same `matchId`, or when a cold-starting peer collides with an already-live Host.
      *
      * Returns `true` if the local device should automatically yield Host and join [peerFriendCode]
      * as Guest:
-     * 1. Peer has a strictly fresher save (higher `stateVersion`, `turnNumber`, or newer timestamp).
-     * 2. Saves are equally fresh AND local normalized `friendCode` > peer's normalized `friendCode`
+     * 1. A Host already live `IN_MATCH` on the tabletop ALWAYS keeps Host over a `PRE_MATCH` Resume Room.
+     * 2. Peer has a strictly fresher save (higher `stateVersion`, `turnNumber`, or newer timestamp).
+     * 3. Saves are equally fresh AND local normalized `friendCode` > peer's normalized `friendCode`
      *    (smaller code stays Host, larger code becomes Guest — transitive across 2–4 players!).
      */
     fun shouldYieldSimultaneousResumeHost(
@@ -413,11 +414,16 @@ object MatchResumeCoordinator {
         peerFriendCode: String,
         peerVersion: Long,
         peerTurn: Int,
-        peerTimestamp: Long
+        peerTimestamp: Long,
+        localIsLiveInMatch: Boolean = false,
+        peerIsLiveInMatch: Boolean = false
     ): Boolean {
         val normLocal = normalizeCode(localFriendCode)
         val normPeer = normalizeCode(peerFriendCode)
         if (normLocal.isEmpty() || normPeer.isEmpty() || normLocal == normPeer) return false
+
+        if (peerIsLiveInMatch && !localIsLiveInMatch) return true
+        if (localIsLiveInMatch && !peerIsLiveInMatch) return false
 
         val freshnessCmp = compareSaveFreshness(
             versionA = localVersion,
@@ -432,5 +438,35 @@ object MatchResumeCoordinator {
             freshnessCmp > 0 -> false // Local has newer save -> keep Host!
             else -> normLocal > normPeer
         }
+    }
+
+    /**
+     * One-tap "Smart Resume" decision when a user taps "Resume Match" and sees an online peer
+     * already hosting that exact `matchId`.
+     *
+     * Returns `true` to join the peer immediately as Guest:
+     * - Always `true` when the peer is already live `IN_MATCH` on the tabletop.
+     * - `true` when the peer's Resume Room save is equal or newer than our local copy.
+     * Returns `false` (open as Host so the peer auto-yields) only when the peer is still in
+     * `PRE_MATCH` AND our local save is strictly newer.
+     */
+    fun shouldJoinPeerOnSmartResume(
+        localVersion: Long,
+        localTurn: Int,
+        localTimestamp: Long,
+        peerVersion: Long,
+        peerTurn: Int,
+        peerTimestamp: Long,
+        peerIsLiveInMatch: Boolean
+    ): Boolean {
+        if (peerIsLiveInMatch) return true
+        return compareSaveFreshness(
+            versionA = localVersion,
+            turnA = localTurn,
+            timestampA = localTimestamp,
+            versionB = peerVersion,
+            turnB = peerTurn,
+            timestampB = peerTimestamp
+        ) <= 0
     }
 }

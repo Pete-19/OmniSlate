@@ -1823,21 +1823,30 @@ fun IncomingInviteBanner(
                 Column(modifier = Modifier.weight(1f)) {
                     val isResumeInvite = !invite.resumedMatchId.isNullOrBlank()
                     Text(
-                        text = if (isResumeInvite) {
-                            "Resume Match #${invite.resumedMatchId} • ${invite.hostDisplayName}"
-                        } else {
-                            "Match Invite from ${invite.hostDisplayName}"
+                        text = when {
+                            isResumeInvite && invite.hostIsLiveInMatch ->
+                                "Reconnect to Live Match #${invite.resumedMatchId} • ${invite.hostDisplayName}"
+                            isResumeInvite ->
+                                "Resume Match #${invite.resumedMatchId} • ${invite.hostDisplayName}"
+                            else ->
+                                "Match Invite from ${invite.hostDisplayName}"
                         },
                         style = MaterialTheme.typography.titleSmall,
                         color = Color.White,
                         fontWeight = FontWeight.ExtraBold
                     )
                     Text(
-                        text = if (isResumeInvite) {
-                            val turnPart = if (invite.resumedTurnNumber > 0) "Turn ${invite.resumedTurnNumber} • " else ""
-                            "${turnPart}Join as Client in your saved seat (Host: ${invite.hostFriendCode})"
-                        } else {
-                            "Friend Code ${invite.hostFriendCode} • Join immediately with your active deck"
+                        text = when {
+                            isResumeInvite && invite.hostIsLiveInMatch -> {
+                                val turnPart = if (invite.resumedTurnNumber > 0) "Turn ${invite.resumedTurnNumber} • " else ""
+                                "${turnPart}${invite.hostDisplayName} is live on the tabletop — tap to jump right back in"
+                            }
+                            isResumeInvite -> {
+                                val turnPart = if (invite.resumedTurnNumber > 0) "Turn ${invite.resumedTurnNumber} • " else ""
+                                "${turnPart}Join your saved seat (Host: ${invite.hostFriendCode})"
+                            }
+                            else ->
+                                "Friend Code ${invite.hostFriendCode} • Join immediately with your active deck"
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = Color(0xFFA7F3D0)

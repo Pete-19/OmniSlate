@@ -2572,15 +2572,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         seatsWithRealDeck.clear()
         sentResumeHandshakeForRoomId = null
         val isResumingInvite = !invite.resumedMatchId.isNullOrBlank()
-        _isResumingMultiplayerMatch.value = isResumingInvite
+        _isResumingMultiplayerMatch.value = isResumingInvite && !invite.hostIsLiveInMatch
         activeResumeTargetMatchId = invite.resumedMatchId
         _isLocalGuestReady.value = isResumingInvite
+
         if (isResumingInvite) {
-            // Clear any local host preview state so we wait cleanly for the authoritative Host snapshot
-            _activeMatchState.value = null
+            if (!invite.hostIsLiveInMatch) {
+                // Host is in PRE_MATCH Resume Room — clear stale local preview and show Resume Room
+                _activeMatchState.value = null
+            } else if (_activeMatchState.value?.matchId != invite.resumedMatchId) {
+                _activeMatchState.value = null
+            }
             _lobbyRoomState.value = LobbyRoomState(
                 roomId = invite.roomId,
-                phase = RoomPhase.PRE_MATCH,
+                phase = if (invite.hostIsLiveInMatch) RoomPhase.IN_MATCH else RoomPhase.PRE_MATCH,
                 hostSeatPlayerId = invite.hostSeatPlayerId,
                 resumedMatchId = invite.resumedMatchId,
                 resumedStateVersion = invite.resumedStateVersion,
@@ -2588,9 +2593,37 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 resumedLastUpdatedTimestamp = invite.resumedLastUpdatedMs
             )
         }
-        if (_currentDestination.value != AppDestination.TABLETOP) {
+
+        if (invite.hostIsLiveInMatch) {
+            // Host is already live on the tabletop — show syncing spinner and request fresh board snapshot
+            clearGuestSyncLoadingToken()
+            val syncToken = beginLoading(
+                kind = AppLoadingKind.MATCH,
+                title = "Reconnecting to Match",
+                subtitle = "Syncing live board from ${invite.hostDisplayName}..."
+            )
+            guestSyncLoadingToken = syncToken
+            if (_activeMatchState.value == null) {
+                _currentDestination.value = AppDestination.GAME_ROOM
+            }
+            viewModelScope.launch {
+                delay(1_500L)
+                if (guestSyncLoadingToken == syncToken && multiplayerRole.value == MultiplayerRole.GUEST) {
+                    multiplayerManager.requestFullSyncFromHost()
+                }
+                delay(2_000L)
+                if (guestSyncLoadingToken == syncToken && multiplayerRole.value == MultiplayerRole.GUEST) {
+                    multiplayerManager.requestFullSyncFromHost()
+                }
+                delay(6_500L)
+                if (guestSyncLoadingToken == syncToken) {
+                    clearGuestSyncLoadingToken()
+                }
+            }
+        } else if (isResumingInvite || _currentDestination.value != AppDestination.TABLETOP) {
             _currentDestination.value = AppDestination.GAME_ROOM
         }
+
         multiplayerManager.acceptIncomingFriendInvite(invite)
     }
 
@@ -2985,6 +3018,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             )
 
             _isResumingMultiplayerMatch.value = false
+            multiplayerManager.updateLiveHostedMatchMetadata(null, isLiveInMatch = false)
             updateLocalTabletopPresence(false)
             _currentDestination.value = AppDestination.GAME_ROOM
             rebuildAndBroadcastHostRoomState(returnToRoomScreen = true)
@@ -3206,6 +3240,57 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /**
+     * Dead-simple 1-tap "Resume Match / Reconnect" entry point!
+     * Players never need to guess whether to Host or Join:
+     * 1. If an invite for [matchId] is already waiting -> accept immediately.
+     * 2. If an online friend is already live-hosting [matchId] (in Tabletop OR in a Resume Room with
+     *    an equal/newer save) -> join them automatically as Client.
+     * 3. Otherwise -> open the Resume Room as Host, proactively invite pod peers, and automatically
+     *    yield if another peer is live-hosting or also tapped Resume with a fresher save / priority code.
+     */
+    fun smartResumeMultiplayerMatch(matchId: String) {
+        viewModelScope.launch {
+            val pendingInvite = incomingInvite.value
+            if (pendingInvite != null && pendingInvite.resumedMatchId == matchId) {
+                acceptIncomingInvite(pendingInvite)
+                return@launch
+            }
+
+            val hostingPeer = onlineFriends.value.values
+                .filter { it.isOnline && it.hostingResumedMatchId == matchId }
+                .sortedWith(
+                    compareByDescending<FriendOnlineStatus> { it.hostingIsLiveInMatch }
+                        .thenByDescending { it.hostingStateVersion }
+                        .thenByDescending { it.hostingTurnNumber }
+                        .thenByDescending { it.hostingLastUpdatedMs }
+                )
+                .firstOrNull()
+
+            if (hostingPeer != null) {
+                val localSummary = _savedMatches.value.firstOrNull { it.matchId == matchId }
+                val shouldJoinPeer = MatchResumeCoordinator.shouldJoinPeerOnSmartResume(
+                    localVersion = localSummary?.stateVersion ?: 0L,
+                    localTurn = localSummary?.turnNumber ?: 0,
+                    localTimestamp = localSummary?.lastUpdatedTimestamp ?: 0L,
+                    peerVersion = hostingPeer.hostingStateVersion,
+                    peerTurn = hostingPeer.hostingTurnNumber,
+                    peerTimestamp = hostingPeer.hostingLastUpdatedMs,
+                    peerIsLiveInMatch = hostingPeer.hostingIsLiveInMatch
+                )
+                if (shouldJoinPeer) {
+                    joinSavedMatchAsClient(
+                        matchId = matchId,
+                        preferredHostFriendCode = hostingPeer.friendCode
+                    )
+                    return@launch
+                }
+            }
+
+            openSavedMatchInHostLobby(matchId)
+        }
+    }
+
+    /**
      * Enters Client "Join Resume" mode for a saved P2P match without forcing this device to Host.
      * If a peer is already hosting or an invite is waiting for [matchId], joins immediately;
      * otherwise broadcasts a resume join request to the pod and waits cleanly.
@@ -3284,9 +3369,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         matchId: String
     ) {
         viewModelScope.launch {
-            if (multiplayerRole.value != MultiplayerRole.HOST || !_isResumingMultiplayerMatch.value) return@launch
+            if (multiplayerRole.value != MultiplayerRole.HOST) return@launch
             val match = _activeMatchState.value ?: return@launch
             if (match.matchId != matchId) return@launch
+
+            val isLiveInMatch = _lobbyRoomState.value?.phase == RoomPhase.IN_MATCH
+            if (!_isResumingMultiplayerMatch.value && !isLiveInMatch) return@launch
+
+            if (isLiveInMatch) {
+                multiplayerManager.updateLiveHostedMatchMetadata(match, isLiveInMatch = true)
+            }
 
             val hostSeatId = localSeatPlayerId.value
             val assignedBySeat = hostSeats.value
@@ -3314,12 +3406,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 is IncomingGuestSeatResolution.Rejected -> {
                     resumeConflictMessage = res.reason
-                    appendRoomChatOnHost(
-                        senderName = "Room",
-                        text = "⛔ ${res.reason}",
-                        isSystemEvent = true
-                    )
-                    rebuildAndBroadcastHostRoomState()
+                    if (!isLiveInMatch) {
+                        appendRoomChatOnHost(
+                            senderName = "Room",
+                            text = "⛔ ${res.reason}",
+                            isSystemEvent = true
+                        )
+                        rebuildAndBroadcastHostRoomState()
+                    }
                 }
             }
         }
@@ -3552,6 +3646,45 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
 
             roomEverHadConnectedGuests = true
+
+            // If Host is already live IN_MATCH on Tabletop and a Guest reconnects via GuestRoomUpdate,
+            // verify their seat and immediately push the authoritative board snapshot so they drop straight in!
+            val liveMatchInProgress = if (_lobbyRoomState.value?.phase == RoomPhase.IN_MATCH) {
+                _activeMatchState.value
+            } else {
+                null
+            }
+            if (liveMatchInProgress != null) {
+                val hostSeatId = localSeatPlayerId.value
+                val assignedBySeat = hostSeats.value
+                    .filter { it.status == PeerSeatStatus.CONNECTED && !it.friendCode.isNullOrBlank() }
+                    .associate { it.seatPlayerId to it.friendCode!! }
+                val resolvedSeat = when (
+                    val res = MatchResumeCoordinator.resolveIncomingGuestSeat(
+                        matchState = liveMatchInProgress,
+                        hostSeatPlayerId = hostSeatId,
+                        hostFriendCode = localFriendCode.value,
+                        guestFriendCode = effectiveCode,
+                        guestDisplayName = guestDisplay,
+                        claimedSeatId = seatId,
+                        assignedFriendCodesBySeat = assignedBySeat
+                    )
+                ) {
+                    is IncomingGuestSeatResolution.Assigned -> res.seat.playerId
+                    is IncomingGuestSeatResolution.Rejected -> seatId
+                }
+                multiplayerManager.confirmVerifiedResumedGuestSeat(
+                    seatPlayerId = resolvedSeat,
+                    friendCode = effectiveCode,
+                    displayName = guestDisplay
+                )
+                multiplayerManager.broadcastStateSnapshot(
+                    matchState = liveMatchInProgress,
+                    lastAckedClientActionIds = hostLastAckedClientActionIds.toMap(),
+                    targetSeatIdOnly = resolvedSeat,
+                    undoDepth = currentUndoDepth()
+                )
+            }
 
             // Resumed-match handshake verification: enforce distinct persistent identity & check save freshness
             val activeResumedMatch = if (_isResumingMultiplayerMatch.value) _activeMatchState.value else null
@@ -3956,7 +4089,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     seatsWithRealDeck.addAll(resumed.players.filter { it.playerId != hostSeatId }.map { it.playerId })
                     _lobbyRoomState.update { it?.copy(phase = RoomPhase.IN_MATCH) }
                     _activeMatchState.value = resumed
+                    multiplayerManager.updateLiveHostedMatchMetadata(resumed, isLiveInMatch = true)
                     multiplayerManager.broadcastStateSnapshot(resumed)
+                    multiplayerManager.pingSavedFriends(_savedFriends.value)
                     scheduleDebouncedSaveMatch(resumed, immediate = true)
                     _currentDestination.value = AppDestination.TABLETOP
                     return@launch
@@ -4073,8 +4208,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 multiplayerManager.updateLocalMatchElapsedSeconds(0L)
                 _lobbyRoomState.update { it?.copy(phase = RoomPhase.IN_MATCH) }
                 _activeMatchState.value = startedState
+                multiplayerManager.updateLiveHostedMatchMetadata(startedState, isLiveInMatch = true)
                 // Broadcast FIRST so Guests immediately receive the board without waiting on SQLite!
                 multiplayerManager.broadcastStateSnapshot(startedState)
+                multiplayerManager.pingSavedFriends(_savedFriends.value)
                 scheduleDebouncedSaveMatch(startedState, immediate = true)
                 _currentDestination.value = AppDestination.TABLETOP
             } finally {
@@ -4832,7 +4969,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 val loaded = persistenceRepository.loadMatch(matchId) ?: return@launch
                 if (loaded.isMultiplayerMatch) {
-                    openSavedMatchInHostLobby(matchId)
+                    smartResumeMultiplayerMatch(matchId)
                     return@launch
                 }
                 clearUndoHistory()

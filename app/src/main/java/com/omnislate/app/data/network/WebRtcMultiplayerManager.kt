@@ -105,7 +105,8 @@ data class FriendOnlineStatus(
     val hostingSeatPlayerId: String? = null,
     val hostingStateVersion: Long = 0L,
     val hostingTurnNumber: Int = 0,
-    val hostingLastUpdatedMs: Long = 0L
+    val hostingLastUpdatedMs: Long = 0L,
+    val hostingIsLiveInMatch: Boolean = false
 )
 
 @Serializable
@@ -122,7 +123,8 @@ data class IncomingMatchInvite(
     val resumedMatchId: String? = null,
     val resumedStateVersion: Long = 0L,
     val resumedTurnNumber: Int = 0,
-    val resumedLastUpdatedMs: Long = 0L
+    val resumedLastUpdatedMs: Long = 0L,
+    val hostIsLiveInMatch: Boolean = false
 )
 
 @Serializable
@@ -147,7 +149,8 @@ private data class FriendSignalPacket(
     val resumedMatchId: String? = null,
     val resumedStateVersion: Long = 0L,
     val resumedTurnNumber: Int = 0,
-    val resumedLastUpdatedMs: Long = 0L
+    val resumedLastUpdatedMs: Long = 0L,
+    val hostIsLiveInMatch: Boolean = false
 )
 
 class WebRtcMultiplayerManager(
@@ -236,6 +239,21 @@ class WebRtcMultiplayerManager(
     @Volatile private var activeResumedStateVersion: Long = 0L
     @Volatile private var activeResumedTurnNumber: Int = 0
     @Volatile private var activeResumedLastUpdatedMs: Long = 0L
+
+    // Live-match host metadata (so a Host already IN_MATCH on Tabletop also advertises and accepts 1-tap reconnects!)
+    @Volatile private var liveHostedMatchId: String? = null
+    @Volatile private var liveHostedStateVersion: Long = 0L
+    @Volatile private var liveHostedTurnNumber: Int = 0
+    @Volatile private var liveHostedLastUpdatedMs: Long = 0L
+    @Volatile private var liveHostedIsInMatch: Boolean = false
+
+    @Volatile private var lastSavedFriendsForPing: List<SavedFriend> = emptyList()
+    private var waitingResumeRetryJob: Job? = null
+    private var hostResumePresenceJob: Job? = null
+    @Volatile private var waitingResumePeerCodes: List<String> = emptyList()
+    @Volatile private var waitingResumeLocalVersion: Long = 0L
+    @Volatile private var waitingResumeLocalTurn: Int = 0
+    @Volatile private var waitingResumeLocalLastUpdatedMs: Long = 0L
 
     private val _waitingToJoinResumedMatchId = MutableStateFlow<String?>(null)
     val waitingToJoinResumedMatchId: StateFlow<String?> = _waitingToJoinResumedMatchId.asStateFlow()
@@ -346,11 +364,56 @@ class WebRtcMultiplayerManager(
         pingSavedFriends(savedFriends)
     }
 
+    private fun effectiveHostedMatchId(): String? =
+        if (_role.value == MultiplayerRole.HOST) {
+            liveHostedMatchId?.takeIf { it.isNotBlank() }
+                ?: activeResumedMatchId?.takeIf { it.isNotBlank() }
+                ?: hostLaunchedMatchId?.takeIf { it.isNotBlank() }
+        } else {
+            null
+        }
+
+    private fun effectiveHostedStateVersion(): Long =
+        if (liveHostedIsInMatch && liveHostedMatchId != null) liveHostedStateVersion else activeResumedStateVersion
+
+    private fun effectiveHostedTurnNumber(): Int =
+        if (liveHostedIsInMatch && liveHostedMatchId != null) liveHostedTurnNumber else activeResumedTurnNumber
+
+    private fun effectiveHostedLastUpdatedMs(): Long =
+        if (liveHostedIsInMatch && liveHostedMatchId != null) liveHostedLastUpdatedMs else activeResumedLastUpdatedMs
+
+    private fun effectiveHostedIsLiveInMatch(): Boolean =
+        _role.value == MultiplayerRole.HOST && liveHostedIsInMatch && !effectiveHostedMatchId().isNullOrBlank()
+
+    /**
+     * Updates the Host's advertised live match metadata so disconnected Guests can detect
+     * and reconnect directly into an ongoing Tabletop match with 1 tap.
+     */
+    fun updateLiveHostedMatchMetadata(matchState: MatchState?, isLiveInMatch: Boolean) {
+        if (matchState == null || !isLiveInMatch) {
+            liveHostedMatchId = null
+            liveHostedStateVersion = 0L
+            liveHostedTurnNumber = 0
+            liveHostedLastUpdatedMs = 0L
+            liveHostedIsInMatch = false
+            return
+        }
+        liveHostedMatchId = matchState.matchId
+        liveHostedStateVersion = matchState.stateVersion
+        liveHostedTurnNumber = matchState.turnNumber
+        liveHostedLastUpdatedMs = matchState.lastUpdatedTimestamp
+        liveHostedIsInMatch = true
+        stopHostResumePresenceLoop()
+    }
+
     fun pingSavedFriends(savedFriends: List<SavedFriend>) {
+        lastSavedFriendsForPing = savedFriends
         val myCode = _localFriendCode.value
         if (myCode.isEmpty()) return
         val myIp = getLocalIpv4Address()
-        val isHostingResume = _role.value == MultiplayerRole.HOST && !activeResumedMatchId.isNullOrBlank()
+        val hostedMatchId = effectiveHostedMatchId()
+        val isAdvertisingMatch = !hostedMatchId.isNullOrBlank()
+        val hostedIsLive = effectiveHostedIsLiveInMatch()
         scope.launch {
             sendLanPresenceBroadcast()
             for (friend in savedFriends) {
@@ -364,14 +427,15 @@ class WebRtcMultiplayerManager(
                             senderCode = myCode,
                             senderName = _localDisplayName.value,
                             targetCode = targetCode,
-                            roomId = if (isHostingResume) activeRoomId else null,
+                            roomId = if (isAdvertisingMatch) activeRoomId else null,
                             lanIp = myIp,
                             lanPort = lanServerPort.takeIf { it > 0 },
-                            hostSeatPlayerId = if (isHostingResume) _localSeatPlayerId.value else null,
-                            resumedMatchId = if (isHostingResume) activeResumedMatchId else null,
-                            resumedStateVersion = if (isHostingResume) activeResumedStateVersion else 0L,
-                            resumedTurnNumber = if (isHostingResume) activeResumedTurnNumber else 0,
-                            resumedLastUpdatedMs = if (isHostingResume) activeResumedLastUpdatedMs else 0L
+                            hostSeatPlayerId = if (isAdvertisingMatch) _localSeatPlayerId.value else null,
+                            resumedMatchId = if (isAdvertisingMatch) hostedMatchId else null,
+                            resumedStateVersion = if (isAdvertisingMatch) effectiveHostedStateVersion() else 0L,
+                            resumedTurnNumber = if (isAdvertisingMatch) effectiveHostedTurnNumber() else 0,
+                            resumedLastUpdatedMs = if (isAdvertisingMatch) effectiveHostedLastUpdatedMs() else 0L,
+                            hostIsLiveInMatch = hostedIsLive
                         )
                     )
                 }
@@ -381,7 +445,8 @@ class WebRtcMultiplayerManager(
 
     /**
      * Puts this device into Client "Waiting to Join Resume" mode for [matchId], pinging all pod peers
-     * so any peer currently hosting (or about to host) [matchId] automatically invites us into our saved seat.
+     * repeatedly (every 3s until connected or cancelled) so any peer currently hosting or about to host
+     * [matchId] — whether in a Resume Room or live on Tabletop — automatically invites us into our saved seat.
      */
     fun startWaitingToJoinResumedMatch(
         matchId: String,
@@ -392,13 +457,102 @@ class WebRtcMultiplayerManager(
     ) {
         disconnectAllAndResetToSolo()
         _waitingToJoinResumedMatchId.value = matchId
+        waitingResumePeerCodes = peerFriendCodes
+            .map { FriendsRepository.normalizeFriendCode(it) }
+            .filter { it.isNotEmpty() && !it.equals(_localFriendCode.value, ignoreCase = true) }
+            .distinct()
+        waitingResumeLocalVersion = localStateVersion
+        waitingResumeLocalTurn = localTurnNumber
+        waitingResumeLocalLastUpdatedMs = localLastUpdatedMs
+
+        // Subscribe to the deterministic shared room topic immediately so relay packets aren't missed
+        joinSharedRoomWebSocket("room_$matchId")
+
         sendResumeJoinRequestToPeers(
             matchId = matchId,
-            peerFriendCodes = peerFriendCodes,
+            peerFriendCodes = waitingResumePeerCodes,
             localStateVersion = localStateVersion,
             localTurnNumber = localTurnNumber,
             localLastUpdatedMs = localLastUpdatedMs
         )
+
+        waitingResumeRetryJob?.cancel()
+        waitingResumeRetryJob = scope.launch {
+            var attempts = 0
+            while (isActive && _waitingToJoinResumedMatchId.value == matchId && attempts < 40) {
+                delay(3_000L)
+                if (_waitingToJoinResumedMatchId.value != matchId) break
+                attempts += 1
+                sendLanPresenceBroadcast()
+                sendResumeJoinRequestToPeers(
+                    matchId = matchId,
+                    peerFriendCodes = waitingResumePeerCodes,
+                    localStateVersion = waitingResumeLocalVersion,
+                    localTurnNumber = waitingResumeLocalTurn,
+                    localLastUpdatedMs = waitingResumeLocalLastUpdatedMs
+                )
+            }
+        }
+    }
+
+    private fun startHostResumePresenceLoopIfNeeded() {
+        hostResumePresenceJob?.cancel()
+        val matchId = activeResumedMatchId ?: return
+        hostResumePresenceJob = scope.launch {
+            var ticks = 0
+            while (isActive &&
+                _role.value == MultiplayerRole.HOST &&
+                activeResumedMatchId == matchId &&
+                !liveHostedIsInMatch &&
+                ticks < 30
+            ) {
+                delay(4_000L)
+                if (_role.value != MultiplayerRole.HOST || activeResumedMatchId != matchId || liveHostedIsInMatch) {
+                    break
+                }
+                val unconnectedSeats = _hostSeats.value.filter { it.status != PeerSeatStatus.CONNECTED }
+                if (unconnectedSeats.isEmpty()) break
+                ticks += 1
+                sendLanPresenceBroadcast()
+                val myCode = _localFriendCode.value
+                if (myCode.isEmpty()) continue
+                val myIp = getLocalIpv4Address()
+                for (seat in unconnectedSeats) {
+                    val targetCode = seat.friendCode?.let { FriendsRepository.normalizeFriendCode(it) }
+                        ?.takeIf { it.isNotEmpty() && !it.equals(myCode, ignoreCase = true) }
+                        ?: continue
+                    sendSignalPacketToFriend(
+                        targetFriendCode = targetCode,
+                        packet = FriendSignalPacket(
+                            packetId = UUID.randomUUID().toString(),
+                            type = "HELLO",
+                            senderCode = myCode,
+                            senderName = _localDisplayName.value,
+                            targetCode = targetCode,
+                            roomId = activeRoomId,
+                            lanIp = myIp,
+                            lanPort = lanServerPort.takeIf { it > 0 },
+                            hostSeatPlayerId = _localSeatPlayerId.value,
+                            resumedMatchId = matchId,
+                            resumedStateVersion = activeResumedStateVersion,
+                            resumedTurnNumber = activeResumedTurnNumber,
+                            resumedLastUpdatedMs = activeResumedLastUpdatedMs,
+                            hostIsLiveInMatch = false
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    private fun stopHostResumePresenceLoop() {
+        hostResumePresenceJob?.cancel()
+        hostResumePresenceJob = null
+    }
+
+    private fun stopWaitingResumeRetryLoop() {
+        waitingResumeRetryJob?.cancel()
+        waitingResumeRetryJob = null
     }
 
     fun sendResumeJoinRequestToPeers(
@@ -466,6 +620,7 @@ class WebRtcMultiplayerManager(
     }
 
     fun cancelWaitingToJoinResumedMatch() {
+        stopWaitingResumeRetryLoop()
         _waitingToJoinResumedMatchId.value = null
     }
 
@@ -563,8 +718,8 @@ class WebRtcMultiplayerManager(
 
         val targetSeatId = if (existingSeat != null) {
             existingSeat.seatPlayerId
-        } else if (activeResumedMatchId != null) {
-            // In a resumed match, never invent an extra phantom seat outside the saved pod
+        } else if (effectiveHostedMatchId() != null) {
+            // In a live or resumed match, never invent an extra phantom seat outside the saved pod
             return
         } else {
             val added = addGuestSeat() ?: return
@@ -630,12 +785,25 @@ class WebRtcMultiplayerManager(
             hostSnapshotSeq = 0L
         }
 
+        stopWaitingResumeRetryLoop()
+        stopHostResumePresenceLoop()
         _incomingInvite.value = null
         _waitingToJoinResumedMatchId.value = null
         activeResumedMatchId = null
         activeResumedStateVersion = 0L
         activeResumedTurnNumber = 0
         activeResumedLastUpdatedMs = 0L
+        liveHostedMatchId = null
+        liveHostedStateVersion = 0L
+        liveHostedTurnNumber = 0
+        liveHostedLastUpdatedMs = 0L
+        liveHostedIsInMatch = false
+
+        // Always reset Guest sequence tracking on a fresh invite/reconnect so the Host's
+        // authoritative StateSnapshot is NEVER dropped as stale!
+        guestLastMatchId = null
+        guestLastSeq = 0L
+        guestJoinedMatchIds.clear()
 
         _role.value = MultiplayerRole.GUEST
         _localSeatPlayerId.value = invite.assignedSeatPlayerId
@@ -686,6 +854,11 @@ class WebRtcMultiplayerManager(
         // 4. Mark Guest connected and immediately send Guest's room status / deck to the Host!
         _guestStatus.value = PeerSeatStatus.CONNECTED
         onGuestConnectedToHost(invite.assignedSeatPlayerId)
+
+        // 5. If Host is already live IN_MATCH on Tabletop, also request an immediate full board snapshot
+        if (invite.hostIsLiveInMatch) {
+            requestFullSyncFromHost()
+        }
     }
 
     fun dismissIncomingInvite() {
@@ -701,6 +874,7 @@ class WebRtcMultiplayerManager(
         resumedTurnNumber: Int = 0,
         resumedLastUpdatedMs: Long = 0L
     ) {
+        stopWaitingResumeRetryLoop()
         _waitingToJoinResumedMatchId.value = null
         _role.value = MultiplayerRole.HOST
         _localSeatPlayerId.value = hostSeatPlayerId
@@ -709,6 +883,11 @@ class WebRtcMultiplayerManager(
         activeResumedStateVersion = resumedStateVersion
         activeResumedTurnNumber = resumedTurnNumber
         activeResumedLastUpdatedMs = resumedLastUpdatedMs
+        liveHostedMatchId = null
+        liveHostedStateVersion = 0L
+        liveHostedTurnNumber = 0
+        liveHostedLastUpdatedMs = 0L
+        liveHostedIsInMatch = false
         hostLaunchedMatchId = null
         hostSnapshotSeq = 0L
         refreshTransportLabel()
@@ -748,6 +927,9 @@ class WebRtcMultiplayerManager(
         }
         if (resumedMatchId != null) {
             sendLanPresenceBroadcast()
+            startHostResumePresenceLoopIfNeeded()
+        } else {
+            stopHostResumePresenceLoop()
         }
     }
 
@@ -819,6 +1001,7 @@ class WebRtcMultiplayerManager(
             }
 
             if (!autoSendToFriendCode.isNullOrBlank()) {
+                val hostedMatchId = effectiveHostedMatchId()
                 sendSignalPacketToFriend(
                     targetFriendCode = autoSendToFriendCode,
                     packet = FriendSignalPacket(
@@ -832,10 +1015,11 @@ class WebRtcMultiplayerManager(
                         lanIp = getLocalIpv4Address(),
                         lanPort = lanServerPort.takeIf { it > 0 },
                         hostSeatPlayerId = _localSeatPlayerId.value,
-                        resumedMatchId = activeResumedMatchId,
-                        resumedStateVersion = activeResumedStateVersion,
-                        resumedTurnNumber = activeResumedTurnNumber,
-                        resumedLastUpdatedMs = activeResumedLastUpdatedMs
+                        resumedMatchId = hostedMatchId,
+                        resumedStateVersion = effectiveHostedStateVersion(),
+                        resumedTurnNumber = effectiveHostedTurnNumber(),
+                        resumedLastUpdatedMs = effectiveHostedLastUpdatedMs(),
+                        hostIsLiveInMatch = effectiveHostedIsLiveInMatch()
                     )
                 )
             }
@@ -917,6 +1101,7 @@ class WebRtcMultiplayerManager(
                 }
 
                 if (!autoSendToFriendCode.isNullOrBlank()) {
+                    val hostedMatchId = effectiveHostedMatchId()
                     sendSignalPacketToFriend(
                         targetFriendCode = autoSendToFriendCode,
                         packet = FriendSignalPacket(
@@ -931,10 +1116,11 @@ class WebRtcMultiplayerManager(
                             lanIp = getLocalIpv4Address(),
                             lanPort = lanServerPort.takeIf { it > 0 },
                             hostSeatPlayerId = _localSeatPlayerId.value,
-                            resumedMatchId = activeResumedMatchId,
-                            resumedStateVersion = activeResumedStateVersion,
-                            resumedTurnNumber = activeResumedTurnNumber,
-                            resumedLastUpdatedMs = activeResumedLastUpdatedMs
+                            resumedMatchId = hostedMatchId,
+                            resumedStateVersion = effectiveHostedStateVersion(),
+                            resumedTurnNumber = effectiveHostedTurnNumber(),
+                            resumedLastUpdatedMs = effectiveHostedLastUpdatedMs(),
+                            hostIsLiveInMatch = effectiveHostedIsLiveInMatch()
                         )
                     )
                 }
@@ -1189,6 +1375,7 @@ class WebRtcMultiplayerManager(
                 connectedHostSeatPlayerId = hostId
             }
         }
+        updateLiveHostedMatchMetadata(matchState, isLiveInMatch = true)
         localMatchElapsedSeconds = maxOf(localMatchElapsedSeconds, matchState.elapsedMatchSeconds)
         val seq = synchronized(relayLock) {
             if (hostLaunchedMatchId != matchState.matchId) {
@@ -1892,6 +2079,24 @@ class WebRtcMultiplayerManager(
         inboxWebSocket = okHttpClient.newWebSocket(
             request,
             object : WebSocketListener() {
+                override fun onOpen(webSocket: WebSocket, response: Response) {
+                    if (lastSavedFriendsForPing.isNotEmpty()) {
+                        pingSavedFriends(lastSavedFriendsForPing)
+                    } else {
+                        sendLanPresenceBroadcast()
+                    }
+                    val waitingMatchId = _waitingToJoinResumedMatchId.value
+                    if (!waitingMatchId.isNullOrBlank() && waitingResumePeerCodes.isNotEmpty()) {
+                        sendResumeJoinRequestToPeers(
+                            matchId = waitingMatchId,
+                            peerFriendCodes = waitingResumePeerCodes,
+                            localStateVersion = waitingResumeLocalVersion,
+                            localTurnNumber = waitingResumeLocalTurn,
+                            localLastUpdatedMs = waitingResumeLocalLastUpdatedMs
+                        )
+                    }
+                }
+
                 override fun onMessage(webSocket: WebSocket, text: String) {
                     handleRawNtfyWsMessage(text)
                 }
@@ -1988,7 +2193,8 @@ class WebRtcMultiplayerManager(
                     hostingSeatPlayerId = if (isPresencePacket) packet.hostSeatPlayerId else existing?.hostingSeatPlayerId,
                     hostingStateVersion = if (isPresencePacket) packet.resumedStateVersion else (existing?.hostingStateVersion ?: 0L),
                     hostingTurnNumber = if (isPresencePacket) packet.resumedTurnNumber else (existing?.hostingTurnNumber ?: 0),
-                    hostingLastUpdatedMs = if (isPresencePacket) packet.resumedLastUpdatedMs else (existing?.hostingLastUpdatedMs ?: 0L)
+                    hostingLastUpdatedMs = if (isPresencePacket) packet.resumedLastUpdatedMs else (existing?.hostingLastUpdatedMs ?: 0L),
+                    hostingIsLiveInMatch = if (isPresencePacket) packet.hostIsLiveInMatch else (existing?.hostingIsLiveInMatch ?: false)
                 ))
             }
             onFriendDiscoveredOrUpdated(senderCode, packet.senderName, packet.lanIp)
@@ -2001,7 +2207,9 @@ class WebRtcMultiplayerManager(
         when (packet.type) {
             "HELLO" -> {
                 val myCode = _localFriendCode.value
-                val isHostingResume = _role.value == MultiplayerRole.HOST && !activeResumedMatchId.isNullOrBlank()
+                val hostedMatchId = effectiveHostedMatchId()
+                val isAdvertisingMatch = !hostedMatchId.isNullOrBlank()
+                val hostedIsLive = effectiveHostedIsLiveInMatch()
                 if (myCode.isNotEmpty()) {
                     scope.launch {
                         sendSignalPacketToFriend(
@@ -2012,28 +2220,44 @@ class WebRtcMultiplayerManager(
                                 senderCode = myCode,
                                 senderName = _localDisplayName.value,
                                 targetCode = senderCode,
-                                roomId = if (isHostingResume) activeRoomId else null,
+                                roomId = if (isAdvertisingMatch) activeRoomId else null,
                                 lanIp = getLocalIpv4Address(),
                                 lanPort = lanServerPort.takeIf { it > 0 },
-                                hostSeatPlayerId = if (isHostingResume) _localSeatPlayerId.value else null,
-                                resumedMatchId = if (isHostingResume) activeResumedMatchId else null,
-                                resumedStateVersion = if (isHostingResume) activeResumedStateVersion else 0L,
-                                resumedTurnNumber = if (isHostingResume) activeResumedTurnNumber else 0,
-                                resumedLastUpdatedMs = if (isHostingResume) activeResumedLastUpdatedMs else 0L
+                                hostSeatPlayerId = if (isAdvertisingMatch) _localSeatPlayerId.value else null,
+                                resumedMatchId = if (isAdvertisingMatch) hostedMatchId else null,
+                                resumedStateVersion = if (isAdvertisingMatch) effectiveHostedStateVersion() else 0L,
+                                resumedTurnNumber = if (isAdvertisingMatch) effectiveHostedTurnNumber() else 0,
+                                resumedLastUpdatedMs = if (isAdvertisingMatch) effectiveHostedLastUpdatedMs() else 0L,
+                                hostIsLiveInMatch = hostedIsLive
                             )
                         )
                     }
                 }
                 handlePeerAdvertisingResumedMatch(senderCode = senderCode, packet = packet)
+                // If we are waiting in a PRE_MATCH Resume Room and an unconnected pod friend just came online,
+                // automatically re-send their invite so they never miss it!
+                val resumeRoomMatch = activeResumedMatchId
+                if (_role.value == MultiplayerRole.HOST &&
+                    !resumeRoomMatch.isNullOrBlank() &&
+                    !hostedIsLive &&
+                    packet.resumedMatchId == null &&
+                    _hostSeats.value.any {
+                        it.friendCode.equals(senderCode, ignoreCase = true) &&
+                            it.status != PeerSeatStatus.CONNECTED
+                    }
+                ) {
+                    onHostResumeJoinRequested(senderCode, packet.senderName, resumeRoomMatch)
+                }
             }
             "HELLO_ACK" -> {
                 handlePeerAdvertisingResumedMatch(senderCode = senderCode, packet = packet)
             }
             "RESUME_JOIN_REQUEST" -> {
                 val requestedMatchId = packet.resumedMatchId
+                val hostedMatchId = effectiveHostedMatchId()
                 if (!requestedMatchId.isNullOrBlank() &&
                     _role.value == MultiplayerRole.HOST &&
-                    activeResumedMatchId == requestedMatchId &&
+                    hostedMatchId == requestedMatchId &&
                     senderCode.isNotEmpty()
                 ) {
                     onHostResumeJoinRequested(senderCode, packet.senderName, requestedMatchId)
@@ -2070,10 +2294,11 @@ class WebRtcMultiplayerManager(
                     resumedMatchId = packet.resumedMatchId,
                     resumedStateVersion = packet.resumedStateVersion,
                     resumedTurnNumber = packet.resumedTurnNumber,
-                    resumedLastUpdatedMs = packet.resumedLastUpdatedMs
+                    resumedLastUpdatedMs = packet.resumedLastUpdatedMs,
+                    hostIsLiveInMatch = packet.hostIsLiveInMatch
                 )
 
-                // 1. If we explicitly tapped "Join Resume" for this exact matchId, auto-accept immediately!
+                // 1. If we tapped "Resume Match" / "Reconnect" waiting for this exact matchId, auto-accept!
                 if (!packet.resumedMatchId.isNullOrBlank() &&
                     _waitingToJoinResumedMatchId.value == packet.resumedMatchId
                 ) {
@@ -2081,28 +2306,40 @@ class WebRtcMultiplayerManager(
                     return
                 }
 
-                // 2. Simultaneous Host Resume collision for the exact same matchId:
-                //    Deterministically yield the staler save (or larger friendCode on tie) to eliminate deadlock!
-                val myResumedMatch = activeResumedMatchId
+                // 1b. If we are ALREADY a Guest in this exact match (e.g., Host restarted or network bounced),
+                // auto-accept the reconnect invite seamlessly!
+                if (_role.value == MultiplayerRole.GUEST &&
+                    !packet.resumedMatchId.isNullOrBlank() &&
+                    (guestLastMatchId == packet.resumedMatchId || localTabletopMatchId == packet.resumedMatchId)
+                ) {
+                    onAutoYieldedResumeHostToPeer(inviteObj)
+                    return
+                }
+
+                // 2. Simultaneous Host collision for the exact same matchId (Resume Room OR live match):
+                //    Live IN_MATCH host always wins; otherwise fresher save (or smaller friendCode) wins!
+                val myHostedMatch = effectiveHostedMatchId()
                 if (_role.value == MultiplayerRole.HOST &&
-                    !myResumedMatch.isNullOrBlank() &&
-                    myResumedMatch == packet.resumedMatchId
+                    !myHostedMatch.isNullOrBlank() &&
+                    myHostedMatch == packet.resumedMatchId
                 ) {
                     val shouldYield = MatchResumeCoordinator.shouldYieldSimultaneousResumeHost(
                         localFriendCode = _localFriendCode.value,
-                        localVersion = activeResumedStateVersion,
-                        localTurn = activeResumedTurnNumber,
-                        localTimestamp = activeResumedLastUpdatedMs,
+                        localVersion = effectiveHostedStateVersion(),
+                        localTurn = effectiveHostedTurnNumber(),
+                        localTimestamp = effectiveHostedLastUpdatedMs(),
                         peerFriendCode = senderCode,
                         peerVersion = packet.resumedStateVersion,
                         peerTurn = packet.resumedTurnNumber,
-                        peerTimestamp = packet.resumedLastUpdatedMs
+                        peerTimestamp = packet.resumedLastUpdatedMs,
+                        localIsLiveInMatch = effectiveHostedIsLiveInMatch(),
+                        peerIsLiveInMatch = packet.hostIsLiveInMatch
                     )
                     if (shouldYield) {
                         onAutoYieldedResumeHostToPeer(inviteObj)
                     } else {
-                        // We stay Host — re-invite them so they yield to our authoritative Resume Room!
-                        onHostResumeJoinRequested(senderCode, packet.senderName, myResumedMatch)
+                        // We stay Host — re-invite them so they yield to our authoritative session!
+                        onHostResumeJoinRequested(senderCode, packet.senderName, myHostedMatch)
                     }
                     return
                 }
@@ -2148,9 +2385,11 @@ class WebRtcMultiplayerManager(
                     resumedMatchId = packet.resumedMatchId,
                     resumedStateVersion = packet.resumedStateVersion,
                     resumedTurnNumber = packet.resumedTurnNumber,
-                    resumedLastUpdatedMs = packet.resumedLastUpdatedMs
+                    resumedLastUpdatedMs = packet.resumedLastUpdatedMs,
+                    hostIsLiveInMatch = packet.hostIsLiveInMatch
                 )
 
+                val myHostedMatch = effectiveHostedMatchId()
                 if (_role.value == MultiplayerRole.GUEST &&
                     connectedHostFriendCode.equals(senderCode, ignoreCase = true)
                 ) {
@@ -2164,22 +2403,32 @@ class WebRtcMultiplayerManager(
                     _waitingToJoinResumedMatchId.value == packet.resumedMatchId
                 ) {
                     onAutoYieldedResumeHostToPeer(inviteObj)
+                } else if (_role.value == MultiplayerRole.GUEST &&
+                    !packet.resumedMatchId.isNullOrBlank() &&
+                    (guestLastMatchId == packet.resumedMatchId || localTabletopMatchId == packet.resumedMatchId)
+                ) {
+                    onAutoYieldedResumeHostToPeer(inviteObj)
                 } else if (_role.value == MultiplayerRole.HOST &&
-                    !activeResumedMatchId.isNullOrBlank() &&
-                    activeResumedMatchId == packet.resumedMatchId
+                    !myHostedMatch.isNullOrBlank() &&
+                    myHostedMatch == packet.resumedMatchId
                 ) {
                     val shouldYield = MatchResumeCoordinator.shouldYieldSimultaneousResumeHost(
                         localFriendCode = _localFriendCode.value,
-                        localVersion = activeResumedStateVersion,
-                        localTurn = activeResumedTurnNumber,
-                        localTimestamp = activeResumedLastUpdatedMs,
+                        localVersion = effectiveHostedStateVersion(),
+                        localTurn = effectiveHostedTurnNumber(),
+                        localTimestamp = effectiveHostedLastUpdatedMs(),
                         peerFriendCode = senderCode,
                         peerVersion = packet.resumedStateVersion,
                         peerTurn = packet.resumedTurnNumber,
-                        peerTimestamp = packet.resumedLastUpdatedMs
+                        peerTimestamp = packet.resumedLastUpdatedMs,
+                        localIsLiveInMatch = effectiveHostedIsLiveInMatch(),
+                        peerIsLiveInMatch = packet.hostIsLiveInMatch
                     )
                     if (shouldYield) {
                         onAutoYieldedResumeHostToPeer(inviteObj)
+                    } else {
+                        // We stay Host — re-invite them so they yield cleanly!
+                        onHostResumeJoinRequested(senderCode, packet.senderName, myHostedMatch)
                     }
                 } else {
                     joinSharedRoomWebSocket(roomId)
@@ -2257,29 +2506,32 @@ class WebRtcMultiplayerManager(
             return
         }
 
-        // If we are ALSO hosting the exact same matchId, break the deadlock automatically!
-        if (_role.value == MultiplayerRole.HOST && activeResumedMatchId == advertisedMatchId) {
+        // If we are ALSO hosting the exact same matchId (Resume Room OR live match), converge automatically!
+        val myHostedMatch = effectiveHostedMatchId()
+        if (_role.value == MultiplayerRole.HOST && myHostedMatch == advertisedMatchId) {
             val shouldYield = MatchResumeCoordinator.shouldYieldSimultaneousResumeHost(
                 localFriendCode = _localFriendCode.value,
-                localVersion = activeResumedStateVersion,
-                localTurn = activeResumedTurnNumber,
-                localTimestamp = activeResumedLastUpdatedMs,
+                localVersion = effectiveHostedStateVersion(),
+                localTurn = effectiveHostedTurnNumber(),
+                localTimestamp = effectiveHostedLastUpdatedMs(),
                 peerFriendCode = senderCode,
                 peerVersion = packet.resumedStateVersion,
                 peerTurn = packet.resumedTurnNumber,
-                peerTimestamp = packet.resumedLastUpdatedMs
+                peerTimestamp = packet.resumedLastUpdatedMs,
+                localIsLiveInMatch = effectiveHostedIsLiveInMatch(),
+                peerIsLiveInMatch = packet.hostIsLiveInMatch
             )
             if (shouldYield) {
                 // Ask the winning Host to send us an invite into our exact saved seat
                 sendResumeJoinRequestToPeers(
                     matchId = advertisedMatchId,
                     peerFriendCodes = listOf(senderCode),
-                    localStateVersion = activeResumedStateVersion,
-                    localTurnNumber = activeResumedTurnNumber,
-                    localLastUpdatedMs = activeResumedLastUpdatedMs
+                    localStateVersion = effectiveHostedStateVersion(),
+                    localTurnNumber = effectiveHostedTurnNumber(),
+                    localLastUpdatedMs = effectiveHostedLastUpdatedMs()
                 )
             } else {
-                // We win Host priority — invite them so they converge into our Resume Room!
+                // We win Host priority — invite them so they converge into our session!
                 onHostResumeJoinRequested(senderCode, packet.senderName, advertisedMatchId)
             }
         }
@@ -2761,7 +3013,8 @@ class WebRtcMultiplayerManager(
                                     hostingSeatPlayerId = if (parsed.type == "HELLO") parsed.hostSeatPlayerId else prev?.hostingSeatPlayerId,
                                     hostingStateVersion = if (parsed.type == "HELLO") parsed.resumedStateVersion else (prev?.hostingStateVersion ?: 0L),
                                     hostingTurnNumber = if (parsed.type == "HELLO") parsed.resumedTurnNumber else (prev?.hostingTurnNumber ?: 0),
-                                    hostingLastUpdatedMs = if (parsed.type == "HELLO") parsed.resumedLastUpdatedMs else (prev?.hostingLastUpdatedMs ?: 0L)
+                                    hostingLastUpdatedMs = if (parsed.type == "HELLO") parsed.resumedLastUpdatedMs else (prev?.hostingLastUpdatedMs ?: 0L),
+                                    hostingIsLiveInMatch = if (parsed.type == "HELLO") parsed.hostIsLiveInMatch else (prev?.hostingIsLiveInMatch ?: false)
                                 ))
                             }
                             handleIncomingSignalPacket(parsed.copy(lanIp = senderIp))
@@ -2775,7 +3028,9 @@ class WebRtcMultiplayerManager(
     private fun sendLanPresenceBroadcast() {
         val myCode = _localFriendCode.value
         if (myCode.isEmpty()) return
-        val isHostingResume = _role.value == MultiplayerRole.HOST && !activeResumedMatchId.isNullOrBlank()
+        val hostedMatchId = effectiveHostedMatchId()
+        val isAdvertisingMatch = !hostedMatchId.isNullOrBlank()
+        val hostedIsLive = effectiveHostedIsLiveInMatch()
         scope.launch {
             runCatching {
                 val packetObj = FriendSignalPacket(
@@ -2783,14 +3038,15 @@ class WebRtcMultiplayerManager(
                     type = "HELLO",
                     senderCode = myCode,
                     senderName = _localDisplayName.value,
-                    roomId = if (isHostingResume) activeRoomId else null,
+                    roomId = if (isAdvertisingMatch) activeRoomId else null,
                     lanIp = getLocalIpv4Address(),
                     lanPort = lanServerPort.takeIf { it > 0 },
-                    hostSeatPlayerId = if (isHostingResume) _localSeatPlayerId.value else null,
-                    resumedMatchId = if (isHostingResume) activeResumedMatchId else null,
-                    resumedStateVersion = if (isHostingResume) activeResumedStateVersion else 0L,
-                    resumedTurnNumber = if (isHostingResume) activeResumedTurnNumber else 0,
-                    resumedLastUpdatedMs = if (isHostingResume) activeResumedLastUpdatedMs else 0L
+                    hostSeatPlayerId = if (isAdvertisingMatch) _localSeatPlayerId.value else null,
+                    resumedMatchId = if (isAdvertisingMatch) hostedMatchId else null,
+                    resumedStateVersion = if (isAdvertisingMatch) effectiveHostedStateVersion() else 0L,
+                    resumedTurnNumber = if (isAdvertisingMatch) effectiveHostedTurnNumber() else 0,
+                    resumedLastUpdatedMs = if (isAdvertisingMatch) effectiveHostedLastUpdatedMs() else 0L,
+                    hostIsLiveInMatch = hostedIsLive
                 )
                 val bytes = signalJson.encodeToString(FriendSignalPacket.serializer(), packetObj)
                     .toByteArray(Charsets.UTF_8)
@@ -3137,10 +3393,17 @@ class WebRtcMultiplayerManager(
         runCatching { roomWebSocket?.close(1000, "Leaving match") }
         roomWebSocket = null
         activeRoomId = null
+        stopWaitingResumeRetryLoop()
+        stopHostResumePresenceLoop()
         activeResumedMatchId = null
         activeResumedStateVersion = 0L
         activeResumedTurnNumber = 0
         activeResumedLastUpdatedMs = 0L
+        liveHostedMatchId = null
+        liveHostedStateVersion = 0L
+        liveHostedTurnNumber = 0
+        liveHostedLastUpdatedMs = 0L
+        liveHostedIsInMatch = false
         _waitingToJoinResumedMatchId.value = null
         connectedHostFriendCode = null
         connectedHostSeatPlayerId = "player_1"

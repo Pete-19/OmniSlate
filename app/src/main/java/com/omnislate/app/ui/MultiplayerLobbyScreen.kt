@@ -269,6 +269,77 @@ fun MultiplayerLobbyScreen(
                 }
             }
 
+            // 1-Tap Reconnect Quick Banner if an online friend is already hosting one of your saved matches
+            val savedMultiplayerMatches = remember(savedMatches) {
+                savedMatches.filter { it.isMultiplayerMatch }
+            }
+            val liveReconnectMatch = remember(onlineFriends, savedMultiplayerMatches, hasActiveRoomSession, currentInvite) {
+                if (hasActiveRoomSession) {
+                    null
+                } else {
+                    val savedById = savedMultiplayerMatches.associateBy { it.matchId }
+                    onlineFriends.values
+                        .filter { peer ->
+                            peer.isOnline &&
+                                !peer.hostingResumedMatchId.isNullOrBlank() &&
+                                peer.hostingResumedMatchId != currentInvite?.resumedMatchId &&
+                                savedById.containsKey(peer.hostingResumedMatchId)
+                        }
+                        .sortedWith(
+                            compareByDescending<FriendOnlineStatus> { it.hostingIsLiveInMatch }
+                                .thenByDescending { it.hostingLastUpdatedMs }
+                        )
+                        .firstOrNull()
+                        ?.let { peer -> peer to savedById.getValue(peer.hostingResumedMatchId!!) }
+                }
+            }
+            if (liveReconnectMatch != null) {
+                val (livePeer, liveSummary) = liveReconnectMatch
+                val liveTurn = livePeer.hostingTurnNumber.takeIf { it > 0 } ?: liveSummary.turnNumber
+                Surface(
+                    shape = RoundedCornerShape(18.dp),
+                    color = MaterialTheme.colorScheme.tertiary.copy(alpha = 0.14f),
+                    border = BorderStroke(1.5.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.7f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(14.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(3.dp)
+                        ) {
+                            Text(
+                                text = if (livePeer.hostingIsLiveInMatch) {
+                                    "${livePeer.displayName} is live in your match"
+                                } else {
+                                    "${livePeer.displayName} opened Resume Room"
+                                },
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.ExtraBold,
+                                color = MaterialTheme.colorScheme.tertiary
+                            )
+                            Text(
+                                text = "Match #${liveSummary.matchId} • Turn $liveTurn — tap to jump right back in",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Button(
+                            onClick = { viewModel.smartResumeMultiplayerMatch(liveSummary.matchId) },
+                            shape = RoundedCornerShape(12.dp)
+                        ) {
+                            Text("Reconnect", fontWeight = FontWeight.ExtraBold)
+                        }
+                    }
+                }
+            }
+
             // 1. Player Identity & Friend Code Hero Card
             Surface(
                 shape = RoundedCornerShape(22.dp),
@@ -561,17 +632,13 @@ fun MultiplayerLobbyScreen(
             }
 
             // 3. Saved Multiplayer Matches Card
-            val savedMultiplayerMatches = remember(savedMatches) {
-                savedMatches.filter { it.isMultiplayerMatch }
-            }
-
             ArenaSectionCard {
                 ArenaSectionHeader(
                     title = "Saved Matches (${savedMultiplayerMatches.size})",
                     subtitle = if (savedMultiplayerMatches.isEmpty()) {
                         "Multiplayer matches auto-save after every game action"
                     } else {
-                        "${savedMultiplayerMatches.size} saved P2P game session${if (savedMultiplayerMatches.size == 1) "" else "s"} ready to resume"
+                        "Tap Resume Match — whoever opens first hosts automatically, and friends reconnect in 1 tap"
                     },
                     icon = ArenaIcons.Refresh,
                     accentColor = MaterialTheme.colorScheme.tertiary
@@ -601,9 +668,10 @@ fun MultiplayerLobbyScreen(
                                 )
                             }
                             val liveHostingPeer = remember(onlineFriends, summary.matchId) {
-                                onlineFriends.values.firstOrNull {
-                                    it.isOnline && it.hostingResumedMatchId == summary.matchId
-                                }
+                                onlineFriends.values
+                                    .filter { it.isOnline && it.hostingResumedMatchId == summary.matchId }
+                                    .sortedByDescending { it.hostingIsLiveInMatch }
+                                    .firstOrNull()
                             }
                             val matchingInvite = incomingInvite?.takeIf {
                                 it.resumedMatchId == summary.matchId
@@ -612,18 +680,12 @@ fun MultiplayerLobbyScreen(
                                 summary = summary,
                                 localSeatPlayerId = localSeatId,
                                 liveHostName = matchingInvite?.hostDisplayName ?: liveHostingPeer?.displayName,
+                                liveHostIsInMatch = matchingInvite?.hostIsLiveInMatch
+                                    ?: liveHostingPeer?.hostingIsLiveInMatch
+                                    ?: false,
                                 isWaitingToJoin = waitingToJoinResumedMatchId == summary.matchId,
-                                onHostResume = { viewModel.openSavedMatchInHostLobby(summary.matchId) },
-                                onJoinResume = {
-                                    if (matchingInvite != null) {
-                                        viewModel.acceptIncomingInvite(matchingInvite)
-                                    } else {
-                                        viewModel.joinSavedMatchAsClient(
-                                            matchId = summary.matchId,
-                                            preferredHostFriendCode = liveHostingPeer?.friendCode
-                                        )
-                                    }
-                                },
+                                onSmartResume = { viewModel.smartResumeMultiplayerMatch(summary.matchId) },
+                                onHostInstead = { viewModel.openSavedMatchInHostLobby(summary.matchId) },
                                 onCancelWait = viewModel::cancelWaitingToJoinResumedMatch,
                                 onDelete = { viewModel.deleteSavedMatch(summary.matchId) }
                             )
@@ -905,9 +967,10 @@ private fun SavedMultiplayerMatchRow(
     summary: MatchSummary,
     localSeatPlayerId: String?,
     liveHostName: String?,
+    liveHostIsInMatch: Boolean,
     isWaitingToJoin: Boolean,
-    onHostResume: () -> Unit,
-    onJoinResume: () -> Unit,
+    onSmartResume: () -> Unit,
+    onHostInstead: () -> Unit,
     onCancelWait: () -> Unit,
     onDelete: () -> Unit
 ) {
@@ -929,9 +992,9 @@ private fun SavedMultiplayerMatchRow(
         shape = RoundedCornerShape(14.dp),
         color = MaterialTheme.colorScheme.surfaceContainer,
         border = BorderStroke(
-            width = if (liveHostName != null || isWaitingToJoin) 1.4.dp else 1.dp,
+            width = if (liveHostName != null || isWaitingToJoin) 1.5.dp else 1.dp,
             color = when {
-                liveHostName != null -> MaterialTheme.colorScheme.tertiary.copy(alpha = 0.7f)
+                liveHostName != null -> MaterialTheme.colorScheme.tertiary.copy(alpha = 0.75f)
                 isWaitingToJoin -> MaterialTheme.colorScheme.primary.copy(alpha = 0.65f)
                 else -> MaterialTheme.colorScheme.outlineVariant
             }
@@ -987,35 +1050,23 @@ private fun SavedMultiplayerMatchRow(
                 }
             }
 
-            if (liveHostName != null) {
-                Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = MaterialTheme.colorScheme.tertiary.copy(alpha = 0.14f),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.45f)),
-                    modifier = Modifier.fillMaxWidth()
+            if (liveHostName != null && !isWaitingToJoin) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 10.dp, vertical = 8.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = "$liveHostName is hosting this resume room",
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.tertiary,
-                            modifier = Modifier.weight(1f)
-                        )
-                        Button(
-                            onClick = onJoinResume,
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
-                            modifier = Modifier.height(32.dp)
-                        ) {
-                            Text("Join Now", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
-                        }
-                    }
+                    ArenaStatusPill(
+                        text = if (liveHostIsInMatch) "Live on Tabletop" else "Resume Room Open",
+                        color = MaterialTheme.colorScheme.tertiary
+                    )
+                    Text(
+                        text = "$liveHostName is ready — tap below to join",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.tertiary,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
             }
 
@@ -1032,19 +1083,12 @@ private fun SavedMultiplayerMatchRow(
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         Text(
-                            text = "Waiting as Client for a friend to host Match #${summary.matchId}...",
+                            text = "Reconnecting to Match #${summary.matchId}...",
                             style = MaterialTheme.typography.labelSmall,
                             fontWeight = FontWeight.SemiBold,
                             color = MaterialTheme.colorScheme.primary
                         )
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            FilledTonalButton(
-                                onClick = onHostResume,
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
-                                modifier = Modifier.height(32.dp)
-                            ) {
-                                Text("Host Instead", style = MaterialTheme.typography.labelMedium)
-                            }
                             OutlinedButton(
                                 onClick = onCancelWait,
                                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
@@ -1052,45 +1096,47 @@ private fun SavedMultiplayerMatchRow(
                             ) {
                                 Text("Cancel", style = MaterialTheme.typography.labelMedium)
                             }
+                            TextButton(
+                                onClick = onHostInstead,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                modifier = Modifier.height(32.dp)
+                            ) {
+                                Text("Host Instead", style = MaterialTheme.typography.labelSmall)
+                            }
                         }
                     }
                 }
             } else {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                Button(
+                    onClick = onSmartResume,
+                    colors = if (liveHostName != null) {
+                        ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.tertiary,
+                            contentColor = MaterialTheme.colorScheme.onTertiary
+                        )
+                    } else {
+                        ButtonDefaults.buttonColors()
+                    },
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(38.dp)
                 ) {
-                    Button(
-                        onClick = onHostResume,
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(36.dp)
-                    ) {
-                        Icon(
-                            imageVector = ArenaIcons.Play,
-                            contentDescription = null,
-                            modifier = Modifier.size(14.dp)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Host Resume", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
-                    }
-                    OutlinedButton(
-                        onClick = onJoinResume,
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(36.dp)
-                    ) {
-                        Icon(
-                            imageVector = ArenaIcons.People,
-                            contentDescription = null,
-                            modifier = Modifier.size(14.dp)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Join Resume", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
-                    }
+                    Icon(
+                        imageVector = if (liveHostName != null) ArenaIcons.Bolt else ArenaIcons.Play,
+                        contentDescription = null,
+                        modifier = Modifier.size(15.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = if (liveHostName != null) {
+                            "Reconnect to $liveHostName"
+                        } else {
+                            "Resume Match"
+                        },
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.ExtraBold
+                    )
                 }
             }
         }

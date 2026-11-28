@@ -279,7 +279,11 @@ fun GameRoomScreen(
                             color = MaterialTheme.colorScheme.onSurface
                         )
                         Text(
-                            text = "Seats, boards, hands, and clockwise turn order are preserved automatically — any player in the pod can host.",
+                            text = if (role == MultiplayerRole.GUEST) {
+                                "Your saved seat, hand, and turn order are restored automatically."
+                            } else {
+                                "Friends just tap Resume Match on their phone to join automatically — seats, hands, and turn order are preserved."
+                            },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )

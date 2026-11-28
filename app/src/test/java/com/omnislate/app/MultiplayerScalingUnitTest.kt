@@ -699,6 +699,49 @@ class MultiplayerScalingUnitTest {
             }
         }
         assertEquals(listOf("PS-1111"), winners)
+
+        // Live IN_MATCH host ALWAYS keeps Host over a cold PRE_MATCH Resume Room,
+        // even if the cold peer has a lexicographically smaller friendCode!
+        assertTrue(
+            MatchResumeCoordinator.shouldYieldSimultaneousResumeHost(
+                localFriendCode = "PS-AAAA", localVersion = 15L, localTurn = 4, localTimestamp = 10_000L,
+                peerFriendCode = "PS-ZZZZ", peerVersion = 15L, peerTurn = 4, peerTimestamp = 10_000L,
+                localIsLiveInMatch = false, peerIsLiveInMatch = true
+            )
+        )
+        assertFalse(
+            MatchResumeCoordinator.shouldYieldSimultaneousResumeHost(
+                localFriendCode = "PS-ZZZZ", localVersion = 15L, localTurn = 4, localTimestamp = 10_000L,
+                peerFriendCode = "PS-AAAA", peerVersion = 15L, peerTurn = 4, peerTimestamp = 10_000L,
+                localIsLiveInMatch = true, peerIsLiveInMatch = false
+            )
+        )
+
+        // Smart 1-tap Resume decision:
+        // 1. Always join a live IN_MATCH host
+        assertTrue(
+            MatchResumeCoordinator.shouldJoinPeerOnSmartResume(
+                localVersion = 20L, localTurn = 5, localTimestamp = 12_000L,
+                peerVersion = 18L, peerTurn = 5, peerTimestamp = 10_000L,
+                peerIsLiveInMatch = true
+            )
+        )
+        // 2. Join a PRE_MATCH Resume Room host with equal or newer save
+        assertTrue(
+            MatchResumeCoordinator.shouldJoinPeerOnSmartResume(
+                localVersion = 18L, localTurn = 5, localTimestamp = 10_000L,
+                peerVersion = 18L, peerTurn = 5, peerTimestamp = 10_000L,
+                peerIsLiveInMatch = false
+            )
+        )
+        // 3. Only open as Host if peer is PRE_MATCH and our local save is strictly newer
+        assertFalse(
+            MatchResumeCoordinator.shouldJoinPeerOnSmartResume(
+                localVersion = 22L, localTurn = 6, localTimestamp = 15_000L,
+                peerVersion = 18L, peerTurn = 5, peerTimestamp = 10_000L,
+                peerIsLiveInMatch = false
+            )
+        )
     }
 
     @Test
