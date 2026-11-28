@@ -553,32 +553,43 @@ fun TabletopScreen(
     var pendingTargetSourceCard by remember { mutableStateOf<CardInstance?>(null) }
     var pendingAttachSourceCard by remember { mutableStateOf<CardInstance?>(null) }
 
-    val isBoardLockedWaitingForPlayers = isMultiplayer && !areAllPlayersPresent
-
-    // Immediately close any Library, Scry, Tutor, Inspector, or Hand popups if any player leaves,
-    // preventing free scrys or hidden-library inspection while the match is paused!
-    LaunchedEffect(isBoardLockedWaitingForPlayers) {
-        if (isBoardLockedWaitingForPlayers) {
-            zoneBrowserTarget = null
-            scryPromptPlayerId = null
-            activeScrySession = null
-            showDrawMillModalForPlayerId = null
-            showSpreadHandModal = false
-            reopenSpreadHandOnInspectorDismiss = false
-            showTokenCreatorForPlayerId = null
-            showCountersModalForPlayerId = null
-            inspectedCardId = null
-            readCardTarget = null
-            selectedHandCardId = null
-            pendingTargetSourceCard = null
-            pendingAttachSourceCard = null
-            if (activeMatchToolsTab == MatchToolsTab.DICE) {
-                activeMatchToolsTab = null
+    // Persistent multiplayer: never lock or pause the tabletop when a peer leaves the app screen.
+    // Instead, show a subtle non-blocking "Away" notice and silently resync whenever the Host returns.
+    val awayPlayers = remember(
+        matchState.players,
+        matchState.concededPlayerIds,
+        presentPlayerIds,
+        localPlayer.playerId,
+        isMultiplayer
+    ) {
+        if (!isMultiplayer) {
+            emptyList()
+        } else {
+            matchState.players.filter { seat ->
+                seat.playerId != localPlayer.playerId &&
+                    seat.playerId !in matchState.concededPlayerIds &&
+                    seat.playerId !in presentPlayerIds
             }
         }
-        while (isBoardLockedWaitingForPlayers && isGuestPeer) {
+    }
+    val awayPlayerIds = remember(awayPlayers) {
+        awayPlayers.map { it.playerId }.toSet()
+    }
+    val hostSeatId = matchState.hostPlayerId ?: matchState.players.firstOrNull()?.playerId
+    val isHostCurrentlyAway = isMultiplayer && isGuestPeer && hostSeatId != null && hostSeatId in awayPlayerIds
+    val awayBannerSignature = remember(matchState.matchId, awayPlayerIds) {
+        if (awayPlayerIds.isEmpty()) null
+        else "${matchState.matchId}:${awayPlayerIds.sorted().joinToString(",")}"
+    }
+    var dismissedAwayBannerSignature by remember { mutableStateOf<String?>(null) }
+    var showPresenceDialog by remember { mutableStateOf(false) }
+
+    // Keep background sync gently ticking only while a Guest sees the Host is away so
+    // any moves made while Host was off-screen sync immediately upon Host return.
+    LaunchedEffect(isHostCurrentlyAway, isGuestPeer) {
+        while (isHostCurrentlyAway && isGuestPeer) {
+            delay(3_500L)
             onRequestSync()
-            delay(2_200L)
         }
     }
 
@@ -1048,6 +1059,7 @@ fun TabletopScreen(
                                 focusedOpponentId = activeFocusedOpponent.playerId,
                                 activeTurnPlayerId = matchState.activePlayerId,
                                 concededPlayerIds = matchState.concededPlayerIds,
+                                awayPlayerIds = awayPlayerIds,
                                 battlefieldCountByPlayer = { pid -> zoneCards(pid, GameZone.BATTLEFIELD).size },
                                 handCountByPlayer = { pid -> zoneCards(pid, GameZone.HAND).size },
                                 isTargetSelectionActive = pendingTargetSourceCard != null,
@@ -1079,6 +1091,8 @@ fun TabletopScreen(
                             allOpponents = if (isPodMode) listOf(opponentPlayer) else allOpponents,
                             isMultiplayer = isMultiplayer,
                             isOpponentActiveTurn = matchState.activePlayerId == opponentPlayer.playerId,
+                            isOpponentAway = opponentPlayer.playerId in awayPlayerIds,
+                            onAwayBadgeTapped = { showPresenceDialog = true },
                             topLibraryCard = opponentLibrary.firstOrNull()?.takeIf { opponentPlayer.revealTopOfLibrary },
                             commandCount = zoneCards(opponentPlayer.playerId, GameZone.COMMAND).size,
                             libraryCount = opponentLibrary.size,
@@ -1643,12 +1657,14 @@ fun TabletopScreen(
             else "${matchState.matchId}:${matchState.concededPlayerIds.sorted().joinToString(",")}"
         }
         val showConcedeBanner = concedeSignature != null && concedeSignature != dismissedConcedeSignature
+        val showAwayNotice = awayBannerSignature != null && awayBannerSignature != dismissedAwayBannerSignature
 
         if (activeTargetSource != null ||
             activeAttachSource != null ||
             activePriorityAlerts.isNotEmpty() ||
             activeControlRequests.isNotEmpty() ||
-            showConcedeBanner
+            showConcedeBanner ||
+            showAwayNotice
         ) {
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
@@ -1657,6 +1673,57 @@ fun TabletopScreen(
                     .align(Alignment.TopCenter)
                     .padding(top = 6.dp)
             ) {
+                if (showAwayNotice && awayPlayers.isNotEmpty()) {
+                    val awaySummary = when {
+                        awayPlayers.size == 1 && isHostCurrentlyAway ->
+                            "⏳ ${awayPlayers.first().name} (Host) is away • Syncs on return"
+                        awayPlayers.size == 1 ->
+                            "⏳ ${awayPlayers.first().name} is away from screen"
+                        else ->
+                            "⏳ ${awayPlayers.joinToString(", ") { it.name }} are away"
+                    }
+                    Surface(
+                        onClick = { showPresenceDialog = true },
+                        shape = RoundedCornerShape(14.dp),
+                        color = ArenaSurfaceDark.copy(alpha = 0.90f),
+                        border = BorderStroke(1.dp, ArenaGold.copy(alpha = 0.65f)),
+                        shadowElevation = 6.dp,
+                        modifier = Modifier.widthIn(max = 460.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                        ) {
+                            Text(
+                                text = awaySummary,
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = ArenaGold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false)
+                            )
+                            if (isGuestPeer) {
+                                ArenaStatusPill(
+                                    text = "Sync",
+                                    color = ArenaCyan,
+                                    onClick = onRequestSync
+                                )
+                            }
+                            Icon(
+                                imageVector = ArenaIcons.Close,
+                                contentDescription = "Dismiss away notice",
+                                tint = ArenaOnSurfaceVariantDark,
+                                modifier = Modifier
+                                    .size(14.dp)
+                                    .clickable {
+                                        dismissedAwayBannerSignature = awayBannerSignature
+                                    }
+                            )
+                        }
+                    }
+                }
                 if (activeTargetSource != null || activeAttachSource != null) {
                     Surface(
                         shape = RoundedCornerShape(14.dp),
@@ -2114,27 +2181,31 @@ fun TabletopScreen(
             )
         }
 
-        // Full-Screen Pause & Anti-Free-Scry Lock Overlay whenever any player is away or disconnected
-        if (isBoardLockedWaitingForPlayers) {
+        // Optional non-blocking Player Presence Sheet (opened only when tapping an Away notice/badge)
+        if (showPresenceDialog && isMultiplayer) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
                     .zIndex(500f)
-                    .background(Color(0xDE070C16))
+                    .background(Color(0xA6070C16))
                     .clickable(
                         indication = null,
                         interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
-                    ) { /* Block all board, hand, and library taps underneath */ },
+                    ) { showPresenceDialog = false },
                 contentAlignment = Alignment.Center
             ) {
                 Surface(
                     shape = RoundedCornerShape(18.dp),
                     color = ArenaSurfaceDark,
-                    border = BorderStroke(1.5.dp, ArenaGold.copy(alpha = 0.75f)),
+                    border = BorderStroke(1.5.dp, ArenaGold.copy(alpha = 0.7f)),
                     shadowElevation = 20.dp,
                     modifier = Modifier
-                        .widthIn(min = 360.dp, max = 520.dp)
+                        .widthIn(min = 340.dp, max = 500.dp)
                         .heightIn(max = 360.dp)
+                        .clickable(
+                            indication = null,
+                            interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
+                        ) { /* consume clicks inside card */ }
                 ) {
                     Column(
                         modifier = Modifier
@@ -2148,13 +2219,13 @@ fun TabletopScreen(
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             Icon(
-                                imageVector = ArenaIcons.Lock,
+                                imageVector = ArenaIcons.Eye,
                                 contentDescription = null,
                                 tint = ArenaGold,
                                 modifier = Modifier.size(20.dp)
                             )
                             Text(
-                                text = "Match Paused (⏱ ${formatMatchTimer(matchElapsedSeconds)}) — Waiting for Players",
+                                text = "Tabletop Presence (⏱ ${formatMatchTimer(matchElapsedSeconds)})",
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.ExtraBold,
                                 color = Color.White
@@ -2162,7 +2233,7 @@ fun TabletopScreen(
                         }
 
                         Text(
-                            text = "Board changes and hidden-zone inspection are locked while an active player is away. Conceded players do not pause the match.",
+                            text = "The match stays live and playable while anyone is away. Returning players automatically re-sync to the current board.",
                             style = MaterialTheme.typography.bodySmall,
                             color = ArenaOnSurfaceVariantDark,
                             textAlign = TextAlign.Center
@@ -2174,15 +2245,13 @@ fun TabletopScreen(
                         ) {
                             matchState.players.forEach { seat ->
                                 val isConceded = seat.playerId in matchState.concededPlayerIds
-                                val isExempt = seat.playerId in matchState.absentExemptPlayerIds
                                 val isPresent = seat.playerId in presentPlayerIds ||
                                     seat.playerId == localPlayer.playerId
                                 val seatAccent = seatAccentColor(seat.seatColorIndex)
                                 val borderTint = when {
                                     isConceded -> ArenaOutlineVariantDark
                                     isPresent -> ArenaEmerald.copy(alpha = 0.5f)
-                                    isExempt -> ArenaCyan.copy(alpha = 0.55f)
-                                    else -> ArenaGold.copy(alpha = 0.5f)
+                                    else -> ArenaGold.copy(alpha = 0.55f)
                                 }
                                 Surface(
                                     shape = RoundedCornerShape(10.dp),
@@ -2209,10 +2278,10 @@ fun TabletopScreen(
                                                     .background(seatAccent)
                                             )
                                             Text(
-                                                text = if (seat.playerId == localPlayer.playerId) {
-                                                    "${seat.name} (You)"
-                                                } else {
-                                                    seat.name
+                                                text = buildString {
+                                                    append(seat.name)
+                                                    if (seat.playerId == localPlayer.playerId) append(" (You)")
+                                                    else if (seat.playerId == hostSeatId) append(" (Host)")
                                                 },
                                                 fontSize = 12.sp,
                                                 fontWeight = FontWeight.Bold,
@@ -2221,34 +2290,17 @@ fun TabletopScreen(
                                                 overflow = TextOverflow.Ellipsis
                                             )
                                         }
-                                        Row(
-                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            val statusText = when {
-                                                isConceded -> "🏳️ Conceded"
-                                                isPresent -> "✓ Present"
-                                                isExempt -> "⏭ Exempt"
-                                                else -> "⏳ Away"
-                                            }
-                                            val statusColor = when {
-                                                isConceded -> ArenaOnSurfaceVariantDark
-                                                isPresent -> ArenaEmerald
-                                                isExempt -> ArenaCyan
-                                                else -> ArenaGold
-                                            }
-                                            ArenaStatusPill(text = statusText, color = statusColor)
-
-                                            if (!isGuestPeer && !isPresent && !isConceded && seat.playerId != localPlayer.playerId) {
-                                                ArenaStatusPill(
-                                                    text = if (isExempt) "Wait Again" else "Continue Without",
-                                                    color = if (isExempt) ArenaGold else ArenaCyan,
-                                                    onClick = {
-                                                        onToggleAbsentPlayerExemption(seat.playerId, !isExempt)
-                                                    }
-                                                )
-                                            }
+                                        val statusText = when {
+                                            isConceded -> "🏳️ Conceded"
+                                            isPresent -> "✓ Present"
+                                            else -> "⏳ Away"
                                         }
+                                        val statusColor = when {
+                                            isConceded -> ArenaOnSurfaceVariantDark
+                                            isPresent -> ArenaEmerald
+                                            else -> ArenaGold
+                                        }
+                                        ArenaStatusPill(text = statusText, color = statusColor)
                                     }
                                 }
                             }
@@ -2260,7 +2312,10 @@ fun TabletopScreen(
                         ) {
                             if (isGuestPeer) {
                                 Button(
-                                    onClick = onRequestSync,
+                                    onClick = {
+                                        onRequestSync()
+                                        showPresenceDialog = false
+                                    },
                                     colors = ButtonDefaults.buttonColors(containerColor = ArenaCyan)
                                 ) {
                                     Text(
@@ -2270,29 +2325,22 @@ fun TabletopScreen(
                                     )
                                 }
                             } else {
-                                Button(
-                                    onClick = onOpenMultiplayerLobby,
-                                    colors = ButtonDefaults.buttonColors(containerColor = ArenaGold)
+                                OutlinedButton(
+                                    onClick = {
+                                        showPresenceDialog = false
+                                        onOpenMultiplayerLobby()
+                                    },
+                                    border = BorderStroke(1.dp, ArenaGold.copy(alpha = 0.65f))
                                 ) {
-                                    Text(
-                                        text = "Reconnect in Lobby",
-                                        fontWeight = FontWeight.ExtraBold,
-                                        color = Color(0xFF1E1300)
-                                    )
+                                    Text("Open Lobby", color = ArenaGold)
                                 }
                             }
 
-                            OutlinedButton(
-                                onClick = { activeMatchToolsTab = MatchToolsTab.LOG }
+                            Button(
+                                onClick = { showPresenceDialog = false },
+                                colors = ButtonDefaults.buttonColors(containerColor = ArenaSurfaceContainerDark)
                             ) {
-                                Text("Action Log", color = Color.White)
-                            }
-
-                            OutlinedButton(
-                                onClick = { requestExitToHome() },
-                                border = BorderStroke(1.dp, ArenaCrimson.copy(alpha = 0.6f))
-                            ) {
-                                Text("Exit", color = ArenaCrimson)
+                                Text("Back to Match", color = Color.White, fontWeight = FontWeight.Bold)
                             }
                         }
                     }
@@ -3027,6 +3075,8 @@ private fun OpponentHudStrip(
     allOpponents: List<PlayerState>,
     isMultiplayer: Boolean,
     isOpponentActiveTurn: Boolean,
+    isOpponentAway: Boolean = false,
+    onAwayBadgeTapped: () -> Unit = {},
     topLibraryCard: CardInstance?,
     commandCount: Int,
     libraryCount: Int,
@@ -3087,6 +3137,22 @@ private fun OpponentHudStrip(
                         color = Color.White,
                         maxLines = 1
                     )
+                    if (isOpponentAway) {
+                        Surface(
+                            onClick = onAwayBadgeTapped,
+                            shape = RoundedCornerShape(6.dp),
+                            color = ArenaGoldContainer.copy(alpha = 0.9f),
+                            border = BorderStroke(0.8.dp, ArenaGold.copy(alpha = 0.7f))
+                        ) {
+                            Text(
+                                text = "⏳ Away",
+                                fontSize = 9.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                color = ArenaGold,
+                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                            )
+                        }
+                    }
                 }
             }
 
@@ -5250,6 +5316,7 @@ private fun PodFocusSwitcherStrip(
     focusedOpponentId: String,
     activeTurnPlayerId: String,
     concededPlayerIds: Set<String>,
+    awayPlayerIds: Set<String> = emptySet(),
     battlefieldCountByPlayer: (String) -> Int,
     handCountByPlayer: (String) -> Int,
     isTargetSelectionActive: Boolean,
@@ -5285,6 +5352,7 @@ private fun PodFocusSwitcherStrip(
             val isFocused = seat.playerId == focusedOpponentId
             val isActive = seat.playerId == activeTurnPlayerId
             val isConceded = seat.playerId in concededPlayerIds
+            val isAway = !isConceded && seat.playerId in awayPlayerIds
             val accent = seatAccentColor(seat.seatColorIndex)
             val boardCount = battlefieldCountByPlayer(seat.playerId)
             val handCount = handCountByPlayer(seat.playerId)
@@ -5317,7 +5385,11 @@ private fun PodFocusSwitcherStrip(
                             .background(accent)
                     )
                     Text(
-                        text = if (isConceded) "🏳️ ${seat.name}" else seat.name,
+                        text = when {
+                            isConceded -> "🏳️ ${seat.name}"
+                            isAway -> "⏳ ${seat.name}"
+                            else -> seat.name
+                        },
                         fontSize = 9.5.sp,
                         fontWeight = if (isFocused) FontWeight.ExtraBold else FontWeight.Bold,
                         color = Color.White,
@@ -5458,10 +5530,12 @@ private fun PodSplitOpponentPanel(
                             fontSize = 9.sp,
                             color = ArenaGold
                         )
-                    } else if (isAway) {
+                    }
+                    if (isAway && !isConceded) {
                         Text(
-                            text = "⏳",
-                            fontSize = 8.5.sp,
+                            text = "⏳ Away",
+                            fontSize = 8.sp,
+                            fontWeight = FontWeight.ExtraBold,
                             color = ArenaGold
                         )
                     }

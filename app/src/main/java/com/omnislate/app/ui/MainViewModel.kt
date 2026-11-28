@@ -575,6 +575,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val pendingGuestActions = ArrayDeque<Pair<String, GameAction>>()
     private var guestAuthoritativeState: MatchState? = null
     private val hostLastAckedClientActionIds = ConcurrentHashMap<String, String>()
+    private val hostProcessedClientActionIds = LinkedHashSet<String>()
     private var debouncedSaveJob: Job? = null
 
     // Seats (in the currently hosted match) whose library already holds the Guest's real deck,
@@ -728,6 +729,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 } else {
                     val myAcked = lastAckedClientActionIds[localSeatPlayerId.value]
                     pruneAcknowledgedGuestActions(myAcked)
+                    if (pendingGuestActions.isNotEmpty()) {
+                        resendPendingGuestActions()
+                    }
                 }
                 _activeMatchState.value = applyPendingGuestActions(authoritative)
                 _isResumingMultiplayerMatch.value = false
@@ -893,6 +897,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     /** Guest: ask the Host to re-send the full current board. */
     fun requestBoardSyncFromHost() {
+        if (multiplayerRole.value == MultiplayerRole.GUEST && pendingGuestActions.isNotEmpty()) {
+            resendPendingGuestActions()
+        }
         multiplayerManager.requestFullSyncFromHost()
     }
 
@@ -1082,6 +1089,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         return state
     }
 
+    private fun resendPendingGuestActions() {
+        if (multiplayerRole.value != MultiplayerRole.GUEST) return
+        for ((clientActionId, pendingAction) in pendingGuestActions.toList()) {
+            multiplayerManager.sendActionRequestToHost(pendingAction, clientActionId)
+        }
+    }
+
     private fun scheduleDebouncedSaveMatch(state: MatchState, immediate: Boolean = false) {
         debouncedSaveJob?.cancel()
         debouncedSaveJob = viewModelScope.launch {
@@ -1196,10 +1210,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             while (true) {
                 delay(1_000L)
                 val active = _activeMatchState.value
-                if (_currentDestination.value == AppDestination.TABLETOP &&
-                    active != null &&
-                    isEveryMatchPlayerPresent(active)
-                ) {
+                if (_currentDestination.value == AppDestination.TABLETOP && active != null) {
                     val nextElapsed = _matchElapsedSeconds.value + 1L
                     _matchElapsedSeconds.value = nextElapsed
                     multiplayerManager.updateLocalMatchElapsedSeconds(nextElapsed)
@@ -2842,6 +2853,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         pendingGuestActions.clear()
         guestAuthoritativeState = null
         hostLastAckedClientActionIds.clear()
+        hostProcessedClientActionIds.clear()
         dismissIncomingRoomMessagePopup()
         hostHighRollResult = null
         roomEverHadConnectedGuests = false
@@ -4234,7 +4246,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 return@launch
             }
 
-            if (action !is GameAction.JoinSeat && !isEveryMatchPlayerPresent(current, MultiplayerRole.HOST)) {
+            if (clientActionId != null && clientActionId in hostProcessedClientActionIds) {
+                // Idempotent duplicate retry from a Guest (e.g. after Host returned from background)
                 multiplayerManager.broadcastStateSnapshot(
                     matchState = current,
                     lastAckedClientActionIds = hostLastAckedClientActionIds.toMap(),
@@ -4265,12 +4278,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val stampedCurrent = current.copy(elapsedMatchSeconds = _matchElapsedSeconds.value)
             if (action is GameAction.StartMatch) {
                 clearUndoHistory()
+                hostProcessedClientActionIds.clear()
             } else if (action !is GameAction.JoinSeat) {
                 pushUndoSnapshot(stampedCurrent)
             }
             val updated = applyGuestActionOnHost(stampedCurrent, action)
             if (clientActionId != null) {
                 hostLastAckedClientActionIds[senderPlayerId] = clientActionId
+                hostProcessedClientActionIds.add(clientActionId)
+                while (hostProcessedClientActionIds.size > 128) {
+                    val oldest = hostProcessedClientActionIds.firstOrNull() ?: break
+                    hostProcessedClientActionIds.remove(oldest)
+                }
             }
             _activeMatchState.value = updated
 
@@ -4577,10 +4596,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val actorId = localSeatPlayerId.value
         val isMultiplayerSession = role != MultiplayerRole.SOLO || current.isMultiplayerMatch
 
-        if (isMultiplayerSession && !isEveryMatchPlayerPresent(current, role)) {
-            return
-        }
-
         if (isMultiplayerSession &&
             !GameReducer.isActionAuthorized(
                 state = current,
@@ -4654,8 +4669,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun undoLastAction() {
         val current = _activeMatchState.value ?: return
         val role = multiplayerRole.value
-        val isMultiplayerSession = role != MultiplayerRole.SOLO || current.isMultiplayerMatch
-        if (isMultiplayerSession && !isEveryMatchPlayerPresent(current, role)) return
 
         when (role) {
             MultiplayerRole.SOLO -> {
@@ -4688,7 +4701,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun performHostUndo(requestedByPlayerId: String) {
         val current = _activeMatchState.value ?: return
         if (multiplayerRole.value != MultiplayerRole.HOST) return
-        if (!isEveryMatchPlayerPresent(current, MultiplayerRole.HOST)) return
         if (!current.canPlayerUndo(requestedByPlayerId, isMultiplayer = true)) return
 
         val restored = synchronized(undoHistory) {
@@ -4735,7 +4747,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (matchLaunchJob?.isActive == true) return
         val current = _activeMatchState.value ?: return
         if (multiplayerRole.value == MultiplayerRole.GUEST) return
-        if (!isEveryMatchPlayerPresent(current)) return
 
         matchLaunchJob = viewModelScope.launch {
             val token = beginLoading(

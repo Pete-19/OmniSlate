@@ -1645,7 +1645,7 @@ class WebRtcMultiplayerManager(
             MultiplayerRole.GUEST -> {
                 val seatId = _localSeatPlayerId.value
                 _presentTabletopPlayerIds.update { current ->
-                    if (isPresent) current else current - seatId
+                    if (isPresent) current + seatId else current - seatId
                 }
                 sendEnvelopeToHost(
                     envelope = NetworkEnvelope.PeerPresenceUpdate(
