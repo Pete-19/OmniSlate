@@ -1,8 +1,10 @@
 package com.omnislate.app.ads
 
+import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
+import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -39,6 +41,7 @@ import com.google.android.gms.ads.AdRequest
 import com.google.android.gms.ads.AdSize
 import com.google.android.gms.ads.AdView
 import com.google.android.gms.ads.MobileAds
+import com.google.android.ump.ConsentDebugSettings
 import com.google.android.ump.ConsentInformation
 import com.google.android.ump.ConsentRequestParameters
 import com.google.android.ump.UserMessagingPlatform
@@ -50,6 +53,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import java.security.MessageDigest
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 
 private const val GOOGLE_TEST_ADAPTIVE_BANNER_AD_UNIT_ID =
@@ -93,6 +98,52 @@ object OmniSlateAdsManager {
         )
     }
 
+    /**
+     * Debug-only helper to simulate a first-time EU/EEA user and preview the published AdMob
+     * GDPR consent dialog on both emulators and physical devices. Never executes in release builds.
+     */
+    fun previewEeaConsentForDebug(activity: Activity, onStatus: (String) -> Unit = {}) {
+        if (!BuildConfig.DEBUG) return
+
+        val appContext = activity.applicationContext
+        val consentInformation = UserMessagingPlatform.getConsentInformation(activity)
+        consentInformation.reset()
+
+        val debugBuilder = ConsentDebugSettings.Builder(activity)
+            .setDebugGeography(ConsentDebugSettings.DebugGeography.DEBUG_GEOGRAPHY_EEA)
+        computeDebugDeviceHashedId(activity)?.let { hashedId ->
+            debugBuilder.addTestDeviceHashedId(hashedId)
+        }
+
+        val params = ConsentRequestParameters.Builder()
+            .setConsentDebugSettings(debugBuilder.build())
+            .build()
+
+        onStatus("Requesting EU/EEA GDPR form...")
+        consentInformation.requestConsentInfoUpdate(
+            activity,
+            params,
+            {
+                UserMessagingPlatform.loadAndShowConsentFormIfRequired(activity) { formError ->
+                    updateConsentState(consentInformation, appContext)
+                    if (formError != null) {
+                        onStatus("UMP form error (${formError.errorCode}): ${formError.message}")
+                    } else {
+                        onStatus(
+                            "GDPR preview finished • canRequestAds=${consentInformation.canRequestAds()}"
+                        )
+                    }
+                }
+            },
+            { requestError ->
+                updateConsentState(consentInformation, appContext)
+                onStatus(
+                    "UMP update failed (${requestError.errorCode}): ${requestError.message}"
+                )
+            }
+        )
+    }
+
     fun showPrivacyOptionsForm(activity: Activity, onDismissed: (String?) -> Unit = {}) {
         val appContext = activity.applicationContext
         val consentInformation = UserMessagingPlatform.getConsentInformation(activity)
@@ -117,6 +168,20 @@ object OmniSlateAdsManager {
                 MobileAds.initialize(appContext) {}
             }
         }
+    }
+
+    @SuppressLint("HardwareIds")
+    private fun computeDebugDeviceHashedId(context: Context): String? {
+        val androidId = Settings.Secure.getString(
+            context.contentResolver,
+            Settings.Secure.ANDROID_ID
+        )?.takeIf { it.isNotBlank() } ?: return null
+        return runCatching {
+            val digest = MessageDigest.getInstance("MD5").digest(androidId.toByteArray())
+            digest.joinToString(separator = "") { byte ->
+                "%02X".format(Locale.US, byte)
+            }
+        }.getOrNull()
     }
 }
 
@@ -187,7 +252,7 @@ fun OmniSlateBannerAdSlot(modifier: Modifier = Modifier) {
 fun OmniSlateAdPrivacySettingsRow(modifier: Modifier = Modifier) {
     val isPrivacyOptionsRequired by OmniSlateAdsManager.isPrivacyOptionsRequired
         .collectAsStateWithLifecycle()
-    if (!isPrivacyOptionsRequired) return
+    if (!isPrivacyOptionsRequired && !BuildConfig.DEBUG) return
 
     val context = LocalContext.current
     var statusMessage by remember { mutableStateOf<String?>(null) }
@@ -210,29 +275,56 @@ fun OmniSlateAdPrivacySettingsRow(modifier: Modifier = Modifier) {
                 color = MaterialTheme.colorScheme.onSurface
             )
             Text(
-                text = "Review or update your consent choices for ads shown in the Play Store edition.",
+                text = if (isPrivacyOptionsRequired) {
+                    "Review or update your consent choices for ads shown in the Play Store edition."
+                } else {
+                    "Debug preview tool for testing your AdMob EU/EEA GDPR consent popup (hidden in release builds)."
+                },
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
             Spacer(modifier = Modifier.height(2.dp))
-            OutlinedButton(
-                onClick = {
-                    val activity = context.findActivity()
-                    if (activity != null) {
-                        OmniSlateAdsManager.showPrivacyOptionsForm(activity) { errorMsg ->
-                            statusMessage = errorMsg ?: "Privacy preferences updated."
+            if (isPrivacyOptionsRequired) {
+                OutlinedButton(
+                    onClick = {
+                        val activity = context.findActivity()
+                        if (activity != null) {
+                            OmniSlateAdsManager.showPrivacyOptionsForm(activity) { errorMsg ->
+                                statusMessage = errorMsg ?: "Privacy preferences updated."
+                            }
                         }
-                    }
-                },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(38.dp)
-            ) {
-                Text(
-                    text = "Manage Ad Privacy Options",
-                    style = MaterialTheme.typography.labelMedium,
-                    fontWeight = FontWeight.Bold
-                )
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(38.dp)
+                ) {
+                    Text(
+                        text = "Manage Ad Privacy Options",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+            if (BuildConfig.DEBUG) {
+                OutlinedButton(
+                    onClick = {
+                        val activity = context.findActivity()
+                        if (activity != null) {
+                            OmniSlateAdsManager.previewEeaConsentForDebug(activity) { msg ->
+                                statusMessage = msg
+                            }
+                        }
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(38.dp)
+                ) {
+                    Text(
+                        text = "Preview EU GDPR Consent (Debug)",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
             }
             if (!statusMessage.isNullOrBlank()) {
                 Text(
