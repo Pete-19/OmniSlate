@@ -6,116 +6,303 @@
     android:viewportWidth="108"
     android:viewportHeight="108">
 
-    <!-- All artwork strictly within the 66dp x 66dp safe zone (21..87) -->
+    <!-- All artwork sits cleanly inside the 66dp x 66dp adaptive safe zone (21..87) -->
 
-    <!-- 1. Top-Left Card Silhouette with Yellowy-Golden Border (x: 27..51, y: 26..58) -->
+    <!-- 1. Subtle Drop Shadow Under Hexagonal Slate Crest -->
     <path
-        android:fillColor="#F2111827"
-        android:pathData="M30.5,26H47.5A3.5,3.5 0,0 1,51 29.5V54.5A3.5,3.5 0,0 1,47.5 58H30.5A3.5,3.5 0,0 1,27 54.5V29.5A3.5,3.5 0,0 1,30.5 26Z"
-        android:strokeWidth="2.3"
-        android:strokeColor="#FACC15"
-        android:strokeLineJoin="round" />
-    <!-- Top-Left Card Inner Golden Frame & Rules Lines -->
-    <path
-        android:fillColor="#22F59E0B"
-        android:pathData="M30.5,30H47.5V43.5H30.5Z"
-        android:strokeWidth="1.1"
-        android:strokeColor="#B3FDE047"
-        android:strokeLineJoin="round" />
-    <path
-        android:fillColor="#00000000"
-        android:pathData="M31,48H47M31,52H41.5"
-        android:strokeWidth="1.3"
-        android:strokeLineCap="round"
-        android:strokeColor="#CCFDE047" />
+        android:fillColor="#6602050B"
+        android:pathData="M54,25.2L81.4,41.0V71.5L54,87.2L26.6,71.5V41.0Z" />
 
-    <!-- 2. Infinity Loop Under-Weave Strand (passes over Top-Left Card, behind Bottom-Right Card) -->
-    <path
-        android:fillColor="#00000000"
-        android:pathData="M28,49C25,63 41,66 54,54C67,42 83,45 80,59"
-        android:strokeWidth="7.5"
-        android:strokeLineCap="round"
-        android:strokeColor="#2E10B981" />
-    <path
-        android:fillColor="#00000000"
-        android:pathData="M28,49C25,63 41,66 54,54C67,42 83,45 80,59"
-        android:strokeWidth="4.2"
-        android:strokeLineCap="round"
-        android:strokeColor="#6610B981" />
-    <path
-        android:fillColor="#00000000"
-        android:pathData="M28,49C25,63 41,66 54,54C67,42 83,45 80,59"
-        android:strokeWidth="2.1"
-        android:strokeLineCap="round"
-        android:strokeColor="#10B981" />
-
-    <!-- 3. Bottom-Right Card Silhouette with Yellowy-Golden Border (x: 57..81, y: 50..82) -->
-    <path
-        android:fillColor="#F2111827"
-        android:pathData="M60.5,50H77.5A3.5,3.5 0,0 1,81 53.5V78.5A3.5,3.5 0,0 1,77.5 82H60.5A3.5,3.5 0,0 1,57 78.5V53.5A3.5,3.5 0,0 1,60.5 50Z"
-        android:strokeWidth="2.3"
-        android:strokeColor="#FACC15"
-        android:strokeLineJoin="round" />
-    <!-- Bottom-Right Card Inner Golden Frame & Rules Lines -->
-    <path
-        android:fillColor="#2210B981"
-        android:pathData="M60.5,54H77.5V67.5H60.5Z"
-        android:strokeWidth="1.1"
-        android:strokeColor="#B3FDE047"
-        android:strokeLineJoin="round" />
-    <path
-        android:fillColor="#00000000"
-        android:pathData="M61,72H77M61,76H71.5"
-        android:strokeWidth="1.3"
-        android:strokeLineCap="round"
-        android:strokeColor="#CCFDE047" />
-
-    <!-- 4. Primary Glowing Emerald Infinity / Figure-Eight S-Curve Over-Weave -->
-    <!-- Outer soft emerald aura -->
-    <path
-        android:fillColor="#00000000"
-        android:pathData="M28,49C31,35 45,39 54,54C63,69 77,73 80,59"
-        android:strokeWidth="8.5"
-        android:strokeLineCap="round"
-        android:strokeColor="#3810B981" />
-    <!-- Mid emerald glow -->
-    <path
-        android:fillColor="#00000000"
-        android:pathData="M28,49C31,35 45,39 54,54C63,69 77,73 80,59"
-        android:strokeWidth="4.8"
-        android:strokeLineCap="round"
-        android:strokeColor="#8010B981" />
-    <!-- Sharp bright core stroke (#34D399 to #10B981 gradient) -->
-    <path
-        android:fillColor="#00000000"
-        android:pathData="M28,49C31,35 45,39 54,54C63,69 77,73 80,59"
-        android:strokeWidth="2.4"
-        android:strokeLineCap="round">
-        <aapt:attr name="android:strokeColor">
+    <!-- 2. Outer Sculpted Hexagonal Slate Crest (Lit Top-Left to Deep Obsidian Bottom-Right) -->
+    <path android:pathData="M54,23.5L80.4,38.75V69.25L54,84.5L27.6,69.25V38.75Z">
+        <aapt:attr name="android:fillColor">
             <gradient
                 android:endX="80"
-                android:endY="59"
+                android:endY="84"
                 android:startX="28"
-                android:startY="49"
+                android:startY="24"
                 android:type="linear">
                 <item
-                    android:color="#34D399"
+                    android:color="#2E3F5E"
                     android:offset="0.0" />
                 <item
-                    android:color="#6EE7B7"
-                    android:offset="0.5" />
+                    android:color="#182338"
+                    android:offset="0.48" />
                 <item
-                    android:color="#10B981"
+                    android:color="#0B111E"
                     android:offset="1.0" />
             </gradient>
         </aapt:attr>
     </path>
 
-    <!-- Center Phase-Shift Energy Node -->
+    <!-- 3. Faceted Bevel Planes on the Hexagonal Crest -->
+    <!-- Upper-Left Lit Slate Bevel -->
     <path
-        android:fillColor="#4034D399"
-        android:pathData="M54,54m-4.2,0a4.2,4.2 0,1 1,8.4 0a4.2,4.2 0,1 1,-8.4 0" />
+        android:fillColor="#2694A3B8"
+        android:pathData="M54,23.5L27.6,38.75L31.9,41.25L54,28.5Z" />
+    <!-- Upper-Right Soft Gold-Tinted Bevel -->
     <path
-        android:fillColor="#FDE047"
-        android:pathData="M54,54m-1.8,0a1.8,1.8 0,1 1,3.6 0a1.8,1.8 0,1 1,-3.6 0" />
+        android:fillColor="#1CFDE047"
+        android:pathData="M54,23.5L80.4,38.75L76.1,41.25L54,28.5Z" />
+    <!-- Lower-Right Shadowed Bevel -->
+    <path
+        android:fillColor="#5203060C"
+        android:pathData="M80.4,69.25L54,84.5L54,79.5L76.1,66.75Z" />
+    <!-- Lower-Left Deep Slate Bevel -->
+    <path
+        android:fillColor="#38050912"
+        android:pathData="M27.6,69.25L54,84.5L54,79.5L31.9,66.75Z" />
+
+    <!-- 4. Recessed Inner Obsidian Slate Plate -->
+    <path android:pathData="M54,28.5L76.1,41.25V66.75L54,79.5L31.9,66.75V41.25Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:centerX="54"
+                android:centerY="53"
+                android:gradientRadius="26"
+                android:type="radial">
+                <item
+                    android:color="#19334D"
+                    android:offset="0.0" />
+                <item
+                    android:color="#101B2E"
+                    android:offset="0.58" />
+                <item
+                    android:color="#090F1B"
+                    android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Subtle Recessed Inner Border -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M54,28.5L76.1,41.25V66.75L54,79.5L31.9,66.75V41.25Z"
+        android:strokeWidth="0.9"
+        android:strokeColor="#4D38BDF8"
+        android:strokeLineJoin="round" />
+
+    <!-- 5. Luminous Cyan Core Glow Behind the 3-Card Fan -->
+    <path android:pathData="M54,52m-19,0a19,19 0,1 1,38 0a19,19 0,1 1,-38 0">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:centerX="54"
+                android:centerY="52"
+                android:gradientRadius="19"
+                android:type="radial">
+                <item
+                    android:color="#6638BDF8"
+                    android:offset="0.0" />
+                <item
+                    android:color="#2438BDF8"
+                    android:offset="0.55" />
+                <item
+                    android:color="#0038BDF8"
+                    android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- 6. Outer Metallic Gold Rim of the Hexagonal Crest -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M54,23.5L80.4,38.75V69.25L54,84.5L27.6,69.25V38.75Z"
+        android:strokeWidth="2.1"
+        android:strokeLineJoin="round">
+        <aapt:attr name="android:strokeColor">
+            <gradient
+                android:endX="80"
+                android:endY="84"
+                android:startX="28"
+                android:startY="24"
+                android:type="linear">
+                <item
+                    android:color="#FEF08A"
+                    android:offset="0.0" />
+                <item
+                    android:color="#F5B041"
+                    android:offset="0.5" />
+                <item
+                    android:color="#B45309"
+                    android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- 7. Left Card in the 3-Card Fan -->
+    <group
+        android:pivotX="54"
+        android:pivotY="67"
+        android:rotation="-22">
+        <path
+            android:pathData="M45.8,39.0H59.8A2.4,2.4 0,0 1,62.2 41.4V63.0A2.4,2.4 0,0 1,59.8 65.4H45.8A2.4,2.4 0,0 1,43.4 63.0V41.4A2.4,2.4 0,0 1,45.8 39.0Z"
+            android:strokeWidth="1.5"
+            android:strokeColor="#D99B26"
+            android:strokeLineJoin="round">
+            <aapt:attr name="android:fillColor">
+                <gradient
+                    android:endX="62"
+                    android:endY="65"
+                    android:startX="43"
+                    android:startY="39"
+                    android:type="linear">
+                    <item
+                        android:color="#1E2C46"
+                        android:offset="0.0" />
+                    <item
+                        android:color="#0E1525"
+                        android:offset="1.0" />
+                </gradient>
+            </aapt:attr>
+        </path>
+        <!-- Left Card Inner Cyan Accent Frame -->
+        <path
+            android:fillColor="#2438BDF8"
+            android:pathData="M46.2,42.2H59.4V53.8H46.2Z"
+            android:strokeWidth="0.7"
+            android:strokeColor="#6638BDF8" />
+    </group>
+
+    <!-- 8. Right Card in the 3-Card Fan -->
+    <group
+        android:pivotX="54"
+        android:pivotY="67"
+        android:rotation="22">
+        <path
+            android:pathData="M48.2,39.0H62.2A2.4,2.4 0,0 1,64.6 41.4V63.0A2.4,2.4 0,0 1,62.2 65.4H48.2A2.4,2.4 0,0 1,45.8 63.0V41.4A2.4,2.4 0,0 1,48.2 39.0Z"
+            android:strokeWidth="1.5"
+            android:strokeColor="#D99B26"
+            android:strokeLineJoin="round">
+            <aapt:attr name="android:fillColor">
+                <gradient
+                    android:endX="65"
+                    android:endY="65"
+                    android:startX="46"
+                    android:startY="39"
+                    android:type="linear">
+                    <item
+                        android:color="#1E2C46"
+                        android:offset="0.0" />
+                    <item
+                        android:color="#0E1525"
+                        android:offset="1.0" />
+                </gradient>
+            </aapt:attr>
+        </path>
+        <!-- Right Card Inner Gold Accent Frame -->
+        <path
+            android:fillColor="#22F5B041"
+            android:pathData="M48.6,42.2H61.8V53.8H48.6Z"
+            android:strokeWidth="0.7"
+            android:strokeColor="#66F5B041" />
+    </group>
+
+    <!-- 9. Center Hero Card (Elevated Shadow + Luminous Gold Rim) -->
+    <path
+        android:fillColor="#8002060D"
+        android:pathData="M46.0,37.8H62.0A2.8,2.8 0,0 1,64.8 40.6V66.4A2.8,2.8 0,0 1,62.0 69.2H46.0A2.8,2.8 0,0 1,43.2 66.4V40.6A2.8,2.8 0,0 1,46.0 37.8Z" />
+
+    <path
+        android:pathData="M45.8,36.2H62.2A2.8,2.8 0,0 1,65.0 39.0V64.7A2.8,2.8 0,0 1,62.2 67.5H45.8A2.8,2.8 0,0 1,43.0 64.7V39.0A2.8,2.8 0,0 1,45.8 36.2Z"
+        android:strokeWidth="1.9"
+        android:strokeLineJoin="round">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:endX="65"
+                android:endY="68"
+                android:startX="43"
+                android:startY="36"
+                android:type="linear">
+                <item
+                    android:color="#243656"
+                    android:offset="0.0" />
+                <item
+                    android:color="#131E33"
+                    android:offset="0.55" />
+                <item
+                    android:color="#0B111E"
+                    android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+        <aapt:attr name="android:strokeColor">
+            <gradient
+                android:endX="65"
+                android:endY="68"
+                android:startX="43"
+                android:startY="36"
+                android:type="linear">
+                <item
+                    android:color="#FEF9C3"
+                    android:offset="0.0" />
+                <item
+                    android:color="#F5B041"
+                    android:offset="0.52" />
+                <item
+                    android:color="#C27803"
+                    android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Center Card Glowing Art Window -->
+    <path
+        android:pathData="M46.2,39.5H61.8V55.2H46.2Z"
+        android:strokeWidth="0.9"
+        android:strokeColor="#9938BDF8"
+        android:strokeLineJoin="round">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:centerX="54"
+                android:centerY="47.3"
+                android:gradientRadius="11"
+                android:type="radial">
+                <item
+                    android:color="#6638BDF8"
+                    android:offset="0.0" />
+                <item
+                    android:color="#261D4ED8"
+                    android:offset="0.65" />
+                <item
+                    android:color="#1A0B1324"
+                    android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- 10. Radiant 4-Point Omni Star Core Inside Hero Card -->
+    <path android:pathData="M54,41.3Q54.9,46.4 60.0,47.3Q54.9,48.2 54,53.3Q53.1,48.2 48.0,47.3Q53.1,46.4 54,41.3Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:centerX="54"
+                android:centerY="47.3"
+                android:gradientRadius="6.2"
+                android:type="radial">
+                <item
+                    android:color="#FFFFFFFF"
+                    android:offset="0.0" />
+                <item
+                    android:color="#FF7DD3FC"
+                    android:offset="0.52" />
+                <item
+                    android:color="#FF38BDF8"
+                    android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Minimal Card Text Bars Below Art Window -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M47.2,59.4H60.8M49.5,62.8H58.5"
+        android:strokeWidth="1.35"
+        android:strokeColor="#CCFDE68A"
+        android:strokeLineCap="round" />
+
+    <!-- 11. Subtle Gold Crest Gems at Top & Bottom Hex Vertices -->
+    <path
+        android:fillColor="#FEF08A"
+        android:pathData="M54,21.6L55.8,23.5L54,25.4L52.2,23.5Z" />
+    <path
+        android:fillColor="#F5B041"
+        android:pathData="M54,82.6L55.8,84.5L54,86.4L52.2,84.5Z" />
 </vector>
