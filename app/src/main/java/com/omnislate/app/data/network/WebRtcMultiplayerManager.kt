@@ -162,7 +162,8 @@ class WebRtcMultiplayerManager(
     private val onGuestConnectedToHost: (assignedSeatPlayerId: String) -> Unit,
     private val onPeerElapsedTimeSynced: (elapsedSeconds: Long) -> Unit = {},
     private val onAutoYieldedResumeHostToPeer: (IncomingMatchInvite) -> Unit = {},
-    private val onHostResumeJoinRequested: (friendCode: String, displayName: String, matchId: String) -> Unit = { _, _, _ -> }
+    private val onHostResumeJoinRequested: (friendCode: String, displayName: String, matchId: String) -> Unit = { _, _, _ -> },
+    private val onSupersededHostLaunchMatch: (supersededMatchId: String) -> Unit = {}
 ) {
     private val appContext = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -2683,6 +2684,9 @@ class WebRtcMultiplayerManager(
                         return
                     }
                     hostLaunchedMatchId = null
+                    liveHostedMatchId = null
+                    liveHostedIsInMatch = false
+                    onSupersededHostLaunchMatch(ownLaunched)
                 }
 
                 // Drop stale / out-of-order snapshots of the same match
@@ -2861,7 +2865,11 @@ class WebRtcMultiplayerManager(
                         hostSeatId = hostSeatId
                     )
                     if (envelope.leaveRoom) {
-                        clearHostGuestSeat(seatId)
+                        if (effectiveHostedMatchId() != null) {
+                            disconnectHostGuestSeatPreservingIdentity(seatId)
+                        } else {
+                            clearHostGuestSeat(seatId)
+                        }
                         onHostReceivedGuestRoomUpdate(seatId, effectiveFriendCode, envelope)
                     } else {
                         val isResumedRoom = !activeResumedMatchId.isNullOrBlank()
@@ -3396,6 +3404,37 @@ class WebRtcMultiplayerManager(
             lanWriterFriendCodes.remove(key)
             lanWriterSeatIds.remove(key)
         }
+    }
+
+    /**
+     * Disconnects a Guest seat during an active or resumed match while preserving their
+     * persistent `friendCode` and seat assignment so they can reconnect into the exact same match.
+     */
+    fun disconnectHostGuestSeatPreservingIdentity(seatPlayerId: String) {
+        closeHostSeat(seatPlayerId)
+        val preservedCode = seatToFriendCode[seatPlayerId]
+            ?: _hostSeats.value.firstOrNull { it.seatPlayerId == seatPlayerId }?.friendCode
+        remotePresentGuestSeats.remove(seatPlayerId)
+        guestPresenceLeaseMs.remove(seatPlayerId)
+        if (!preservedCode.isNullOrBlank()) {
+            closeLanSocketsForFriendCode(preservedCode)
+        }
+        _hostSeats.update { seats ->
+            seats.map { seat ->
+                if (seat.seatPlayerId == seatPlayerId) {
+                    seat.copy(
+                        friendCode = seat.friendCode ?: preservedCode,
+                        status = PeerSeatStatus.DISCONNECTED,
+                        transportType = PeerTransportType.NONE,
+                        errorMessage = null
+                    )
+                } else {
+                    seat
+                }
+            }
+        }
+        refreshTransportLabel()
+        recomputeHostPresentPlayerIdsAndBroadcast()
     }
 
     fun clearHostGuestSeat(seatPlayerId: String) {

@@ -5,10 +5,14 @@ import com.omnislate.app.data.network.IncomingGuestSeatResolution
 import com.omnislate.app.data.network.LobbyRoomState
 import com.omnislate.app.data.network.LocalSeatResolution
 import com.omnislate.app.data.network.MatchResumeCoordinator
+import com.omnislate.app.data.network.MultiplayerRole
 import com.omnislate.app.data.network.NetworkEnvelope
 import com.omnislate.app.data.network.NetworkEnvelopeCodec
+import com.omnislate.app.data.network.PeerSeatStatus
 import com.omnislate.app.data.network.ResumeSeatVerification
+import com.omnislate.app.data.network.RoomPhase
 import com.omnislate.app.data.network.RoomSeatInfo
+import com.omnislate.app.data.network.SmartResumeLocalAction
 import com.omnislate.app.data.persistence.MatchPersistenceRepository
 import com.omnislate.app.data.persistence.SavedMatchSeatSummary
 import com.omnislate.app.data.remote.ScryfallBulkDataDto
@@ -1141,5 +1145,137 @@ class MultiplayerScalingUnitTest {
         // Real incoming name upgrades a placeholder OR updates to a new real name
         assertEquals("Alex", repo.pickBetterDisplayName("Player (K7M9P2)", "Alex", "Friend K7M9P2"))
         assertEquals("Alex Prime", repo.pickBetterDisplayName("Alex", "Alex Prime", "Friend K7M9P2"))
+    }
+
+    @Test
+    fun resumeCoordinator_preservesHostRoomAndPreventsDuplicateMatchIdsAcrossLeaveRejoin() {
+        val activeMpMatch = buildFourPlayerMatch(cardsPerPlayer = 4)
+        val soloMatch = activeMpMatch.copy(isMultiplayerMatch = false)
+
+        // 1. Host room MUST stay alive when guests disconnect during IN_MATCH or a Resume Room
+        assertTrue(
+            MatchResumeCoordinator.shouldPreserveHostRoomOnGuestDisconnect(
+                roomPhase = RoomPhase.IN_MATCH,
+                isResumingMatch = false
+            )
+        )
+        assertTrue(
+            MatchResumeCoordinator.shouldPreserveHostRoomOnGuestDisconnect(
+                roomPhase = RoomPhase.PRE_MATCH,
+                isResumingMatch = true
+            )
+        )
+        assertFalse(
+            MatchResumeCoordinator.shouldPreserveHostRoomOnGuestDisconnect(
+                roomPhase = RoomPhase.PRE_MATCH,
+                isResumingMatch = false
+            )
+        )
+        assertFalse(
+            MatchResumeCoordinator.shouldPreserveHostRoomOnGuestDisconnect(
+                roomPhase = RoomPhase.POST_MATCH,
+                isResumingMatch = false
+            )
+        )
+
+        // 2. Re-launching from an IN_MATCH room (even when isResumingMatch == false for a fresh match)
+        //    MUST continue the existing matchId rather than minting a duplicate UUID!
+        assertTrue(
+            MatchResumeCoordinator.shouldContinueExistingMatchOnLaunch(
+                roomPhase = RoomPhase.IN_MATCH,
+                isResumingMatch = false,
+                activeMatch = activeMpMatch
+            )
+        )
+        assertTrue(
+            MatchResumeCoordinator.shouldContinueExistingMatchOnLaunch(
+                roomPhase = RoomPhase.PRE_MATCH,
+                isResumingMatch = true,
+                activeMatch = activeMpMatch
+            )
+        )
+        // POST_MATCH or brand-new PRE_MATCH legitimately starts a new match
+        assertFalse(
+            MatchResumeCoordinator.shouldContinueExistingMatchOnLaunch(
+                roomPhase = RoomPhase.POST_MATCH,
+                isResumingMatch = false,
+                activeMatch = activeMpMatch
+            )
+        )
+        assertFalse(
+            MatchResumeCoordinator.shouldContinueExistingMatchOnLaunch(
+                roomPhase = RoomPhase.PRE_MATCH,
+                isResumingMatch = false,
+                activeMatch = null
+            )
+        )
+        assertFalse(
+            MatchResumeCoordinator.shouldContinueExistingMatchOnLaunch(
+                roomPhase = RoomPhase.IN_MATCH,
+                isResumingMatch = false,
+                activeMatch = soloMatch
+            )
+        )
+
+        // 3. Tapping "Resume Match" on the already-live match reuses the live session directly
+        //    instead of tearing down connections or forcing a new room!
+        assertEquals(
+            SmartResumeLocalAction.RETURN_TO_LIVE_TABLETOP,
+            MatchResumeCoordinator.resolveSmartResumeLocalAction(
+                requestedMatchId = activeMpMatch.matchId,
+                role = MultiplayerRole.HOST,
+                roomPhase = RoomPhase.IN_MATCH,
+                activeMatchId = activeMpMatch.matchId,
+                isResumingMatch = false,
+                guestStatus = PeerSeatStatus.IDLE
+            )
+        )
+        assertEquals(
+            SmartResumeLocalAction.RETURN_TO_LIVE_TABLETOP,
+            MatchResumeCoordinator.resolveSmartResumeLocalAction(
+                requestedMatchId = activeMpMatch.matchId,
+                role = MultiplayerRole.GUEST,
+                roomPhase = RoomPhase.IN_MATCH,
+                activeMatchId = activeMpMatch.matchId,
+                isResumingMatch = false,
+                guestStatus = PeerSeatStatus.CONNECTED
+            )
+        )
+        // Disconnected guest must re-negotiate/reconnect rather than jumping to a stale board
+        assertEquals(
+            SmartResumeLocalAction.NEGOTIATE_NEW_SESSION,
+            MatchResumeCoordinator.resolveSmartResumeLocalAction(
+                requestedMatchId = activeMpMatch.matchId,
+                role = MultiplayerRole.GUEST,
+                roomPhase = RoomPhase.IN_MATCH,
+                activeMatchId = activeMpMatch.matchId,
+                isResumingMatch = false,
+                guestStatus = PeerSeatStatus.DISCONNECTED
+            )
+        )
+        // Host already waiting in the Resume Room for the same match returns to that Resume Room
+        assertEquals(
+            SmartResumeLocalAction.RETURN_TO_ACTIVE_RESUME_ROOM,
+            MatchResumeCoordinator.resolveSmartResumeLocalAction(
+                requestedMatchId = activeMpMatch.matchId,
+                role = MultiplayerRole.HOST,
+                roomPhase = RoomPhase.PRE_MATCH,
+                activeMatchId = activeMpMatch.matchId,
+                isResumingMatch = true,
+                guestStatus = PeerSeatStatus.IDLE
+            )
+        )
+        // Different matchId negotiates a fresh resume session
+        assertEquals(
+            SmartResumeLocalAction.NEGOTIATE_NEW_SESSION,
+            MatchResumeCoordinator.resolveSmartResumeLocalAction(
+                requestedMatchId = "other-match",
+                role = MultiplayerRole.HOST,
+                roomPhase = RoomPhase.IN_MATCH,
+                activeMatchId = activeMpMatch.matchId,
+                isResumingMatch = false,
+                guestStatus = PeerSeatStatus.IDLE
+            )
+        )
     }
 }

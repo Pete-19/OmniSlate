@@ -101,6 +101,7 @@ fun MultiplayerLobbyScreen(
 
     val isResumingMatch by viewModel.isResumingMultiplayerMatch.collectAsStateWithLifecycle()
     val activeMatchState by viewModel.activeMatchState.collectAsStateWithLifecycle()
+    val lobbyRoomState by viewModel.lobbyRoomState.collectAsStateWithLifecycle()
 
     val hostSeats by viewModel.hostSeats.collectAsStateWithLifecycle()
     val guestStatus by viewModel.guestStatus.collectAsStateWithLifecycle()
@@ -128,15 +129,20 @@ fun MultiplayerLobbyScreen(
     }
 
     val connectedHostSeatCount = hostSeats.count { it.status == PeerSeatStatus.CONNECTED }
-    val hasActiveRoomSession = isResumingMatch ||
+    val isLiveMatchSession = role != MultiplayerRole.SOLO &&
+        lobbyRoomState?.phase == RoomPhase.IN_MATCH &&
+        activeMatchState?.isMultiplayerMatch == true
+    val hasActiveRoomSession = isLiveMatchSession ||
+        isResumingMatch ||
+        (role == MultiplayerRole.HOST && lobbyRoomState != null) ||
         connectedHostSeatCount > 0 ||
         (role == MultiplayerRole.GUEST && guestStatus != PeerSeatStatus.IDLE)
 
     BackHandler {
-        if (hasActiveRoomSession) {
-            viewModel.enterGameRoom()
-        } else {
-            viewModel.disconnectMultiplayerAndReturnHome()
+        when {
+            isLiveMatchSession -> viewModel.returnToActiveMultiplayerMatch()
+            hasActiveRoomSession -> viewModel.enterGameRoom()
+            else -> viewModel.disconnectMultiplayerAndReturnHome()
         }
     }
 
@@ -245,27 +251,56 @@ fun MultiplayerLobbyScreen(
                             verticalArrangement = Arrangement.spacedBy(3.dp)
                         ) {
                             Text(
-                                text = if (isResumingMatch) {
-                                    "Reconnect Room #${activeMatchState?.matchId.orEmpty()}"
-                                } else {
-                                    "Active Game Room ($transportLabel)"
+                                text = when {
+                                    isLiveMatchSession ->
+                                        "Live Match #${activeMatchState?.matchId.orEmpty()} in Progress"
+                                    isResumingMatch ->
+                                        "Reconnect Room #${activeMatchState?.matchId.orEmpty()}"
+                                    else ->
+                                        "Active Game Room ($transportLabel)"
                                 },
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.ExtraBold,
                                 color = MaterialTheme.colorScheme.primary
                             )
                             Text(
-                                text = "Configure life, starting player, and decks inside the room.",
+                                text = if (isLiveMatchSession) {
+                                    "Jump straight back to the tabletop, or open the room to check seats."
+                                } else {
+                                    "Configure life, starting player, and decks inside the room."
+                                },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
                         Spacer(modifier = Modifier.width(10.dp))
-                        Button(
-                            onClick = viewModel::enterGameRoom,
-                            shape = RoundedCornerShape(12.dp)
-                        ) {
-                            Text("Enter Room →", fontWeight = FontWeight.ExtraBold)
+                        if (isLiveMatchSession) {
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                OutlinedButton(
+                                    onClick = viewModel::enterGameRoom,
+                                    shape = RoundedCornerShape(12.dp),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)
+                                ) {
+                                    Text("Room", fontWeight = FontWeight.Bold)
+                                }
+                                Button(
+                                    onClick = viewModel::returnToActiveMultiplayerMatch,
+                                    shape = RoundedCornerShape(12.dp),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
+                                ) {
+                                    Text("Board →", fontWeight = FontWeight.ExtraBold)
+                                }
+                            }
+                        } else {
+                            Button(
+                                onClick = viewModel::enterGameRoom,
+                                shape = RoundedCornerShape(12.dp)
+                            ) {
+                                Text("Enter Room →", fontWeight = FontWeight.ExtraBold)
+                            }
                         }
                     }
                 }
@@ -498,7 +533,11 @@ fun MultiplayerLobbyScreen(
                     }
 
                     Button(
-                        onClick = viewModel::enterGameRoom,
+                        onClick = if (isLiveMatchSession) {
+                            viewModel::returnToActiveMultiplayerMatch
+                        } else {
+                            viewModel::enterGameRoom
+                        },
                         shape = RoundedCornerShape(12.dp),
                         contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
                         modifier = Modifier
@@ -512,10 +551,13 @@ fun MultiplayerLobbyScreen(
                         )
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
-                            text = if (hasActiveRoomSession) {
-                                "Open Active Game Room"
-                            } else {
-                                "Create / Open Host Game Room (Invite Friends & Set Rules)"
+                            text = when {
+                                isLiveMatchSession ->
+                                    "Return to Active Match (#${activeMatchState?.matchId.orEmpty()})"
+                                hasActiveRoomSession ->
+                                    "Open Active Game Room"
+                                else ->
+                                    "Create / Open Host Game Room (Invite Friends & Set Rules)"
                             },
                             fontWeight = FontWeight.Bold,
                             maxLines = 2,

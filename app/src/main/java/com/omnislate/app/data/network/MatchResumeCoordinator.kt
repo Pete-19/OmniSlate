@@ -46,6 +46,15 @@ sealed interface IncomingGuestSeatResolution {
 }
 
 /**
+ * Local decision when a user taps "Resume Match" on a saved multiplayer match card.
+ */
+enum class SmartResumeLocalAction {
+    RETURN_TO_LIVE_TABLETOP,
+    RETURN_TO_ACTIVE_RESUME_ROOM,
+    NEGOTIATE_NEW_SESSION
+}
+
+/**
  * Pure, deterministic coordinator for persistent player identity, flexible 2–4 player host-swap,
  * resume handshake verification, stale-save detection, and simultaneous-resume deadlock resolution.
  */
@@ -468,5 +477,59 @@ object MatchResumeCoordinator {
             turnB = peerTurn,
             timestampB = peerTimestamp
         ) <= 0
+    }
+
+    /**
+     * Returns `true` when the Host must keep its room and seat identities alive even if all
+     * Guests temporarily disconnect or leave (e.g., mid-match or inside a Resume Room).
+     */
+    fun shouldPreserveHostRoomOnGuestDisconnect(
+        roomPhase: RoomPhase?,
+        isResumingMatch: Boolean
+    ): Boolean {
+        return isResumingMatch || roomPhase == RoomPhase.IN_MATCH
+    }
+
+    /**
+     * Returns `true` when launching from a Host Game Room must reuse/re-sync [activeMatch]
+     * under its existing `matchId` rather than minting a brand-new `matchId` (which would
+     * create duplicate saved matches for the same game).
+     */
+    fun shouldContinueExistingMatchOnLaunch(
+        roomPhase: RoomPhase?,
+        isResumingMatch: Boolean,
+        activeMatch: MatchState?
+    ): Boolean {
+        if (activeMatch == null || !activeMatch.isMultiplayerMatch) return false
+        return isResumingMatch || roomPhase == RoomPhase.IN_MATCH
+    }
+
+    /**
+     * Determines whether tapping "Resume Match" for [requestedMatchId] should immediately reuse
+     * the already-live local session rather than disconnecting or re-negotiating a new room.
+     */
+    fun resolveSmartResumeLocalAction(
+        requestedMatchId: String,
+        role: MultiplayerRole,
+        roomPhase: RoomPhase?,
+        activeMatchId: String?,
+        isResumingMatch: Boolean,
+        guestStatus: PeerSeatStatus
+    ): SmartResumeLocalAction {
+        if (requestedMatchId.isBlank() || activeMatchId != requestedMatchId) {
+            return SmartResumeLocalAction.NEGOTIATE_NEW_SESSION
+        }
+        if (roomPhase == RoomPhase.IN_MATCH) {
+            if (role == MultiplayerRole.HOST) {
+                return SmartResumeLocalAction.RETURN_TO_LIVE_TABLETOP
+            }
+            if (role == MultiplayerRole.GUEST && guestStatus == PeerSeatStatus.CONNECTED) {
+                return SmartResumeLocalAction.RETURN_TO_LIVE_TABLETOP
+            }
+        }
+        if (role == MultiplayerRole.HOST && isResumingMatch && roomPhase == RoomPhase.PRE_MATCH) {
+            return SmartResumeLocalAction.RETURN_TO_ACTIVE_RESUME_ROOM
+        }
+        return SmartResumeLocalAction.NEGOTIATE_NEW_SESSION
     }
 }

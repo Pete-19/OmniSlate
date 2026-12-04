@@ -126,8 +126,12 @@ fun GameRoomScreen(
     }
 
     val activeRoom = roomState
-    val effectiveIsResuming = isResumingMatch || !activeRoom?.resumedMatchId.isNullOrBlank()
-    val resumedMatchLabelId = activeRoom?.resumedMatchId ?: activeMatchState?.matchId.orEmpty()
+    val isLiveMatchInRoom = activeRoom?.phase == RoomPhase.IN_MATCH &&
+        activeMatchState?.isMultiplayerMatch == true
+    val effectiveIsResuming = !isLiveMatchInRoom &&
+        (isResumingMatch || !activeRoom?.resumedMatchId.isNullOrBlank())
+    val isLockedMatchSeats = isLiveMatchInRoom || effectiveIsResuming
+    val resumedMatchLabelId = activeMatchState?.matchId ?: activeRoom?.resumedMatchId.orEmpty()
 
     Scaffold(
         modifier = modifier.fillMaxSize(),
@@ -160,6 +164,7 @@ fun GameRoomScreen(
                         Column {
                             Text(
                                 text = when {
+                                    isLiveMatchInRoom -> "Active Match #$resumedMatchLabelId"
                                     effectiveIsResuming -> "Resume Room #$resumedMatchLabelId"
                                     activeRoom?.phase == RoomPhase.POST_MATCH -> "Post-Match Room"
                                     else -> "Game Room"
@@ -301,7 +306,7 @@ fun GameRoomScreen(
             }
 
             // 2. Room Match Rules Card (Starting Life, Who Goes First, Hand Size, Open Decklists, Undo Rules)
-            if (!effectiveIsResuming && activeRoom != null) {
+            if (!isLockedMatchSeats && activeRoom != null) {
                 RoomRulesConfigCard(
                     roomState = activeRoom,
                     isHost = role != MultiplayerRole.GUEST,
@@ -325,6 +330,10 @@ fun GameRoomScreen(
                 ArenaSectionHeader(
                     title = "Players in Room ($totalSeatsCount/4)",
                     subtitle = when {
+                        isLiveMatchInRoom -> {
+                            val turnNum = activeMatchState?.turnNumber ?: activeRoom?.resumedTurnNumber ?: 1
+                            "Match #$resumedMatchLabelId in progress • Turn $turnNum • Rejoin board anytime"
+                        }
                         role == MultiplayerRole.GUEST && effectiveIsResuming -> {
                             val localSeatName = activeRoom?.seats
                                 ?.firstOrNull { it.seatPlayerId == localSeatPlayerId }?.displayName
@@ -374,7 +383,7 @@ fun GameRoomScreen(
                     }
                 )
 
-                if (role != MultiplayerRole.GUEST && !effectiveIsResuming) {
+                if (role != MultiplayerRole.GUEST && !isLockedMatchSeats) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -425,9 +434,9 @@ fun GameRoomScreen(
                                 seatOrderNumber = idx + 1,
                                 isLocalSeat = seat.seatPlayerId == localSeatPlayerId,
                                 isDesignatedFirst = isDesignatedFirst,
-                                isResumingMatch = effectiveIsResuming,
-                                canManageSeat = role != MultiplayerRole.GUEST && !effectiveIsResuming,
-                                canReinviteSeat = role != MultiplayerRole.GUEST && effectiveIsResuming,
+                                isResumingMatch = isLockedMatchSeats,
+                                canManageSeat = role != MultiplayerRole.GUEST && !isLockedMatchSeats,
+                                canReinviteSeat = role != MultiplayerRole.GUEST && isLockedMatchSeats,
                                 canMoveUp = guestIdx > 0,
                                 canMoveDown = guestIdx >= 0 && guestIdx < guestSeatsOnly.lastIndex,
                                 onMoveUp = { viewModel.moveRoomSeatOrder(seat.seatPlayerId, -1) },
@@ -440,7 +449,27 @@ fun GameRoomScreen(
                     }
                 }
 
-                if (role == MultiplayerRole.GUEST) {
+                if (isLiveMatchInRoom) {
+                    Button(
+                        onClick = viewModel::returnToActiveMultiplayerMatch,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(50.dp)
+                    ) {
+                        Icon(
+                            imageVector = ArenaIcons.Play,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "Return to Live Match #$resumedMatchLabelId",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.ExtraBold
+                        )
+                    }
+                } else if (role == MultiplayerRole.GUEST) {
                     if (effectiveIsResuming) {
                         val hostName = activeRoom?.seats?.firstOrNull { it.isHost }?.displayName ?: "Host"
                         Surface(
@@ -612,7 +641,7 @@ fun GameRoomScreen(
             }
 
             // 4. Your Room Loadout (Deck Loading, Commander & Sideboard live inside the Room!)
-            if (!effectiveIsResuming) {
+            if (!isLockedMatchSeats) {
                 val parseResult = deckParseResult
                 val totalCards = (parseResult?.totalResolvedCount ?: 0) +
                     (parseResult?.unrecognizedCards?.sumOf { it.quantity } ?: 0)
@@ -1055,9 +1084,23 @@ fun GameRoomScreen(
     if (showLeaveRoomConfirm) {
         AlertDialog(
             onDismissRequest = { showLeaveRoomConfirm = false },
-            title = { Text("Leave Game Room?", fontWeight = FontWeight.Bold) },
+            title = {
+                Text(
+                    text = if (isLiveMatchInRoom) "Leave Live Match Room?" else "Leave Game Room?",
+                    fontWeight = FontWeight.Bold
+                )
+            },
             text = {
-                Text("Disconnect from the current Game Room and return to the Multiplayer Lobby?")
+                Text(
+                    text = when {
+                        isLiveMatchInRoom && role == MultiplayerRole.GUEST ->
+                            "Disconnect from Match #$resumedMatchLabelId and return to the Multiplayer Lobby? Your match is saved and you can reconnect anytime."
+                        isLiveMatchInRoom ->
+                            "Close this live match session and return to the Multiplayer Lobby? Match #$resumedMatchLabelId is auto-saved on everyone's device and can be resumed anytime from Saved Matches."
+                        else ->
+                            "Disconnect from the current Game Room and return to the Multiplayer Lobby?"
+                    }
+                )
             },
             confirmButton = {
                 Button(
