@@ -101,6 +101,7 @@ import coil3.compose.AsyncImage
 import com.omnislate.app.data.persistence.BackupFolderInfo
 import com.omnislate.app.data.persistence.MatchSummary
 import com.omnislate.app.data.persistence.SavedDeck
+import com.omnislate.app.data.remote.PreconCategory
 import com.omnislate.app.data.remote.SyncProgress
 import com.omnislate.app.domain.deck.DeckParseResult
 import com.omnislate.app.domain.deck.DeckZone
@@ -179,6 +180,10 @@ fun HomeScreen(
     }
 
     var showSettingsDialog by remember { mutableStateOf(false) }
+    var showHelpDialog by remember { mutableStateOf(false) }
+    var helpDialogInitialTab by remember { mutableStateOf(HelpGuideTab.BASICS) }
+    var showIntroDialog by remember { mutableStateOf(false) }
+    var showPreconImporterDialog by remember { mutableStateOf(false) }
     var showCommanderPickerDialog by remember { mutableStateOf(false) }
     var showDecklistPreviewDialog by remember { mutableStateOf(false) }
     var showSavedDecksPopup by remember { mutableStateOf(false) }
@@ -237,6 +242,19 @@ fun HomeScreen(
                 },
                 actions = {
                     IconButton(
+                        onClick = {
+                            helpDialogInitialTab = HelpGuideTab.BASICS
+                            showHelpDialog = true
+                        }
+                    ) {
+                        Icon(
+                            imageVector = ArenaIcons.Help,
+                            contentDescription = "Controls & Help",
+                            tint = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.size(21.dp)
+                        )
+                    }
+                    IconButton(
                         onClick = { showSettingsDialog = true },
                         modifier = Modifier.padding(end = 6.dp)
                     ) {
@@ -273,6 +291,17 @@ fun HomeScreen(
             }
 
             // Quick DB Sync Banner (auto-updating progress OR empty DB prompt)
+            val parseResult = deckParseResult
+            val hasActiveDeckForChecklist = parseResult != null &&
+                (parseResult.totalResolvedCount + parseResult.unrecognizedCards.sumOf { it.quantity }) > 0
+            val hasStartedAnyMatch = appSettings.hasStartedFirstMatch || savedMatches.isNotEmpty()
+            val allGettingStartedDone = cardCount > 0 &&
+                (savedDecks.isNotEmpty() || hasActiveDeckForChecklist) &&
+                hasStartedAnyMatch
+            val showGettingStartedCard = !isStartupDeckLoading &&
+                !appSettings.hasDismissedGettingStarted &&
+                !allGettingStartedDone
+
             val isSyncingOracleHome = syncProgress is SyncProgress.FetchingMetadata ||
                 syncProgress is SyncProgress.Streaming ||
                 syncProgress is SyncProgress.RebuildingSearchIndex
@@ -345,7 +374,7 @@ fun HomeScreen(
                         }
                     }
                 }
-            } else if (cardCount == 0) {
+            } else if (cardCount == 0 && !showGettingStartedCard) {
                 Surface(
                     shape = RoundedCornerShape(14.dp),
                     color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f),
@@ -392,8 +421,36 @@ fun HomeScreen(
                 }
             }
 
+            if (showGettingStartedCard) {
+                GettingStartedChecklistCard(
+                    cardCount = cardCount,
+                    isSyncingOracle = isSyncingOracleHome,
+                    savedDecksCount = savedDecks.size,
+                    hasActiveDeck = hasActiveDeckForChecklist,
+                    hasStartedMatch = hasStartedAnyMatch,
+                    isBackupFolderLinked = backupFolderInfo.isCustomLinkedFolder,
+                    onSyncOracle = { viewModel.navigateTo(AppDestination.ORACLE_TOOLS) },
+                    onAddDeck = viewModel::openDeckBuilderWithActiveDeck,
+                    onStartSoloMatch = {
+                        val startingLife = if (soloFormatIndex == 0) 40 else 20
+                        val playerCount = soloPodSizeIndex + 2
+                        viewModel.startNewGoldfishMatch(
+                            startingLife = startingLife,
+                            playerCount = playerCount
+                        )
+                    },
+                    onLinkBackupFolder = { backupFolderLauncher.launch(backupFolderInfo.treeUri) },
+                    onOpenHelpGuide = {
+                        helpDialogInitialTab = HelpGuideTab.TABLETOP
+                        showHelpDialog = true
+                    },
+                    onDismiss = {
+                        viewModel.updateAppSettings { it.copy(hasDismissedGettingStarted = true) }
+                    }
+                )
+            }
+
             // 1. Active Deck Spotlight & Launch Hero Card
-            val parseResult = deckParseResult
             val activeSavedDeck = remember(savedDecks, deckNameInput) {
                 savedDecks.firstOrNull { deckNameInput.equals(it.name, ignoreCase = true) }
             }
@@ -425,6 +482,7 @@ fun HomeScreen(
                 onClearCommander = { viewModel.selectCommanderName(null) },
                 onViewDecklist = { showDecklistPreviewDialog = true },
                 onEditDeck = viewModel::openDeckBuilderWithActiveDeck,
+                onOpenPreconImporter = { showPreconImporterDialog = true },
                 onOpenSavedDecksPopup = { showSavedDecksPopup = true }
             )
 
@@ -519,29 +577,50 @@ fun HomeScreen(
                     },
                     icon = ArenaIcons.Folder,
                     accentColor = MaterialTheme.colorScheme.secondary,
-                    trailing = if (savedDecks.isNotEmpty()) {
-                        {
-                            OutlinedButton(
-                                onClick = { showSavedDecksPopup = true },
+                    trailing = {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            FilledTonalButton(
+                                onClick = { showPreconImporterDialog = true },
                                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
                                 modifier = Modifier.height(30.dp),
                                 shape = RoundedCornerShape(9.dp)
                             ) {
                                 Icon(
-                                    imageVector = ArenaIcons.Search,
+                                    imageVector = ArenaIcons.Crown,
                                     contentDescription = null,
                                     modifier = Modifier.size(13.dp)
                                 )
                                 Spacer(modifier = Modifier.width(4.dp))
                                 Text(
-                                    text = "List",
+                                    text = "Precons",
                                     style = MaterialTheme.typography.labelSmall,
                                     fontWeight = FontWeight.Bold
                                 )
                             }
+                            if (savedDecks.isNotEmpty()) {
+                                OutlinedButton(
+                                    onClick = { showSavedDecksPopup = true },
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                    modifier = Modifier.height(30.dp),
+                                    shape = RoundedCornerShape(9.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = ArenaIcons.Search,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(13.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text(
+                                        text = "List",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            }
                         }
-                    } else {
-                        null
                     }
                 )
 
@@ -1030,7 +1109,56 @@ fun HomeScreen(
             onClearCustomPlaymatPhoto = {
                 viewModel.clearCustomPlaymat { msg -> playmatStatusMessage = msg }
             },
+            onOpenHelpGuide = {
+                showSettingsDialog = false
+                helpDialogInitialTab = HelpGuideTab.BASICS
+                showHelpDialog = true
+            },
+            onReplayIntro = {
+                showSettingsDialog = false
+                showIntroDialog = true
+            },
             onDismiss = { showSettingsDialog = false }
+        )
+    }
+
+    if (showPreconImporterDialog) {
+        PreconImporterModalHost(
+            viewModel = viewModel,
+            initialCategory = PreconCategory.defaultForPlayFormat(
+                PlayFormat.fromStoredName(appSettings.defaultDeckFormat)
+            ),
+            onDismiss = { showPreconImporterDialog = false }
+        )
+    }
+
+    if (showHelpDialog) {
+        HelpAndControlsDialog(
+            initialTab = helpDialogInitialTab,
+            isInMatch = false,
+            onReplayIntro = { showIntroDialog = true },
+            onDismiss = { showHelpDialog = false }
+        )
+    }
+
+    val isSyncingOracleForIntro = syncProgress is SyncProgress.FetchingMetadata ||
+        syncProgress is SyncProgress.Streaming ||
+        syncProgress is SyncProgress.RebuildingSearchIndex
+    if (showIntroDialog || (!appSettings.hasSeenIntroGuide && !isStartupDeckLoading)) {
+        FirstLaunchIntroDialog(
+            cardCount = cardCount,
+            isSyncingOracle = isSyncingOracleForIntro,
+            onOpenCardsAndDb = { viewModel.navigateTo(AppDestination.ORACLE_TOOLS) },
+            onOpenFullGuide = {
+                helpDialogInitialTab = HelpGuideTab.TABLETOP
+                showHelpDialog = true
+            },
+            onFinish = {
+                showIntroDialog = false
+                if (!appSettings.hasSeenIntroGuide) {
+                    viewModel.updateAppSettings { it.copy(hasSeenIntroGuide = true) }
+                }
+            }
         )
     }
 
@@ -1176,6 +1304,7 @@ private fun HeroPlayAndDeckCard(
     onClearCommander: () -> Unit,
     onViewDecklist: () -> Unit,
     onEditDeck: () -> Unit,
+    onOpenPreconImporter: () -> Unit,
     onOpenSavedDecksPopup: () -> Unit
 ) {
     val totalCardCount = if (parseResult != null) {
@@ -1301,7 +1430,7 @@ private fun HeroPlayAndDeckCard(
                             text = if (savedDecksCount > 0) {
                                 "Open Saved Decks to equip one of your $savedDecksCount saved deck(s), or open Deck Builder to build or import a deck."
                             } else {
-                                "Open Deck Builder to build a new deck or import one from a file, clipboard, or URL."
+                                "Grab an official precon right away, or open Deck Builder to build or import from a file, clipboard, or URL."
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -1328,6 +1457,28 @@ private fun HeroPlayAndDeckCard(
                             )
                             Spacer(modifier = Modifier.width(6.dp))
                             Text("Choose Saved Deck ($savedDecksCount)", fontWeight = FontWeight.Bold)
+                        }
+                    } else {
+                        FilledTonalButton(
+                            onClick = onOpenPreconImporter,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(40.dp),
+                            shape = RoundedCornerShape(12.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp)
+                        ) {
+                            Icon(
+                                imageVector = ArenaIcons.Crown,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "Import Precon",
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
                     }
 
@@ -3760,6 +3911,8 @@ private fun AppSettingsDialog(
     playmatStatusMessage: String?,
     onPickCustomPlaymatPhoto: () -> Unit,
     onClearCustomPlaymatPhoto: () -> Unit,
+    onOpenHelpGuide: () -> Unit,
+    onReplayIntro: () -> Unit,
     onDismiss: () -> Unit
 ) {
     var copiedFriendCode by remember { mutableStateOf(false) }
@@ -4562,6 +4715,53 @@ private fun AppSettingsDialog(
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = onOpenHelpGuide,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(38.dp),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                            ) {
+                                Icon(
+                                    imageVector = ArenaIcons.Help,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    text = "Controls & Help",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            OutlinedButton(
+                                onClick = onReplayIntro,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(38.dp),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                            ) {
+                                Icon(
+                                    imageVector = ArenaIcons.Play,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(13.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    text = "Replay Quick Tour",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(8.dp)

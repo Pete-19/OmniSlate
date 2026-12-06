@@ -94,6 +94,7 @@ import com.omnislate.app.data.local.OracleCard
 import com.omnislate.app.data.persistence.BackupFolderInfo
 import com.omnislate.app.data.persistence.SavedDeck
 import com.omnislate.app.data.remote.CardPrintingOption
+import com.omnislate.app.data.remote.PreconCategory
 import com.omnislate.app.data.remote.SyncProgress
 import com.omnislate.app.domain.deck.CardSearchFilter
 import com.omnislate.app.domain.deck.CardSortOption
@@ -185,6 +186,7 @@ fun Slice1Screen(
     }
 
     var showSyncModal by remember { mutableStateOf(false) }
+    var showPreconImporterDialog by remember { mutableStateOf(false) }
     var inspectedModalCard by remember { mutableStateOf<OracleCard?>(null) }
     var inspectedModalList by remember { mutableStateOf<List<OracleCard>>(emptyList()) }
     var inspectedModalInitialIndex by remember { mutableIntStateOf(0) }
@@ -367,6 +369,7 @@ fun Slice1Screen(
                             onImportFromFile = { deckFileLauncher.launch(arrayOf("*/*")) },
                             onImportFromClipboard = viewModel::importDeckFromClipboardText,
                             onImportFromUrl = viewModel::importDeckFromUrl,
+                            onOpenPreconImporter = { showPreconImporterDialog = true },
                             savedDecks = savedDecks,
                             onUpdateQuantity = viewModel::updateDeckEditorEntryQuantity,
                             onMoveZone = viewModel::moveDeckEditorEntryToZone,
@@ -485,6 +488,14 @@ fun Slice1Screen(
                 versionPickerTarget = null
             },
             onDismiss = { versionPickerTarget = null }
+        )
+    }
+
+    if (showPreconImporterDialog) {
+        PreconImporterModalHost(
+            viewModel = viewModel,
+            initialCategory = PreconCategory.defaultForPlayFormat(deckEditorFormat),
+            onDismiss = { showPreconImporterDialog = false }
         )
     }
 }
@@ -1435,6 +1446,7 @@ private fun DeckBuilderEditorTab(
     onImportFromFile: () -> Unit,
     onImportFromClipboard: (String, String?) -> Unit,
     onImportFromUrl: (String, String?) -> Unit,
+    onOpenPreconImporter: () -> Unit,
     savedDecks: List<SavedDeck>,
     onUpdateQuantity: (DeckEditorEntry, Int) -> Unit,
     onMoveZone: (DeckEditorEntry, DeckZone) -> Unit,
@@ -1994,10 +2006,26 @@ private fun DeckBuilderEditorTab(
             item {
                 ArenaSectionCard {
                     Text(
-                        text = "Your deck is currently empty. Tap Deck Menu & Library above to load or import a decklist, or switch to the DB Search tab to add cards.",
+                        text = "Your deck is currently empty. Tap Deck Menu & Library above to load or import a decklist, grab an official precon below, or switch to the DB Search tab to add cards.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                    FilledTonalButton(
+                        onClick = onOpenPreconImporter,
+                        enabled = !isImportingDeck,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(38.dp)
+                    ) {
+                        Icon(
+                            imageVector = ArenaIcons.Crown,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Import Official Precon", fontWeight = FontWeight.Bold)
+                    }
                 }
             }
         } else {
@@ -2350,7 +2378,7 @@ private fun DeckBuilderEditorTab(
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                         Text(
-                            text = ".cod • .dec • .txt • URL",
+                            text = ".cod • .dec • .txt • URL • Precons",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -2382,6 +2410,12 @@ private fun DeckBuilderEditorTab(
                             },
                             modifier = Modifier.weight(1f)
                         )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
                         ImportActionTile(
                             label = "From URL",
                             sublabel = "Moxfield / etc",
@@ -2390,6 +2424,17 @@ private fun DeckBuilderEditorTab(
                             onClick = {
                                 showDeckManagerDialog = false
                                 showUrlImportDialog = true
+                            },
+                            modifier = Modifier.weight(1f)
+                        )
+                        ImportActionTile(
+                            label = "Precons",
+                            sublabel = "Official decks",
+                            icon = ArenaIcons.Crown,
+                            enabled = !isImportingDeck,
+                            onClick = {
+                                showDeckManagerDialog = false
+                                onOpenPreconImporter()
                             },
                             modifier = Modifier.weight(1f)
                         )

@@ -28,8 +28,8 @@ android {
         applicationId = "com.omnislate.app"
         minSdk = 26
         targetSdk = 37
-        versionCode = 6
-        versionName = "1.0.1"
+        versionCode = 7
+        versionName = "1.0.2"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -133,6 +133,11 @@ dependencies {
 
     "playImplementation"(libs.play.services.ads)
     "playImplementation"(libs.user.messaging.platform)
+    constraints {
+        "playImplementation"(libs.androidx.fragment) {
+            because("Upgrade transitive androidx.fragment:1.1.0 pulled by play-services-basement")
+        }
+    }
 
     testImplementation(libs.junit)
     androidTestImplementation(platform(libs.androidx.compose.bom))

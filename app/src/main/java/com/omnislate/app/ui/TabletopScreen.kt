@@ -392,6 +392,8 @@ fun TabletopScreen(
     onImportCustomPlaymatUri: (Uri, (String) -> Unit) -> Unit = { _, _ -> },
     onClearCustomPlaymat: ((String) -> Unit) -> Unit = {},
     onPlaymatDimAlphaChange: (Float) -> Unit = {},
+    showFirstMatchQuickTip: Boolean = false,
+    onDismissFirstMatchQuickTip: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -536,6 +538,7 @@ fun TabletopScreen(
     var inspectedLogCardPreview by remember { mutableStateOf<CardInstance?>(null) }
     var activeMatchToolsTab by remember { mutableStateOf<MatchToolsTab?>(null) }
     var showThemePickerModal by remember { mutableStateOf(false) }
+    var showHelpModal by remember { mutableStateOf(false) }
     var playmatStatusMessage by remember { mutableStateOf<String?>(null) }
     val customPlaymatLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.GetContent()
@@ -1550,6 +1553,10 @@ fun TabletopScreen(
                 onOpenDiceRoller = { activeMatchToolsTab = MatchToolsTab.DICE },
                 onOpenActionLog = { activeMatchToolsTab = MatchToolsTab.LOG },
                 onOpenThemePicker = { showThemePickerModal = true },
+                onOpenHelp = {
+                    if (showFirstMatchQuickTip) onDismissFirstMatchQuickTip()
+                    showHelpModal = true
+                },
                 onSetStartingPlayer = { startingPlayerId ->
                     onDispatchAction(GameAction.SetActiveStartingPlayer(startingPlayerId))
                 },
@@ -1658,13 +1665,21 @@ fun TabletopScreen(
         }
         val showConcedeBanner = concedeSignature != null && concedeSignature != dismissedConcedeSignature
         val showAwayNotice = awayBannerSignature != null && awayBannerSignature != dismissedAwayBannerSignature
+        val showQuickControlsTip = showFirstMatchQuickTip &&
+            activeTargetSource == null &&
+            activeAttachSource == null &&
+            activePriorityAlerts.isEmpty() &&
+            activeControlRequests.isEmpty() &&
+            !showConcedeBanner &&
+            !showAwayNotice
 
         if (activeTargetSource != null ||
             activeAttachSource != null ||
             activePriorityAlerts.isNotEmpty() ||
             activeControlRequests.isNotEmpty() ||
             showConcedeBanner ||
-            showAwayNotice
+            showAwayNotice ||
+            showQuickControlsTip
         ) {
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
@@ -1673,56 +1688,24 @@ fun TabletopScreen(
                     .align(Alignment.TopCenter)
                     .padding(top = 6.dp)
             ) {
+                if (showQuickControlsTip) {
+                    TabletopQuickControlsTipBanner(
+                        onOpenControls = {
+                            onDismissFirstMatchQuickTip()
+                            showHelpModal = true
+                        },
+                        onDismiss = onDismissFirstMatchQuickTip
+                    )
+                }
                 if (showAwayNotice && awayPlayers.isNotEmpty()) {
-                    val awaySummary = when {
-                        awayPlayers.size == 1 && isHostCurrentlyAway ->
-                            "⏳ ${awayPlayers.first().name} (Host) is away • Syncs on return"
-                        awayPlayers.size == 1 ->
-                            "⏳ ${awayPlayers.first().name} is away from screen"
-                        else ->
-                            "⏳ ${awayPlayers.joinToString(", ") { it.name }} are away"
-                    }
-                    Surface(
-                        onClick = { showPresenceDialog = true },
-                        shape = RoundedCornerShape(14.dp),
-                        color = ArenaSurfaceDark.copy(alpha = 0.90f),
-                        border = BorderStroke(1.dp, ArenaGold.copy(alpha = 0.65f)),
-                        shadowElevation = 6.dp,
-                        modifier = Modifier.widthIn(max = 460.dp)
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-                        ) {
-                            Text(
-                                text = awaySummary,
-                                fontSize = 10.5.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = ArenaGold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f, fill = false)
-                            )
-                            if (isGuestPeer) {
-                                ArenaStatusPill(
-                                    text = "Sync",
-                                    color = ArenaCyan,
-                                    onClick = onRequestSync
-                                )
-                            }
-                            Icon(
-                                imageVector = ArenaIcons.Close,
-                                contentDescription = "Dismiss away notice",
-                                tint = ArenaOnSurfaceVariantDark,
-                                modifier = Modifier
-                                    .size(14.dp)
-                                    .clickable {
-                                        dismissedAwayBannerSignature = awayBannerSignature
-                                    }
-                            )
-                        }
-                    }
+                    TabletopAwayNoticeBanner(
+                        awayPlayers = awayPlayers,
+                        isHostCurrentlyAway = isHostCurrentlyAway,
+                        isGuestPeer = isGuestPeer,
+                        onOpenPresence = { showPresenceDialog = true },
+                        onRequestSync = onRequestSync,
+                        onDismiss = { dismissedAwayBannerSignature = awayBannerSignature }
+                    )
                 }
                 if (activeTargetSource != null || activeAttachSource != null) {
                     Surface(
@@ -1894,75 +1877,32 @@ fun TabletopScreen(
                 }
 
                 if (showConcedeBanner) {
-                    val concededNames = matchState.players
-                        .filter { it.playerId in matchState.concededPlayerIds }
-                        .joinToString(", ") { it.name }
-                    val remainingWinners = matchState.players
-                        .filter { it.playerId !in matchState.concededPlayerIds }
-                    val summaryText = if (remainingWinners.size == 1) {
-                        "🏆 ${remainingWinners.first().name} Wins! ($concededNames conceded)"
-                    } else {
-                        "🏳️ $concededNames conceded (${remainingWinners.size} players remaining)"
-                    }
-                    Surface(
-                        shape = RoundedCornerShape(14.dp),
-                        color = ArenaSurfaceDark.copy(alpha = 0.97f),
-                        border = BorderStroke(1.5.dp, ArenaGold),
-                        shadowElevation = 12.dp
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
-                        ) {
-                            Text(
-                                text = summaryText,
-                                fontSize = 11.5.sp,
-                                fontWeight = FontWeight.ExtraBold,
-                                color = ArenaGold
+                    TabletopConcedeBanner(
+                        players = matchState.players,
+                        concededPlayerIds = matchState.concededPlayerIds,
+                        isGuestPeer = isGuestPeer,
+                        isMultiplayer = isMultiplayer,
+                        onReturnToRoomClick = {
+                            pendingConfirm = PendingConfirmation(
+                                title = "Return All Players to Room?",
+                                message = "Bring everyone back to the Post-Match Game Room to swap decks, sideboard, or adjust rules?",
+                                confirmLabel = "Return to Room",
+                                confirmColor = ArenaCyan,
+                                onConfirm = onReturnToRoom
                             )
-                            if (!isGuestPeer && isMultiplayer) {
-                                ArenaStatusPill(
-                                    text = "Return to Room",
-                                    color = ArenaCyan,
-                                    onClick = {
-                                        pendingConfirm = PendingConfirmation(
-                                            title = "Return All Players to Room?",
-                                            message = "Bring everyone back to the Post-Match Game Room to swap decks, sideboard, or adjust rules?",
-                                            confirmLabel = "Return to Room",
-                                            confirmColor = ArenaCyan,
-                                            onConfirm = onReturnToRoom
-                                        )
-                                    }
-                                )
-                            }
-                            if (!isGuestPeer) {
-                                ArenaStatusPill(
-                                    text = "Rematch",
-                                    color = ArenaEmerald,
-                                    onClick = {
-                                        pendingConfirm = PendingConfirmation(
-                                            title = "Start New Game / Rematch?",
-                                            message = "Reset the board, life totals, and shuffle decks for a fresh match?",
-                                            confirmLabel = "Start Rematch",
-                                            confirmColor = ArenaGold,
-                                            onConfirm = onRestartMatch
-                                        )
-                                    }
-                                )
-                            }
-                            ArenaStatusPill(
-                                text = "Exit",
-                                color = ArenaCrimson,
-                                onClick = { requestExitToHome() }
+                        },
+                        onRematchClick = {
+                            pendingConfirm = PendingConfirmation(
+                                title = "Start New Game / Rematch?",
+                                message = "Reset the board, life totals, and shuffle decks for a fresh match?",
+                                confirmLabel = "Start Rematch",
+                                confirmColor = ArenaGold,
+                                onConfirm = onRestartMatch
                             )
-                            ArenaStatusPill(
-                                text = "Hide",
-                                color = ArenaOnSurfaceVariantDark,
-                                onClick = { dismissedConcedeSignature = concedeSignature }
-                            )
-                        }
-                    }
+                        },
+                        onExitClick = { requestExitToHome() },
+                        onHideClick = { dismissedConcedeSignature = concedeSignature }
+                    )
                 }
             }
         }
@@ -2545,85 +2485,12 @@ fun TabletopScreen(
     }
 
     showCountersModalForPlayerId?.let { pid ->
-        val refreshed = matchState.playerById(pid) ?: localPlayer
-        val readOnlyCounters = isMultiplayer && refreshed.playerId != localPlayer.playerId
-        val commandersByOwnerId = remember(matchState.cards) {
-            matchState.cards
-                .filter { !it.isToken && (it.isCommander || it.zone == GameZone.COMMAND) }
-                .groupBy { it.ownerId }
-                .mapValues { (_, list) -> list.map { it.name }.distinct() }
-        }
-        val playerCommanders = commandersByOwnerId[refreshed.playerId].orEmpty()
-        val commanderDamageSources = remember(matchState.players, commandersByOwnerId, localPlayer.playerId) {
-            matchState.players.flatMap { seat ->
-                val seatDisplay = if (seat.playerId == localPlayer.playerId) {
-                    "${seat.name} (You)"
-                } else {
-                    seat.name
-                }
-                val accent = seatAccentColor(seat.seatColorIndex)
-                val seatCommanders = commandersByOwnerId[seat.playerId].orEmpty()
-                if (seatCommanders.size >= 2) {
-                    // Partner / Background: track each commander's 21 damage independently
-                    seatCommanders.map { cmdName ->
-                        CommanderDamageSourceEntry(
-                            damageKey = "${seat.playerId}::$cmdName",
-                            displayLabel = cmdName,
-                            subtitle = "From $seatDisplay (Partner Commander)",
-                            accent = accent,
-                            legacyKey = null
-                        )
-                    }
-                } else {
-                    val singleCmd = seatCommanders.firstOrNull()
-                    listOf(
-                        CommanderDamageSourceEntry(
-                            damageKey = seat.playerId,
-                            displayLabel = if (singleCmd != null) "$seatDisplay — $singleCmd" else seatDisplay,
-                            subtitle = "Combat damage from ${seatDisplay}'s commander",
-                            accent = accent,
-                            legacyKey = seat.name
-                        )
-                    )
-                }
-            }
-        }
-        PlayerCountersAndCommanderModal(
-            player = refreshed,
-            playerCommanders = playerCommanders,
-            commanderDamageSources = commanderDamageSources,
-            readOnly = readOnlyCounters,
-            onPoisonDelta = { delta ->
-                onDispatchAction(GameAction.UpdateLife(playerId = refreshed.playerId, delta = 0, poisonDelta = delta))
-            },
-            onEnergyDelta = { delta ->
-                onDispatchAction(GameAction.UpdatePlayerCounters(playerId = refreshed.playerId, energyDelta = delta))
-            },
-            onExperienceDelta = { delta ->
-                onDispatchAction(GameAction.UpdatePlayerCounters(playerId = refreshed.playerId, experienceDelta = delta))
-            },
-            onCommanderCastDelta = { cmdKey, delta ->
-                onDispatchAction(
-                    GameAction.UpdatePlayerCounters(
-                        playerId = refreshed.playerId,
-                        commanderCastDelta = delta,
-                        commanderCastKey = cmdKey
-                    )
-                )
-            },
-            onStormDelta = { delta ->
-                onDispatchAction(GameAction.UpdatePlayerCounters(playerId = refreshed.playerId, stormDelta = delta))
-            },
-            onCommanderDamageDelta = { cmdSeatKey, delta ->
-                onDispatchAction(
-                    GameAction.UpdateCommanderDamage(
-                        playerId = refreshed.playerId,
-                        commanderName = cmdSeatKey,
-                        delta = delta,
-                        alsoAdjustLife = true
-                    )
-                )
-            },
+        TabletopCountersModalHost(
+            matchState = matchState,
+            targetPlayerId = pid,
+            localPlayer = localPlayer,
+            isMultiplayer = isMultiplayer,
+            onDispatchAction = onDispatchAction,
             onDismiss = { showCountersModalForPlayerId = null }
         )
     }
@@ -2736,114 +2603,13 @@ fun TabletopScreen(
         )
     }
 
-    matchState.activeReveal
-        ?.takeIf { localPlayer.playerId !in it.dismissedByPlayerIds }
-        ?.let { revealEvent ->
-            val canControlRevealed = !isMultiplayer || revealEvent.revealerPlayerId == localPlayer.playerId
-            RevealedCardsShowcaseModal(
-                revealEvent = revealEvent,
-                onInspectCard = { cardRef ->
-                    inspectedLogCardPreview = cardRef.toPreviewCardInstance()
-                },
-                canControlCards = canControlRevealed,
-                onKeepOnTop = { ref ->
-                    val currentZone = matchState.cards.firstOrNull { it.instanceId == ref.instanceId }?.zone
-                    if (currentZone == GameZone.LIBRARY) {
-                        onDispatchAction(
-                            GameAction.ScryMillTop(
-                                playerId = revealEvent.revealerPlayerId,
-                                keepOnTopInstanceIds = listOf(ref.instanceId)
-                            )
-                        )
-                    } else {
-                        onDispatchAction(
-                            GameAction.MoveCard(
-                                instanceId = ref.instanceId,
-                                targetZone = GameZone.LIBRARY,
-                                toBottomOfLibrary = false
-                            )
-                        )
-                    }
-                },
-                onPutOnBottom = { ref ->
-                    val currentZone = matchState.cards.firstOrNull { it.instanceId == ref.instanceId }?.zone
-                    if (currentZone == GameZone.LIBRARY) {
-                        onDispatchAction(
-                            GameAction.ScryMillTop(
-                                playerId = revealEvent.revealerPlayerId,
-                                putOnBottomInstanceIds = listOf(ref.instanceId)
-                            )
-                        )
-                    } else {
-                        onDispatchAction(
-                            GameAction.MoveCard(
-                                instanceId = ref.instanceId,
-                                targetZone = GameZone.LIBRARY,
-                                toBottomOfLibrary = true
-                            )
-                        )
-                    }
-                },
-                onMoveCard = { ref, targetZone, isFaceDown ->
-                    onDispatchAction(
-                        GameAction.MoveCard(
-                            instanceId = ref.instanceId,
-                            targetZone = targetZone,
-                            isFaceDown = isFaceDown
-                        )
-                    )
-                },
-                onSendAllToTop = { remainingRefs ->
-                    val libIds = remainingRefs.map { it.instanceId }.filter { id ->
-                        matchState.cards.firstOrNull { it.instanceId == id }?.zone == GameZone.LIBRARY
-                    }
-                    val nonLibIds = remainingRefs.map { it.instanceId }.filter { it !in libIds }
-                    if (libIds.isNotEmpty()) {
-                        onDispatchAction(
-                            GameAction.ScryMillTop(
-                                playerId = revealEvent.revealerPlayerId,
-                                keepOnTopInstanceIds = libIds
-                            )
-                        )
-                    }
-                    nonLibIds.forEach { id ->
-                        onDispatchAction(
-                            GameAction.MoveCard(
-                                instanceId = id,
-                                targetZone = GameZone.LIBRARY,
-                                toBottomOfLibrary = false
-                            )
-                        )
-                    }
-                },
-                onSendAllToBottom = { remainingRefs ->
-                    val libIds = remainingRefs.map { it.instanceId }.filter { id ->
-                        matchState.cards.firstOrNull { it.instanceId == id }?.zone == GameZone.LIBRARY
-                    }
-                    val nonLibIds = remainingRefs.map { it.instanceId }.filter { it !in libIds }
-                    if (libIds.isNotEmpty()) {
-                        onDispatchAction(
-                            GameAction.ScryMillTop(
-                                playerId = revealEvent.revealerPlayerId,
-                                putOnBottomInstanceIds = libIds
-                            )
-                        )
-                    }
-                    nonLibIds.forEach { id ->
-                        onDispatchAction(
-                            GameAction.MoveCard(
-                                instanceId = id,
-                                targetZone = GameZone.LIBRARY,
-                                toBottomOfLibrary = true
-                            )
-                        )
-                    }
-                },
-                onDismiss = {
-                    onDispatchAction(GameAction.DismissReveal(playerId = localPlayer.playerId))
-                }
-            )
-        }
+    TabletopRevealShowcaseHost(
+        matchState = matchState,
+        localPlayerId = localPlayer.playerId,
+        isMultiplayer = isMultiplayer,
+        onInspectPreview = { inspectedLogCardPreview = it },
+        onDispatchAction = onDispatchAction
+    )
 
     readCardTarget?.let { card ->
         val contextCards = siblingCardsForField(card)
@@ -2902,6 +2668,14 @@ fun TabletopScreen(
         )
     }
 
+    if (showHelpModal) {
+        HelpAndControlsDialog(
+            initialTab = HelpGuideTab.TABLETOP,
+            isInMatch = true,
+            onDismiss = { showHelpModal = false }
+        )
+    }
+
     pendingConfirm?.let { confirm ->
         ArenaConfirmDialog(
             title = confirm.title,
@@ -2912,6 +2686,335 @@ fun TabletopScreen(
             onDismiss = { pendingConfirm = null }
         )
     }
+}
+
+@Composable
+private fun TabletopAwayNoticeBanner(
+    awayPlayers: List<PlayerState>,
+    isHostCurrentlyAway: Boolean,
+    isGuestPeer: Boolean,
+    onOpenPresence: () -> Unit,
+    onRequestSync: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val awaySummary = when {
+        awayPlayers.size == 1 && isHostCurrentlyAway ->
+            "⏳ ${awayPlayers.first().name} (Host) is away • Syncs on return"
+        awayPlayers.size == 1 ->
+            "⏳ ${awayPlayers.first().name} is away from screen"
+        else ->
+            "⏳ ${awayPlayers.joinToString(", ") { it.name }} are away"
+    }
+    Surface(
+        onClick = onOpenPresence,
+        shape = RoundedCornerShape(14.dp),
+        color = ArenaSurfaceDark.copy(alpha = 0.90f),
+        border = BorderStroke(1.dp, ArenaGold.copy(alpha = 0.65f)),
+        shadowElevation = 6.dp,
+        modifier = Modifier.widthIn(max = 460.dp)
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+        ) {
+            Text(
+                text = awaySummary,
+                fontSize = 10.5.sp,
+                fontWeight = FontWeight.Bold,
+                color = ArenaGold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false)
+            )
+            if (isGuestPeer) {
+                ArenaStatusPill(
+                    text = "Sync",
+                    color = ArenaCyan,
+                    onClick = onRequestSync
+                )
+            }
+            Icon(
+                imageVector = ArenaIcons.Close,
+                contentDescription = "Dismiss away notice",
+                tint = ArenaOnSurfaceVariantDark,
+                modifier = Modifier
+                    .size(14.dp)
+                    .clickable(onClick = onDismiss)
+            )
+        }
+    }
+}
+
+@Composable
+private fun TabletopConcedeBanner(
+    players: List<PlayerState>,
+    concededPlayerIds: Set<String>,
+    isGuestPeer: Boolean,
+    isMultiplayer: Boolean,
+    onReturnToRoomClick: () -> Unit,
+    onRematchClick: () -> Unit,
+    onExitClick: () -> Unit,
+    onHideClick: () -> Unit
+) {
+    val concededNames = players
+        .filter { it.playerId in concededPlayerIds }
+        .joinToString(", ") { it.name }
+    val remainingWinners = players.filter { it.playerId !in concededPlayerIds }
+    val summaryText = if (remainingWinners.size == 1) {
+        "🏆 ${remainingWinners.first().name} Wins! ($concededNames conceded)"
+    } else {
+        "🏳️ $concededNames conceded (${remainingWinners.size} players remaining)"
+    }
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = ArenaSurfaceDark.copy(alpha = 0.97f),
+        border = BorderStroke(1.5.dp, ArenaGold),
+        shadowElevation = 12.dp
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+        ) {
+            Text(
+                text = summaryText,
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.ExtraBold,
+                color = ArenaGold
+            )
+            if (!isGuestPeer && isMultiplayer) {
+                ArenaStatusPill(
+                    text = "Return to Room",
+                    color = ArenaCyan,
+                    onClick = onReturnToRoomClick
+                )
+            }
+            if (!isGuestPeer) {
+                ArenaStatusPill(
+                    text = "Rematch",
+                    color = ArenaEmerald,
+                    onClick = onRematchClick
+                )
+            }
+            ArenaStatusPill(
+                text = "Exit",
+                color = ArenaCrimson,
+                onClick = onExitClick
+            )
+            ArenaStatusPill(
+                text = "Hide",
+                color = ArenaOnSurfaceVariantDark,
+                onClick = onHideClick
+            )
+        }
+    }
+}
+
+@Composable
+private fun TabletopCountersModalHost(
+    matchState: MatchState,
+    targetPlayerId: String,
+    localPlayer: PlayerState,
+    isMultiplayer: Boolean,
+    onDispatchAction: (GameAction) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val refreshed = matchState.playerById(targetPlayerId) ?: localPlayer
+    val readOnlyCounters = isMultiplayer && refreshed.playerId != localPlayer.playerId
+    val commandersByOwnerId = remember(matchState.cards) {
+        matchState.cards
+            .filter { !it.isToken && (it.isCommander || it.zone == GameZone.COMMAND) }
+            .groupBy { it.ownerId }
+            .mapValues { (_, list) -> list.map { it.name }.distinct() }
+    }
+    val playerCommanders = commandersByOwnerId[refreshed.playerId].orEmpty()
+    val commanderDamageSources = remember(matchState.players, commandersByOwnerId, localPlayer.playerId) {
+        matchState.players.flatMap { seat ->
+            val seatDisplay = if (seat.playerId == localPlayer.playerId) {
+                "${seat.name} (You)"
+            } else {
+                seat.name
+            }
+            val accent = seatAccentColor(seat.seatColorIndex)
+            val seatCommanders = commandersByOwnerId[seat.playerId].orEmpty()
+            if (seatCommanders.size >= 2) {
+                seatCommanders.map { cmdName ->
+                    CommanderDamageSourceEntry(
+                        damageKey = "${seat.playerId}::$cmdName",
+                        displayLabel = cmdName,
+                        subtitle = "From $seatDisplay (Partner Commander)",
+                        accent = accent,
+                        legacyKey = null
+                    )
+                }
+            } else {
+                val singleCmd = seatCommanders.firstOrNull()
+                listOf(
+                    CommanderDamageSourceEntry(
+                        damageKey = seat.playerId,
+                        displayLabel = if (singleCmd != null) "$seatDisplay — $singleCmd" else seatDisplay,
+                        subtitle = "Combat damage from ${seatDisplay}'s commander",
+                        accent = accent,
+                        legacyKey = seat.name
+                    )
+                )
+            }
+        }
+    }
+    PlayerCountersAndCommanderModal(
+        player = refreshed,
+        playerCommanders = playerCommanders,
+        commanderDamageSources = commanderDamageSources,
+        readOnly = readOnlyCounters,
+        onPoisonDelta = { delta ->
+            onDispatchAction(GameAction.UpdateLife(playerId = refreshed.playerId, delta = 0, poisonDelta = delta))
+        },
+        onEnergyDelta = { delta ->
+            onDispatchAction(GameAction.UpdatePlayerCounters(playerId = refreshed.playerId, energyDelta = delta))
+        },
+        onExperienceDelta = { delta ->
+            onDispatchAction(GameAction.UpdatePlayerCounters(playerId = refreshed.playerId, experienceDelta = delta))
+        },
+        onCommanderCastDelta = { cmdKey, delta ->
+            onDispatchAction(
+                GameAction.UpdatePlayerCounters(
+                    playerId = refreshed.playerId,
+                    commanderCastDelta = delta,
+                    commanderCastKey = cmdKey
+                )
+            )
+        },
+        onStormDelta = { delta ->
+            onDispatchAction(GameAction.UpdatePlayerCounters(playerId = refreshed.playerId, stormDelta = delta))
+        },
+        onCommanderDamageDelta = { cmdSeatKey, delta ->
+            onDispatchAction(
+                GameAction.UpdateCommanderDamage(
+                    playerId = refreshed.playerId,
+                    commanderName = cmdSeatKey,
+                    delta = delta,
+                    alsoAdjustLife = true
+                )
+            )
+        },
+        onDismiss = onDismiss
+    )
+}
+
+@Composable
+private fun TabletopRevealShowcaseHost(
+    matchState: MatchState,
+    localPlayerId: String,
+    isMultiplayer: Boolean,
+    onInspectPreview: (CardInstance) -> Unit,
+    onDispatchAction: (GameAction) -> Unit
+) {
+    val revealEvent = matchState.activeReveal
+        ?.takeIf { localPlayerId !in it.dismissedByPlayerIds }
+        ?: return
+    val canControlRevealed = !isMultiplayer || revealEvent.revealerPlayerId == localPlayerId
+    RevealedCardsShowcaseModal(
+        revealEvent = revealEvent,
+        onInspectCard = { cardRef -> onInspectPreview(cardRef.toPreviewCardInstance()) },
+        canControlCards = canControlRevealed,
+        onKeepOnTop = { ref ->
+            val currentZone = matchState.cards.firstOrNull { it.instanceId == ref.instanceId }?.zone
+            if (currentZone == GameZone.LIBRARY) {
+                onDispatchAction(
+                    GameAction.ScryMillTop(
+                        playerId = revealEvent.revealerPlayerId,
+                        keepOnTopInstanceIds = listOf(ref.instanceId)
+                    )
+                )
+            } else {
+                onDispatchAction(
+                    GameAction.MoveCard(
+                        instanceId = ref.instanceId,
+                        targetZone = GameZone.LIBRARY,
+                        toBottomOfLibrary = false
+                    )
+                )
+            }
+        },
+        onPutOnBottom = { ref ->
+            val currentZone = matchState.cards.firstOrNull { it.instanceId == ref.instanceId }?.zone
+            if (currentZone == GameZone.LIBRARY) {
+                onDispatchAction(
+                    GameAction.ScryMillTop(
+                        playerId = revealEvent.revealerPlayerId,
+                        putOnBottomInstanceIds = listOf(ref.instanceId)
+                    )
+                )
+            } else {
+                onDispatchAction(
+                    GameAction.MoveCard(
+                        instanceId = ref.instanceId,
+                        targetZone = GameZone.LIBRARY,
+                        toBottomOfLibrary = true
+                    )
+                )
+            }
+        },
+        onMoveCard = { ref, targetZone, isFaceDown ->
+            onDispatchAction(
+                GameAction.MoveCard(
+                    instanceId = ref.instanceId,
+                    targetZone = targetZone,
+                    isFaceDown = isFaceDown
+                )
+            )
+        },
+        onSendAllToTop = { remainingRefs ->
+            val libIds = remainingRefs.map { it.instanceId }.filter { id ->
+                matchState.cards.firstOrNull { it.instanceId == id }?.zone == GameZone.LIBRARY
+            }
+            val nonLibIds = remainingRefs.map { it.instanceId }.filter { it !in libIds }
+            if (libIds.isNotEmpty()) {
+                onDispatchAction(
+                    GameAction.ScryMillTop(
+                        playerId = revealEvent.revealerPlayerId,
+                        keepOnTopInstanceIds = libIds
+                    )
+                )
+            }
+            nonLibIds.forEach { id ->
+                onDispatchAction(
+                    GameAction.MoveCard(
+                        instanceId = id,
+                        targetZone = GameZone.LIBRARY,
+                        toBottomOfLibrary = false
+                    )
+                )
+            }
+        },
+        onSendAllToBottom = { remainingRefs ->
+            val libIds = remainingRefs.map { it.instanceId }.filter { id ->
+                matchState.cards.firstOrNull { it.instanceId == id }?.zone == GameZone.LIBRARY
+            }
+            val nonLibIds = remainingRefs.map { it.instanceId }.filter { it !in libIds }
+            if (libIds.isNotEmpty()) {
+                onDispatchAction(
+                    GameAction.ScryMillTop(
+                        playerId = revealEvent.revealerPlayerId,
+                        putOnBottomInstanceIds = libIds
+                    )
+                )
+            }
+            nonLibIds.forEach { id ->
+                onDispatchAction(
+                    GameAction.MoveCard(
+                        instanceId = id,
+                        targetZone = GameZone.LIBRARY,
+                        toBottomOfLibrary = true
+                    )
+                )
+            }
+        },
+        onDismiss = {
+            onDispatchAction(GameAction.DismissReveal(playerId = localPlayerId))
+        }
+    )
 }
 
 // ============================================================================================
@@ -4446,6 +4549,7 @@ private fun RightCommandHub(
     onOpenDiceRoller: () -> Unit,
     onOpenActionLog: () -> Unit,
     onOpenThemePicker: () -> Unit,
+    onOpenHelp: () -> Unit,
     onSetStartingPlayer: (String) -> Unit,
     onReturnToRoom: () -> Unit,
     onRestartMatch: () -> Unit,
@@ -4522,6 +4626,13 @@ private fun RightCommandHub(
                         expanded = showTopMenu,
                         onDismissRequest = { showTopMenu = false }
                     ) {
+                        DropdownMenuItem(
+                            text = { Text("Controls & Help...") },
+                            onClick = {
+                                showTopMenu = false
+                                onOpenHelp()
+                            }
+                        )
                         DropdownMenuItem(
                             text = { Text("Playmat & Theme...") },
                             onClick = {

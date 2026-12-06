@@ -1066,6 +1066,31 @@ object ArenaIcons {
             }
         }.build()
     }
+
+    val Help: ImageVector by lazy {
+        ImageVector.Builder("Help", 24.dp, 24.dp, 24f, 24f).apply {
+            path(
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 2f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(22f, 12f)
+                arcTo(10f, 10f, 0f, true, true, 2f, 12f)
+                arcTo(10f, 10f, 0f, true, true, 22f, 12f)
+                close()
+                moveTo(9.09f, 9f)
+                arcTo(3f, 3f, 0f, false, true, 14.92f, 10f)
+                curveTo(14.92f, 12f, 11.92f, 12.75f, 11.92f, 14.25f)
+            }
+            path(fill = SolidColor(Color.White)) {
+                moveTo(13.05f, 17.5f)
+                arcTo(1.1f, 1.1f, 0f, true, true, 10.85f, 17.5f)
+                arcTo(1.1f, 1.1f, 0f, true, true, 13.05f, 17.5f)
+                close()
+            }
+        }.build()
+    }
 }
 
 // ============================================================================

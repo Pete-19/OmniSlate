@@ -165,6 +165,10 @@ class MainActivity : ComponentActivity() {
                             onPlaymatDimAlphaChange = { alpha ->
                                 mainViewModel.updateAppSettings { it.copy(playmatDimAlpha = alpha) }
                             },
+                            showFirstMatchQuickTip = !appSettings.hasDismissedTabletopTip,
+                            onDismissFirstMatchQuickTip = {
+                                mainViewModel.updateAppSettings { it.copy(hasDismissedTabletopTip = true) }
+                            },
                             onDispatchAction = mainViewModel::dispatchAction,
                             onSpawnLinkedToken = mainViewModel::spawnLinkedTokenForCard,
                             onSpawnCustomTokens = mainViewModel::spawnCustomTokens,

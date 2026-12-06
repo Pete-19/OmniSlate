@@ -35,6 +35,9 @@ import com.omnislate.app.data.persistence.SavedDeck
 import com.omnislate.app.data.persistence.SavedFriend
 import com.omnislate.app.data.persistence.UserDeckBackupManager
 import com.omnislate.app.data.remote.CardPrintingOption
+import com.omnislate.app.data.remote.LoadedPreconDeck
+import com.omnislate.app.data.remote.MtgjsonPreconRepository
+import com.omnislate.app.data.remote.PreconDeckSummary
 import com.omnislate.app.data.remote.ScryfallBulkDataDto
 import com.omnislate.app.data.remote.ScryfallOracleSyncer
 import com.omnislate.app.data.remote.SyncProgress
@@ -131,7 +134,11 @@ data class AppSettings(
     val playmatPatternOverride: String? = null,
     val playmatPatternIntensity: Float = 1.0f,
     val cardSleeveId: String = CardSleeveId.CLASSIC_ARCANE.name,
-    val savedCustomThemes: List<SavedCustomThemeSlot> = emptyList()
+    val savedCustomThemes: List<SavedCustomThemeSlot> = emptyList(),
+    val hasSeenIntroGuide: Boolean = false,
+    val hasDismissedGettingStarted: Boolean = false,
+    val hasStartedFirstMatch: Boolean = false,
+    val hasDismissedTabletopTip: Boolean = false
 ) {
     fun toCustomThemePaletteConfig(): CustomThemePaletteConfig = CustomThemePaletteConfig(
         menuPrimaryHex = customMenuPrimaryHex,
@@ -226,6 +233,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         UserDeckBackupManager(application, application.filesDir)
     private val friendsRepository: FriendsRepository =
         FriendsRepository(application.filesDir)
+    private val preconRepository: MtgjsonPreconRepository =
+        MtgjsonPreconRepository(application.filesDir, application.cacheDir)
     private val httpClient: HttpClient = HttpClient(OkHttp)
     private val appPrefs = application.getSharedPreferences(
         "omnislate_app_settings",
@@ -298,7 +307,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             ).name,
             savedCustomThemes = decodeSavedThemeSlots(
                 appPrefs.getString("saved_custom_theme_slots", null)
-            )
+            ),
+            hasSeenIntroGuide = appPrefs.getBoolean("has_seen_intro_guide", false),
+            hasDismissedGettingStarted = appPrefs.getBoolean("has_dismissed_getting_started", false),
+            hasStartedFirstMatch = appPrefs.getBoolean("has_started_first_match", false),
+            hasDismissedTabletopTip = appPrefs.getBoolean("has_dismissed_tabletop_tip", false)
         )
     )
     val appSettings: StateFlow<AppSettings> = _appSettings.asStateFlow()
@@ -346,6 +359,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             .putFloat("playmat_pattern_intensity", updated.playmatPatternIntensity.coerceIn(0.25f, 2.0f))
             .putString("card_sleeve_id", updated.cardSleeveId)
             .putString("saved_custom_theme_slots", serializedSlots)
+            .putBoolean("has_seen_intro_guide", updated.hasSeenIntroGuide)
+            .putBoolean("has_dismissed_getting_started", updated.hasDismissedGettingStarted)
+            .putBoolean("has_started_first_match", updated.hasStartedFirstMatch)
+            .putBoolean("has_dismissed_tabletop_tip", updated.hasDismissedTabletopTip)
             .apply()
         _lobbyStartingLife.value = updated.defaultStartingLife
     }
@@ -928,6 +945,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun updateLocalTabletopPresence(isPresent: Boolean) {
+        if (isPresent && !_appSettings.value.hasStartedFirstMatch) {
+            updateAppSettings { it.copy(hasStartedFirstMatch = true) }
+        }
         if (!isPresent) {
             val isLeavingLiveTabletop = _currentDestination.value == AppDestination.TABLETOP ||
                 (multiplayerRole.value != MultiplayerRole.SOLO &&
@@ -1008,6 +1028,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _isImportingDeck = MutableStateFlow(false)
     val isImportingDeck: StateFlow<Boolean> = _isImportingDeck.asStateFlow()
+
+    private val _preconCatalog = MutableStateFlow<List<PreconDeckSummary>>(emptyList())
+    val preconCatalog: StateFlow<List<PreconDeckSummary>> = _preconCatalog.asStateFlow()
+
+    private val _preconCatalogDate = MutableStateFlow<String?>(null)
+    val preconCatalogDate: StateFlow<String?> = _preconCatalogDate.asStateFlow()
+
+    private val _isLoadingPreconCatalog = MutableStateFlow(false)
+    val isLoadingPreconCatalog: StateFlow<Boolean> = _isLoadingPreconCatalog.asStateFlow()
+
+    private val _preconCatalogError = MutableStateFlow<String?>(null)
+    val preconCatalogError: StateFlow<String?> = _preconCatalogError.asStateFlow()
+
+    private val _preconSetNames = MutableStateFlow<Map<String, String>>(emptyMap())
+    val preconSetNames: StateFlow<Map<String, String>> = _preconSetNames.asStateFlow()
+
+    private val _cachedPreconDecks = MutableStateFlow<Map<String, LoadedPreconDeck>>(emptyMap())
+    val cachedPreconDecks: StateFlow<Map<String, LoadedPreconDeck>> = _cachedPreconDecks.asStateFlow()
+
+    private var preconCatalogJob: Job? = null
+    private var preconSetNamesJob: Job? = null
+    private val preconPrefetchSemaphore = kotlinx.coroutines.sync.Semaphore(permits = 3)
+    private val preconPrefetchInFlight = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private val preconPrefetchFailed = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
     private val _isStartupDeckLoading = MutableStateFlow(true)
     val isStartupDeckLoading: StateFlow<Boolean> = _isStartupDeckLoading.asStateFlow()
@@ -2024,6 +2068,168 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }.onFailure { err ->
                     _deckImportStatus.value = "Failed to import from URL: ${err.message ?: "Network error"}"
+                }
+            } finally {
+                _isImportingDeck.value = false
+                endLoading(token)
+            }
+        }
+    }
+
+    fun loadPreconCatalog(forceRefresh: Boolean = false) {
+        if (forceRefresh) {
+            preconPrefetchFailed.clear()
+        }
+        if (_cachedPreconDecks.value.isEmpty()) {
+            viewModelScope.launch {
+                val diskDecks = preconRepository.readCachedDecksMap()
+                if (diskDecks.isNotEmpty()) {
+                    _cachedPreconDecks.value = diskDecks + _cachedPreconDecks.value
+                }
+            }
+        }
+        loadPreconSetNames(forceRefresh = forceRefresh)
+        if (preconCatalogJob?.isActive == true && !forceRefresh) return
+        if (forceRefresh) preconCatalogJob?.cancel()
+        preconCatalogJob = viewModelScope.launch {
+            _preconCatalogError.value = null
+            var hasDisplayedData = _preconCatalog.value.isNotEmpty()
+            var needsRemoteFetch = forceRefresh || !hasDisplayedData
+
+            if (!forceRefresh && !hasDisplayedData) {
+                val cached = preconRepository.readCachedCatalog()
+                if (cached != null) {
+                    _preconCatalog.value = cached.decks
+                    _preconCatalogDate.value = cached.catalogDate
+                    hasDisplayedData = true
+                    needsRemoteFetch = cached.isStale
+                }
+            }
+
+            if (!needsRemoteFetch) return@launch
+
+            _isLoadingPreconCatalog.value = true
+            try {
+                val result = runCatching { preconRepository.fetchCatalog(forceRefresh = true) }
+                result.onSuccess { fresh ->
+                    _preconCatalog.value = fresh.decks
+                    _preconCatalogDate.value = fresh.catalogDate
+                    _preconCatalogError.value = null
+                }.onFailure { err ->
+                    if (err is kotlinx.coroutines.CancellationException) throw err
+                    if (!hasDisplayedData || forceRefresh) {
+                        _preconCatalogError.value =
+                            "Could not reach MTGJSON catalog: ${err.message ?: "Check your connection"}"
+                    }
+                }
+            } finally {
+                _isLoadingPreconCatalog.value = false
+            }
+        }
+    }
+
+    private fun loadPreconSetNames(forceRefresh: Boolean = false) {
+        if (preconSetNamesJob?.isActive == true && !forceRefresh) return
+        if (forceRefresh) preconSetNamesJob?.cancel()
+        preconSetNamesJob = viewModelScope.launch {
+            var needsRemote = forceRefresh || _preconSetNames.value.isEmpty()
+            if (!forceRefresh && _preconSetNames.value.isEmpty()) {
+                val cached = preconRepository.readCachedSetNames()
+                if (cached != null) {
+                    _preconSetNames.value = cached.first
+                    needsRemote = cached.second
+                }
+            }
+            if (!needsRemote) return@launch
+            runCatching { preconRepository.fetchSetNames(forceRefresh = true) }
+                .onSuccess { map ->
+                    if (map.isNotEmpty()) {
+                        _preconSetNames.value = map
+                    }
+                }
+                .onFailure { err ->
+                    if (err is kotlinx.coroutines.CancellationException) throw err
+                }
+        }
+    }
+
+    fun prefetchPreconDeckMetadata(summary: PreconDeckSummary) {
+        val key = summary.fileName
+        if (key.isBlank()) return
+        val existing = _cachedPreconDecks.value[key]
+        if (existing != null && existing.schemaVersion >= LoadedPreconDeck.CURRENT_SCHEMA_VERSION) {
+            return
+        }
+        if (key in preconPrefetchFailed || !preconPrefetchInFlight.add(key)) return
+        viewModelScope.launch {
+            try {
+                preconPrefetchSemaphore.acquire()
+                try {
+                    val current = _cachedPreconDecks.value[key]
+                    if (current != null && current.schemaVersion >= LoadedPreconDeck.CURRENT_SCHEMA_VERSION) {
+                        return@launch
+                    }
+                    val loaded = preconRepository.loadPreconDeck(summary)
+                    _cachedPreconDecks.value = _cachedPreconDecks.value + (key to loaded)
+                } finally {
+                    preconPrefetchSemaphore.release()
+                }
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                preconPrefetchFailed.add(key)
+            } finally {
+                preconPrefetchInFlight.remove(key)
+            }
+        }
+    }
+
+    suspend fun previewPreconDeck(summary: PreconDeckSummary): Result<LoadedPreconDeck> =
+        runCatching { preconRepository.loadPreconDeck(summary) }
+            .onSuccess { loaded ->
+                _cachedPreconDecks.value = _cachedPreconDecks.value + (summary.fileName to loaded)
+            }
+
+    fun importPreconDeck(
+        summary: PreconDeckSummary,
+        preloaded: LoadedPreconDeck? = null,
+        onComplete: ((success: Boolean, message: String) -> Unit)? = null
+    ) {
+        if (_isImportingDeck.value) return
+        viewModelScope.launch {
+            _isImportingDeck.value = true
+            _deckImportStatus.value = "Importing precon \"${summary.name}\"..."
+            val token = beginLoading(
+                kind = AppLoadingKind.DECK,
+                title = "Importing Precon",
+                subtitle = if (preloaded != null) {
+                    "Resolving Oracle cards for ${summary.name}..."
+                } else {
+                    "Downloading ${summary.name}..."
+                }
+            )
+            try {
+                val loadResult = if (preloaded != null) {
+                    Result.success(preloaded)
+                } else {
+                    runCatching { preconRepository.loadPreconDeck(summary) }
+                }
+                loadResult.onSuccess { loaded ->
+                    _cachedPreconDecks.value = _cachedPreconDecks.value + (summary.fileName to loaded)
+                    updateLoading(token, subtitle = "Resolving Oracle cards...")
+                    applyAndPersistImportedDeck(
+                        rawContent = loaded.rawPlaintext,
+                        fallbackDeckName = loaded.summary.name,
+                        sourceLabel = "MTGJSON Precon",
+                        explicitFormatOverride = loaded.playFormat
+                    )
+                    val msg = _deckImportStatus.value
+                        ?: "Loaded \"${loaded.summary.name}\" (${loaded.totalCardCount} cards)"
+                    onComplete?.invoke(true, msg)
+                }.onFailure { err ->
+                    val errMsg = "Failed to import precon: ${err.message ?: "Network error"}"
+                    _deckImportStatus.value = errMsg
+                    onComplete?.invoke(false, errMsg)
                 }
             } finally {
                 _isImportingDeck.value = false
@@ -5457,6 +5663,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         if (tokens.isEmpty()) return null
         return tokens.joinToString(" ") { "$it*" }
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        preconRepository.close()
     }
 
     companion object {
