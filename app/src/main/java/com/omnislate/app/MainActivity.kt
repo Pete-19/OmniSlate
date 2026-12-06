@@ -1,5 +1,7 @@
 package com.omnislate.app
 
+import android.annotation.SuppressLint
+import android.content.pm.ActivityInfo
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -13,6 +15,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -50,11 +53,11 @@ import com.omnislate.app.ui.theme.OmniSlateTheme
 import okhttp3.OkHttpClient
 
 class MainActivity : ComponentActivity() {
+    @SuppressLint("SourceLockedOrientationActivity")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        configureCoilImageLoader()
-        OmniSlateAdsManager.initializeAndGatherConsent(this)
         enableEdgeToEdge()
+        configureCoilImageLoader()
         setContent {
             val mainViewModel: MainViewModel = viewModel()
             val lifecycleOwner = LocalLifecycleOwner.current
@@ -114,6 +117,18 @@ class MainActivity : ComponentActivity() {
                     savedFriends.count { onlineFriends[it.friendCode.uppercase()]?.isOnline == true }
                 }
 
+                val isInMatch = destination == AppDestination.TABLETOP && activeMatch != null
+                LaunchedEffect(isInMatch) {
+                    val targetOrientation = if (isInMatch) {
+                        ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                    } else {
+                        ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                    }
+                    if (requestedOrientation != targetOrientation) {
+                        requestedOrientation = targetOrientation
+                    }
+                }
+
                 ArenaGlobalTouchFeedbackWrapper(
                     modifier = Modifier.fillMaxSize(),
                     enableHapticFeedback = appSettings.hapticFeedbackEnabled,
@@ -122,7 +137,7 @@ class MainActivity : ComponentActivity() {
                     tapRippleIntensity = appSettings.tapRippleIntensity,
                     tapRippleStyle = TapRippleStyle.fromStoredName(appSettings.tapRippleStyle)
                 ) {
-                    if (destination == AppDestination.TABLETOP && activeMatch != null) {
+                    if (isInMatch) {
                         val matchState = activeMatch!!
                         TabletopScreen(
                             matchState = matchState,
@@ -255,6 +270,9 @@ class MainActivity : ComponentActivity() {
                     )
                 }
             }
+        }
+        if (!isFinishing && !isDestroyed) {
+            OmniSlateAdsManager.initializeAndGatherConsent(this)
         }
     }
 

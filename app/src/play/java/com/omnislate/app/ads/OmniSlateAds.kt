@@ -5,6 +5,7 @@ import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
 import android.provider.Settings
+import android.view.View
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -14,6 +15,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.wrapContentHeight
+import androidx.compose.foundation.layout.wrapContentSize
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
@@ -23,6 +25,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -37,9 +40,11 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.google.android.gms.ads.AdListener
 import com.google.android.gms.ads.AdRequest
 import com.google.android.gms.ads.AdSize
 import com.google.android.gms.ads.AdView
+import com.google.android.gms.ads.LoadAdError
 import com.google.android.gms.ads.MobileAds
 import com.google.android.ump.ConsentDebugSettings
 import com.google.android.ump.ConsentInformation
@@ -57,8 +62,8 @@ import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 
-private const val GOOGLE_TEST_ADAPTIVE_BANNER_AD_UNIT_ID =
-    "ca-app-pub-3940256099942544/9214589741"
+private const val GOOGLE_TEST_BANNER_AD_UNIT_ID =
+    "ca-app-pub-3940256099942544/6300978111"
 
 /**
  * Play Store distribution ads & UMP consent manager.
@@ -192,19 +197,38 @@ fun OmniSlateBannerAdSlot(modifier: Modifier = Modifier) {
 
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
-    val adWidthDp = LocalConfiguration.current.screenWidthDp.coerceAtLeast(320)
+    val screenWidthDp = LocalConfiguration.current.screenWidthDp
+    // Use slim fixed banner (320×50 dp) on phones and standard leaderboard (728×90 dp) on tablets.
+    val adSize = remember(screenWidthDp) {
+        if (screenWidthDp >= 728) AdSize.LEADERBOARD else AdSize.BANNER
+    }
     val adUnitId = remember {
         if (BuildConfig.DEBUG) {
-            GOOGLE_TEST_ADAPTIVE_BANNER_AD_UNIT_ID
+            GOOGLE_TEST_BANNER_AD_UNIT_ID
         } else {
             BuildConfig.ADMOB_BANNER_AD_UNIT_ID
         }
     }
+    var isAdLoaded by remember(adUnitId, adSize) { mutableStateOf(false) }
 
-    val adView = remember(adUnitId, adWidthDp) {
+    val adView = remember(adUnitId, adSize) {
         AdView(context).apply {
             this.adUnitId = adUnitId
-            setAdSize(AdSize.getLargeAnchoredAdaptiveBannerAdSize(context, adWidthDp))
+            setAdSize(adSize)
+            visibility = View.GONE
+            adListener = object : AdListener() {
+                override fun onAdLoaded() {
+                    visibility = View.VISIBLE
+                    isAdLoaded = true
+                }
+
+                override fun onAdFailedToLoad(adError: LoadAdError) {
+                    // Stay collapsed on initial no-fill / offline; preserve any already-loaded creative on refresh failure.
+                    if (!isAdLoaded) {
+                        visibility = View.GONE
+                    }
+                }
+            }
             loadAd(AdRequest.Builder().build())
         }
     }
@@ -220,6 +244,7 @@ fun OmniSlateBannerAdSlot(modifier: Modifier = Modifier) {
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
+            adView.adListener = object : AdListener() {}
             adView.destroy()
         }
     }
@@ -229,19 +254,39 @@ fun OmniSlateBannerAdSlot(modifier: Modifier = Modifier) {
         color = MaterialTheme.colorScheme.surfaceContainerLowest
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
-            HorizontalDivider(
-                thickness = 1.dp,
-                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)
-            )
+            if (isAdLoaded) {
+                HorizontalDivider(
+                    thickness = 1.dp,
+                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)
+                )
+            }
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .wrapContentHeight(),
+                    .wrapContentHeight()
+                    .then(
+                        if (isAdLoaded) {
+                            Modifier.padding(top = 4.dp, bottom = 6.dp)
+                        } else {
+                            Modifier
+                        }
+                    ),
                 contentAlignment = Alignment.Center
             ) {
-                AndroidView(
-                    factory = { adView },
-                    modifier = Modifier.fillMaxWidth()
+                key(adView) {
+                    AndroidView(
+                        factory = { adView },
+                        update = { view ->
+                            view.visibility = if (isAdLoaded) View.VISIBLE else View.GONE
+                        },
+                        modifier = Modifier.wrapContentSize()
+                    )
+                }
+            }
+            if (isAdLoaded) {
+                HorizontalDivider(
+                    thickness = 1.dp,
+                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f)
                 )
             }
         }
