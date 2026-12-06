@@ -1,6 +1,6 @@
 # OmniSlate Privacy Policy
 
-**Effective Date:** November 27, 2026  
+**Effective Date:** December 5, 2026  
 **Developer:** Pete-19 (OmniSlate)  
 **App Package:** `com.omnislate.app`
 
@@ -15,6 +15,7 @@ OmniSlate does **not** require an account and does **not** operate a central use
 - Saved solo and multiplayer match snapshots
 - Local friend codes and display names you choose to save
 - Offline Scryfall Oracle card database (Room SQLite) and cached card imagery (up to 250 MB)
+- Cached preconstructed deck catalog, set-name lookup map, and recently viewed/imported precon decklists (stored locally to enable fast browsing and re-imports)
 - Optional user-selected deck backup files written to a folder you explicitly grant via Android's Storage Access Framework (SAF)
 
 You can clear cached images inside **Settings → Storage & Cache**, or delete all local app data at any time via Android's system **App Info → Storage → Clear storage**.
@@ -25,7 +26,8 @@ You can clear cached images inside **Settings → Storage & Cache**, or delete a
 
 To provide card lookup, deck importing, and peer-to-peer play, the app makes network requests directly from your device to:
 
-- **Scryfall (`api.scryfall.com`, `cards.scryfall.io`):** Used when you sync the offline Oracle card database, search tokens, or fetch card artwork. Scryfall receives standard network request metadata (such as your IP address and `User-Agent: OmniSlate/1.0`) governed by [Scryfall's Privacy Policy](https://scryfall.com/docs/privacy).
+- **Scryfall (`api.scryfall.com`, `cards.scryfall.io`):** Used when you sync the offline Oracle card database, look up set names for the Precon Deck Importer, search tokens, or fetch card artwork (including commander/spotlight art crops). Scryfall receives standard network request metadata (such as your IP address and `User-Agent: OmniSlate/1.0`) governed by [Scryfall's Privacy Policy](https://scryfall.com/docs/privacy).
+- **MTGJSON (`mtgjson.com`):** Used when you open the Precon Deck Importer to download the public preconstructed deck index (`DeckList.json`) and individual preconstructed decklists (`decks/*.json`) when browsing visible deck boxes, previewing details, or importing a deck. No account or personal user data is sent; standard HTTP request metadata (such as your IP address and `User-Agent`) is received by [MTGJSON](https://mtgjson.com/) and its hosting CDN.
 - **External Decklist URLs (Optional):** If you manually paste a public deck URL (e.g., Moxfield or Archidekt) to import a deck, your device fetches that URL directly.
 - **Peer-to-Peer Multiplayer (WebRTC):** 2–4 player matches use WebRTC DataChannels (`stream-webrtc-android`) and standard STUN/ICE servers to negotiate direct peer-to-peer connections between players. Match state, player display names, and in-match chat messages are exchanged directly between match participants and are not stored on an OmniSlate server.
 
