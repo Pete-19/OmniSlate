@@ -402,6 +402,7 @@ fun FirstLaunchIntroDialog(
     isSyncingOracle: Boolean,
     onOpenCardsAndDb: () -> Unit,
     onOpenFullGuide: () -> Unit,
+    onStartPractice: () -> Unit,
     onFinish: () -> Unit
 ) {
     val pageCount = 4
@@ -504,7 +505,10 @@ fun FirstLaunchIntroDialog(
                         verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
                         when (page) {
-                            0 -> IntroSlideSandbox()
+                            0 -> IntroSlideSandbox {
+                                onFinish()
+                                onStartPractice()
+                            }
                             1 -> IntroSlideCardsAndDecks(
                                 cardCount = cardCount,
                                 isSyncingOracle = isSyncingOracle,
@@ -513,7 +517,10 @@ fun FirstLaunchIntroDialog(
                                     onOpenCardsAndDb()
                                 }
                             )
-                            2 -> IntroSlideCoreGestures()
+                            2 -> IntroSlideCoreGestures {
+                                onFinish()
+                                onStartPractice()
+                            }
                             else -> IntroSlideMultiplayerAndBackups(
                                 onOpenFullGuide = {
                                     onFinish()
@@ -656,14 +663,34 @@ private fun IntroSlideHeader(
 }
 
 @Composable
-private fun IntroSlideSandbox() {
+private fun PracticeButton(onStartPractice: () -> Unit) {
+    FilledTonalButton(
+        onClick = onStartPractice,
+        shape = RoundedCornerShape(12.dp),
+        modifier = Modifier.fillMaxWidth(),
+        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp)
+    ) {
+        Icon(ArenaIcons.Target, contentDescription = null, modifier = Modifier.size(18.dp))
+        Spacer(Modifier.width(10.dp))
+        Column(Modifier.weight(1f)) {
+            Text("Practice controls", fontWeight = FontWeight.ExtraBold)
+            Text("4 topics • Uses synced cards", style = MaterialTheme.typography.labelSmall)
+        }
+        Text("Start ›", fontWeight = FontWeight.Bold)
+    }
+}
+
+@Composable
+private fun IntroSlideSandbox(onStartPractice: () -> Unit) {
     IntroSlideHeader(
         icon = ArenaIcons.Swords,
         accent = HelpAccent.PRIMARY,
         eyebrow = "Welcome to OmniSlate",
-        title = "A Manual Tabletop Sandbox",
-        subtitle = "No rules prompts, no auto-tapper — think paper Magic or Cockatrice tuned for touch screens. You drive every zone, trigger, and life change."
+        title = "Tabletop controls",
+        subtitle = "Practice the gestures you need with synced cards. Jump to any topic without changing your decks or saves."
     )
+
+    PracticeButton(onStartPractice)
 
     IntroHighlightCard(
         icon = ArenaIcons.Play,
@@ -763,7 +790,7 @@ private fun IntroSlideCardsAndDecks(
 }
 
 @Composable
-private fun IntroSlideCoreGestures() {
+private fun IntroSlideCoreGestures(onStartPractice: () -> Unit) {
     IntroSlideHeader(
         icon = ArenaIcons.Target,
         accent = HelpAccent.TERTIARY,
@@ -772,6 +799,7 @@ private fun IntroSlideCoreGestures() {
         subtitle = "Most controls are one gesture away. Keep in mind that dragging a battlefield card draws a targeting arrow instead of moving it."
     )
 
+    PracticeButton(onStartPractice)
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         CORE_GESTURE_ITEMS.forEach { item ->
             HelpGuideItemRow(item = item, compact = true)
@@ -889,6 +917,7 @@ fun HelpAndControlsDialog(
     initialTab: HelpGuideTab = HelpGuideTab.BASICS,
     isInMatch: Boolean = false,
     onReplayIntro: (() -> Unit)? = null,
+    onStartPractice: (() -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
     var selectedTabName by rememberSaveable(initialTab) { mutableStateOf(initialTab.name) }
@@ -1082,6 +1111,14 @@ fun HelpAndControlsDialog(
 
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f))
 
+                    if (onStartPractice != null) {
+                        Box(Modifier.fillMaxWidth().padding(horizontal = 14.dp).padding(top = 8.dp)) {
+                            PracticeButton {
+                                onDismiss()
+                                onStartPractice()
+                            }
+                        }
+                    }
                     // Footer
                     Row(
                         modifier = Modifier
@@ -1252,11 +1289,11 @@ fun GettingStartedChecklistCard(
     isSyncingOracle: Boolean,
     savedDecksCount: Int,
     hasActiveDeck: Boolean,
-    hasStartedMatch: Boolean,
+    hasLearnedControls: Boolean,
     isBackupFolderLinked: Boolean,
     onSyncOracle: () -> Unit,
     onAddDeck: () -> Unit,
-    onStartSoloMatch: () -> Unit,
+    onStartPractice: () -> Unit,
     onLinkBackupFolder: () -> Unit,
     onOpenHelpGuide: () -> Unit,
     onDismiss: () -> Unit,
@@ -1264,8 +1301,7 @@ fun GettingStartedChecklistCard(
 ) {
     val stepDbDone = cardCount > 0
     val stepDeckDone = savedDecksCount > 0 || hasActiveDeck
-    val stepMatchDone = hasStartedMatch
-    val completedCount = listOf(stepDbDone, stepDeckDone, stepMatchDone).count { it }
+    val completedCount = listOf(stepDbDone, stepDeckDone, hasLearnedControls).count { it }
 
     Surface(
         shape = RoundedCornerShape(16.dp),
@@ -1372,16 +1408,15 @@ fun GettingStartedChecklistCard(
 
             GettingStartedStepRow(
                 stepNumber = 3,
-                title = "Try a Solo Goldfish Match",
+                title = "Practice tabletop controls",
                 subtitle = when {
-                    stepMatchDone -> "Board controls unlocked"
-                    hasActiveDeck -> "Practice gestures across 2–4 seats"
-                    else -> "Load or import a deck first"
+                    hasLearnedControls -> "Practice complete"
+                    stepDbDone -> "Cards, targeting, mana and life totals"
+                    else -> "Available after card sync"
                 },
-                isDone = stepMatchDone,
-                enabled = hasActiveDeck || stepMatchDone,
-                actionLabel = "Play",
-                onClick = onStartSoloMatch
+                isDone = hasLearnedControls,
+                actionLabel = "Practice",
+                onClick = onStartPractice
             )
 
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))

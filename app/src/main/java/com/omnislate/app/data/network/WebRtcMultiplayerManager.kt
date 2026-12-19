@@ -8,6 +8,7 @@ import com.omnislate.app.game.model.GameAction
 import com.omnislate.app.game.model.MatchState
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -41,6 +42,7 @@ import java.net.DatagramSocket
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.NetworkInterface
+import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.nio.ByteBuffer
@@ -157,16 +159,20 @@ class WebRtcMultiplayerManager(
     private val onHostReceivedGuestRoomUpdate: (senderPlayerId: String, senderFriendCode: String?, update: NetworkEnvelope.GuestRoomUpdate) -> Unit = { _, _, _ -> },
     private val onHostPeerConnected: (seatPlayerId: String) -> Unit,
     private val onGuestReceivedStateSnapshot: (MatchState, Map<String, String>, undoDepth: Int, clearPendingActions: Boolean) -> Unit,
+    private val onGuestReceivedReceipt: (matchId: String, id: String) -> Unit = { _, _ -> },
     private val onGuestReceivedAppliedAction: (NetworkEnvelope.AppliedAction) -> Unit = {},
     private val onGuestReceivedRoomSnapshot: (roomState: LobbyRoomState, returnToRoomScreen: Boolean, roomClosed: Boolean) -> Unit = { _, _, _ -> },
     private val onGuestConnectedToHost: (assignedSeatPlayerId: String) -> Unit,
     private val onPeerElapsedTimeSynced: (elapsedSeconds: Long) -> Unit = {},
     private val onAutoYieldedResumeHostToPeer: (IncomingMatchInvite) -> Unit = {},
     private val onHostResumeJoinRequested: (friendCode: String, displayName: String, matchId: String) -> Unit = { _, _, _ -> },
-    private val onSupersededHostLaunchMatch: (supersededMatchId: String) -> Unit = {}
+    private val onSupersededHostLaunchMatch: (supersededMatchId: String) -> Unit = {},
+    private val iceServerOverride: List<PeerConnection.IceServer>? = null
 ) {
     private val appContext = context.applicationContext
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val managerJob = SupervisorJob()
+    private val scope = CoroutineScope(managerJob + Dispatchers.IO)
+    private val lanSockets = LanSockets()
 
     private val signalJson = Json {
         ignoreUnknownKeys = true
@@ -348,6 +354,7 @@ class WebRtcMultiplayerManager(
     }
 
     fun initializeFriendIdentity(friendCode: String, displayName: String, savedFriends: List<SavedFriend>) {
+        if (!managerJob.isActive) return
         val cleanCode = FriendsRepository.normalizeFriendCode(friendCode)
         _localDisplayName.value = displayName.trim().ifEmpty { "Player" }
         val codeChanged = _localFriendCode.value != cleanCode
@@ -1063,7 +1070,7 @@ class WebRtcMultiplayerManager(
                 val gatheringDone = CompletableDeferred<Unit>()
                 var offerSent = false
 
-                val rtcConfig = PeerConnection.RTCConfiguration(iceServers).apply {
+                val rtcConfig = PeerConnection.RTCConfiguration(iceServerOverride ?: iceServers).apply {
                     sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
                 }
 
@@ -1226,7 +1233,7 @@ class WebRtcMultiplayerManager(
                 val gatheringDone = CompletableDeferred<Unit>()
                 var answerSent = false
 
-                val rtcConfig = PeerConnection.RTCConfiguration(iceServers).apply {
+                val rtcConfig = PeerConnection.RTCConfiguration(iceServerOverride ?: iceServers).apply {
                     sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
                 }
 
@@ -2158,6 +2165,7 @@ class WebRtcMultiplayerManager(
     }
 
     private fun handleIncomingMqttMessage(topic: String, payloadUtf8: String, retained: Boolean) {
+        if (!managerJob.isActive) return
         if (payloadUtf8.isBlank()) return
         val packet = runCatching {
             signalJson.decodeFromString(FriendSignalPacket.serializer(), payloadUtf8)
@@ -2689,8 +2697,18 @@ class WebRtcMultiplayerManager(
                     onSupersededHostLaunchMatch(ownLaunched)
                 }
 
-                // Drop stale / out-of-order snapshots of the same match
-                if (guestLastMatchId == incomingMatchId && envelope.seq in 1..guestLastSeq) return
+                // A targeted rejection has the current sequence. Only consume the receipt.
+                // Never replay the snapshot or an old undo at the same sequence.
+                when (envelope.disposition(guestLastMatchId, guestLastSeq)) {
+                    SnapshotDisposition.IGNORE -> return
+                    SnapshotDisposition.RECEIPT_ONLY -> {
+                        envelope.lastAckedClientActionIds[_localSeatPlayerId.value]?.let { id ->
+                            onGuestReceivedReceipt(incomingMatchId, id)
+                        }
+                        return
+                    }
+                    SnapshotDisposition.REPLACE -> Unit
+                }
                 if (guestLastMatchId != incomingMatchId) {
                     guestLastMatchId = incomingMatchId
                     guestLastSeq = 0L
@@ -3039,10 +3057,12 @@ class WebRtcMultiplayerManager(
             scope.launch {
                 runCatching {
                     val server = ServerSocket(0)
+                    if (!lanSockets.track(server)) return@launch
                     lanServerSocket = server
                     lanServerPort = server.localPort
                     while (isActive && !server.isClosed) {
                         val client = server.accept()
+                        if (!lanSockets.track(client)) return@launch
                         handleLanSocketConnection(
                             socket = client,
                             peerFriendCodeHint = null,
@@ -3061,6 +3081,7 @@ class WebRtcMultiplayerManager(
                         broadcast = true
                         reuseAddress = true
                     }
+                    if (!lanSockets.track(socket)) return@launch
                     val buf = ByteArray(2048)
                     while (isActive && !socket.isClosed) {
                         val packet = DatagramPacket(buf, buf.size)
@@ -3150,15 +3171,17 @@ class WebRtcMultiplayerManager(
         asHost: Boolean
     ) {
         scope.launch {
+            val socket = Socket()
+            if (!lanSockets.track(socket)) return@launch
             runCatching {
-                val socket = Socket(ip, port).apply { tcpNoDelay = true }
+                socket.connect(InetSocketAddress(ip, port), 8_000)
                 handleLanSocketConnection(
                     socket = socket,
                     peerFriendCodeHint = peerFriendCode,
                     seatPlayerIdHint = seatPlayerId,
                     initiatedAsHost = asHost
                 )
-            }
+            }.onFailure { lanSockets.release(socket) }
         }
     }
 
@@ -3268,7 +3291,8 @@ class WebRtcMultiplayerManager(
             activeLanWriters.remove(socketKey)
             lanWriterFriendCodes.remove(socketKey)
             lanWriterSeatIds.remove(socketKey)
-            runCatching { socket.close() }
+            lanSockets.release(socket)
+            if (!isActive) return@launch
             refreshTransportLabel()
             val finalCode = boundFriendCode
             val finalSeat = boundSeatId
@@ -3300,6 +3324,7 @@ class WebRtcMultiplayerManager(
             override fun onBufferedAmountChange(previousAmount: Long) = Unit
 
             override fun onStateChange() {
+                if (!managerJob.isActive) return
                 when (channel.state()) {
                     DataChannel.State.OPEN -> {
                         updateHostSeat(seatPlayerId) {
@@ -3348,6 +3373,7 @@ class WebRtcMultiplayerManager(
             override fun onBufferedAmountChange(previousAmount: Long) = Unit
 
             override fun onStateChange() {
+                if (!managerJob.isActive) return
                 when (channel.state()) {
                     DataChannel.State.OPEN -> {
                         _guestStatus.value = PeerSeatStatus.CONNECTED
@@ -3470,6 +3496,40 @@ class WebRtcMultiplayerManager(
         guestChunkReassembler.clear()
         runCatching { guestPeerConnection?.close() }
         guestPeerConnection = null
+    }
+
+    // This runs only when the owning ViewModel is destroyed. Backgrounding and leaving
+    // a room must keep friend discovery and the ability to reconnect alive.
+    private val shutdownJob = CoroutineScope(Dispatchers.IO).launch(start = CoroutineStart.LAZY) {
+        mqttSignalClient.close()
+        lanSockets.close()
+        okHttpClient.dispatcher.cancelAll()
+        managerJob.join()
+
+        // No worker may use the factory after disposal. Stop peer callbacks first.
+        val peers = hostPeerConnections.values.toList() + listOfNotNull(guestPeerConnection)
+        peers.forEach { runCatching { it.close() } }
+        val channels = hostDataChannels.values.toList() + listOfNotNull(guestDataChannel)
+        channels.forEach { channel ->
+            runCatching { channel.unregisterObserver() }
+            runCatching { channel.close() }
+            runCatching { channel.dispose() }
+        }
+        peers.forEach { runCatching { it.dispose() } }
+        hostPeerConnections.clear()
+        hostDataChannels.clear()
+        guestPeerConnection = null
+        guestDataChannel = null
+        runCatching { peerConnectionFactory?.dispose() }
+        peerConnectionFactory = null
+        okHttpClient.connectionPool.evictAll()
+        okHttpClient.dispatcher.executorService.shutdown()
+    }
+
+    internal fun shutdown(): Job {
+        managerJob.cancel()
+        shutdownJob.start()
+        return shutdownJob
     }
 
     fun disconnectAllAndResetToSolo() {

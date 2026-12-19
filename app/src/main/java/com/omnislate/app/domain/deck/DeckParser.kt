@@ -688,16 +688,10 @@ class DeckParser(private val cardDao: CardDao) {
     ): DeckParseResult {
         val resolved = mutableListOf<ResolvedDeckCard>()
         val unrecognized = mutableListOf<UnrecognizedDeckCard>()
-        val lookupCache = mutableMapOf<String, OracleCard?>()
+        val cards = cardDao.resolveDeckNames(entries.map { it.cardName })
 
         for (entry in entries) {
-            val cacheKey = entry.cardName.lowercase()
-            val oracleCard = if (lookupCache.containsKey(cacheKey)) {
-                lookupCache[cacheKey]
-            } else {
-                lookupOracleCardSmart(entry.cardName).also { lookupCache[cacheKey] = it }
-            }
-
+            val oracleCard = cards[entry.cardName]
             if (oracleCard != null) {
                 val customizedCard = if (!entry.customImageUri.isNullOrBlank()) {
                     oracleCard.copy(
@@ -736,17 +730,6 @@ class DeckParser(private val cardDao: CardDao) {
             resolvedCards = resolved,
             unrecognizedCards = unrecognized
         )
-    }
-
-    private suspend fun lookupOracleCardSmart(rawName: String): OracleCard? {
-        cardDao.findCardByName(rawName)?.let { return it }
-        if (rawName.contains("/")) {
-            val frontFace = rawName.substringBefore("/").trim()
-            if (frontFace.isNotEmpty()) {
-                cardDao.findCardByName(frontFace)?.let { return it }
-            }
-        }
-        return null
     }
 
     internal fun extractInlineSetAndCollector(rawName: String): Pair<String?, String?> {

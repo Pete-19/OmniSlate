@@ -268,6 +268,7 @@ internal class MqttWebSocketSignalClient(
 
     @Volatile private var clientIdPrefix: String = "os"
     @Volatile private var started: Boolean = false
+    @Volatile private var closed = false
 
     private val _connectedBrokerCount = MutableStateFlow(0)
     val connectedBrokerCount: StateFlow<Int> = _connectedBrokerCount.asStateFlow()
@@ -283,6 +284,7 @@ internal class MqttWebSocketSignalClient(
         var pingJob: Job? = null
         var reconnectAttempt: Int = 0
 
+        @Synchronized
         fun connect() {
             if (!started) return
             reconnectJob?.cancel()
@@ -458,20 +460,32 @@ internal class MqttWebSocketSignalClient(
             }
         }
 
+        @Synchronized
         fun close() {
             reconnectJob?.cancel()
             pingJob?.cancel()
             mqttReady = false
             val ws = webSocket
             webSocket = null
-            runCatching {
-                ws?.send(Mqtt311Codec.encodeDisconnect().toByteString())
-                ws?.close(1000, "Shutdown")
-            }
+            synchronized(queueLock) { pendingQueue.clear() }
+            ws?.cancel()
         }
     }
 
+    @Synchronized
+    fun close() {
+        if (closed) return
+        closed = true
+        started = false
+        brokerSlots.values.forEach { it.close() }
+        brokerSlots.clear()
+        desiredTopics.clear()
+        _connectedBrokerCount.value = 0
+    }
+
+    @Synchronized
     fun start(identityTag: String) {
+        if (closed) return
         val clean = identityTag.replace(Regex("[^A-Za-z0-9]"), "").lowercase().take(10).ifEmpty { "user" }
         clientIdPrefix = "os_$clean"
         val firstStart = !started
@@ -492,7 +506,7 @@ internal class MqttWebSocketSignalClient(
     }
 
     fun subscribe(topic: String) {
-        if (topic.isBlank()) return
+        if (closed || topic.isBlank()) return
         if (desiredTopics.add(topic)) {
             for (slot in brokerSlots.values) {
                 slot.subscribe(topic)
@@ -501,7 +515,7 @@ internal class MqttWebSocketSignalClient(
     }
 
     fun unsubscribe(topic: String) {
-        if (topic.isBlank()) return
+        if (closed || topic.isBlank()) return
         if (desiredTopics.remove(topic)) {
             for (slot in brokerSlots.values) {
                 slot.unsubscribe(topic)

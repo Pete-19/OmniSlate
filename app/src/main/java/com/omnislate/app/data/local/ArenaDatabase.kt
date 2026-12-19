@@ -18,6 +18,11 @@ abstract class ArenaDatabase : RoomDatabase() {
         @Volatile
         private var INSTANCE: ArenaDatabase? = null
 
+        @androidx.annotation.VisibleForTesting
+        internal fun replaceForTest(database: ArenaDatabase?): ArenaDatabase? = synchronized(this) {
+            INSTANCE.also { INSTANCE = database }
+        }
+
         fun getInstance(context: Context): ArenaDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(

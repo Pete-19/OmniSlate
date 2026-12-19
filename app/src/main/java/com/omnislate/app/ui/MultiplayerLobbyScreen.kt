@@ -1,18 +1,12 @@
 package com.omnislate.app.ui
 
-import android.provider.OpenableColumns
 import androidx.activity.compose.BackHandler
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -26,16 +20,13 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -56,7 +47,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -69,13 +59,9 @@ import com.omnislate.app.data.network.MultiplayerRole
 import com.omnislate.app.data.network.PeerSeatState
 import com.omnislate.app.data.network.PeerSeatStatus
 import com.omnislate.app.data.network.RoomPhase
-import com.omnislate.app.data.network.RoomSeatInfo
-import com.omnislate.app.data.network.StartingPlayerRule
 import com.omnislate.app.data.persistence.FriendRelationStatus
 import com.omnislate.app.data.persistence.MatchSummary
-import com.omnislate.app.data.persistence.SavedDeck
 import com.omnislate.app.data.persistence.SavedFriend
-import com.omnislate.app.domain.deck.DeckZone
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -87,25 +73,28 @@ fun MultiplayerLobbyScreen(
     bottomBar: (@Composable () -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
+    val session = viewModel.session
+    val friends = session.friends
+
     val clipboardManager = LocalClipboardManager.current
 
-    val role by viewModel.multiplayerRole.collectAsStateWithLifecycle()
-    val localFriendCode by viewModel.localFriendCode.collectAsStateWithLifecycle()
-    val localPlayerName by viewModel.localPlayerDisplayName.collectAsStateWithLifecycle()
-    val savedFriends by viewModel.savedFriends.collectAsStateWithLifecycle()
-    val onlineFriends by viewModel.onlineFriends.collectAsStateWithLifecycle()
-    val incomingInvite by viewModel.incomingInvite.collectAsStateWithLifecycle()
-    val waitingToJoinResumedMatchId by viewModel.waitingToJoinResumedMatchId.collectAsStateWithLifecycle()
-    val pendingSeatSelectionMatch by viewModel.pendingResumeSeatSelectionMatch.collectAsStateWithLifecycle()
-    val savedMatches by viewModel.savedMatches.collectAsStateWithLifecycle()
+    val role by session.multiplayerRole.collectAsStateWithLifecycle()
+    val localFriendCode by session.localFriendCode.collectAsStateWithLifecycle()
+    val localPlayerName by friends.localPlayerDisplayName.collectAsStateWithLifecycle()
+    val savedFriends by friends.savedFriends.collectAsStateWithLifecycle()
+    val onlineFriends by session.onlineFriends.collectAsStateWithLifecycle()
+    val incomingInvite by session.incomingInvite.collectAsStateWithLifecycle()
+    val waitingToJoinResumedMatchId by session.waitingToJoinResumedMatchId.collectAsStateWithLifecycle()
+    val pendingSeatSelectionMatch by session.pendingResumeSeatSelectionMatch.collectAsStateWithLifecycle()
+    val savedMatches by session.board.savedMatches.collectAsStateWithLifecycle()
 
-    val isResumingMatch by viewModel.isResumingMultiplayerMatch.collectAsStateWithLifecycle()
-    val activeMatchState by viewModel.activeMatchState.collectAsStateWithLifecycle()
-    val lobbyRoomState by viewModel.lobbyRoomState.collectAsStateWithLifecycle()
+    val isResumingMatch by session.lobby.isResumingMultiplayerMatch.collectAsStateWithLifecycle()
+    val activeMatchState by session.board.activeMatchState.collectAsStateWithLifecycle()
+    val lobbyRoomState by session.lobby.lobbyRoomState.collectAsStateWithLifecycle()
 
-    val hostSeats by viewModel.hostSeats.collectAsStateWithLifecycle()
-    val guestStatus by viewModel.guestStatus.collectAsStateWithLifecycle()
-    val transportLabel by viewModel.multiplayerTransportLabel.collectAsStateWithLifecycle()
+    val hostSeats by session.hostSeats.collectAsStateWithLifecycle()
+    val guestStatus by session.guestStatus.collectAsStateWithLifecycle()
+    val transportLabel by session.multiplayerTransportLabel.collectAsStateWithLifecycle()
 
     var newFriendCodeInput by remember { mutableStateOf("") }
     var copiedMyCode by remember { mutableStateOf(false) }
@@ -140,9 +129,9 @@ fun MultiplayerLobbyScreen(
 
     BackHandler {
         when {
-            isLiveMatchSession -> viewModel.returnToActiveMultiplayerMatch()
-            hasActiveRoomSession -> viewModel.enterGameRoom()
-            else -> viewModel.disconnectMultiplayerAndReturnHome()
+            isLiveMatchSession -> session.returnToActiveMultiplayerMatch()
+            hasActiveRoomSession -> session.enterGameRoom()
+            else -> session.disconnectMultiplayerAndReturnHome()
         }
     }
 
@@ -192,7 +181,7 @@ fun MultiplayerLobbyScreen(
                 },
                 actions = {
                     FilledTonalButton(
-                        onClick = viewModel::refreshFriendsOnlineStatus,
+                        onClick = friends::refreshFriendsOnlineStatus,
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
                         modifier = Modifier
                             .padding(end = 12.dp)
@@ -226,8 +215,8 @@ fun MultiplayerLobbyScreen(
             if (currentInvite != null) {
                 IncomingInviteBanner(
                     invite = currentInvite,
-                    onAccept = { viewModel.acceptIncomingInvite(currentInvite) },
-                    onDismiss = viewModel::dismissIncomingInvite
+                    onAccept = { session.acceptIncomingInvite(currentInvite) },
+                    onDismiss = session::dismissIncomingInvite
                 )
             }
 
@@ -280,14 +269,14 @@ fun MultiplayerLobbyScreen(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 OutlinedButton(
-                                    onClick = viewModel::enterGameRoom,
+                                    onClick = session::enterGameRoom,
                                     shape = RoundedCornerShape(12.dp),
                                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)
                                 ) {
                                     Text("Room", fontWeight = FontWeight.Bold)
                                 }
                                 Button(
-                                    onClick = viewModel::returnToActiveMultiplayerMatch,
+                                    onClick = session::returnToActiveMultiplayerMatch,
                                     shape = RoundedCornerShape(12.dp),
                                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
                                 ) {
@@ -296,7 +285,7 @@ fun MultiplayerLobbyScreen(
                             }
                         } else {
                             Button(
-                                onClick = viewModel::enterGameRoom,
+                                onClick = session::enterGameRoom,
                                 shape = RoundedCornerShape(12.dp)
                             ) {
                                 Text("Enter Room →", fontWeight = FontWeight.ExtraBold)
@@ -368,7 +357,7 @@ fun MultiplayerLobbyScreen(
                         }
                         Spacer(modifier = Modifier.width(10.dp))
                         Button(
-                            onClick = { viewModel.smartResumeMultiplayerMatch(liveSummary.matchId) },
+                            onClick = { session.smartResumeMultiplayerMatch(liveSummary.matchId) },
                             shape = RoundedCornerShape(12.dp)
                         ) {
                             Text("Reconnect", fontWeight = FontWeight.ExtraBold)
@@ -462,7 +451,7 @@ fun MultiplayerLobbyScreen(
                                 onClick = {
                                     val cleaned = displayNameDraft.trim()
                                     if (cleaned.isNotEmpty()) {
-                                        viewModel.onLocalPlayerDisplayNameChange(cleaned)
+                                        friends.onLocalPlayerDisplayNameChange(cleaned)
                                         isEditingDisplayName = false
                                     }
                                 },
@@ -534,9 +523,9 @@ fun MultiplayerLobbyScreen(
 
                     Button(
                         onClick = if (isLiveMatchSession) {
-                            viewModel::returnToActiveMultiplayerMatch
+                            session::returnToActiveMultiplayerMatch
                         } else {
-                            viewModel::enterGameRoom
+                            session::enterGameRoom
                         },
                         shape = RoundedCornerShape(12.dp),
                         contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
@@ -628,7 +617,7 @@ fun MultiplayerLobbyScreen(
                                 )
                                 Button(
                                     onClick = {
-                                        viewModel.addFriendByCode(rawCode = newFriendCodeInput)
+                                        friends.addFriendByCode(rawCode = newFriendCodeInput)
                                         newFriendCodeInput = ""
                                         showAddFriendForm = false
                                     },
@@ -665,9 +654,9 @@ fun MultiplayerLobbyScreen(
                                 friend = friend,
                                 onlineStatus = onlineStatus,
                                 seatState = connectedSeat,
-                                onConfirmRequest = { viewModel.confirmFriendRequest(friend.friendCode) },
-                                onDenyOrCancelRequest = { viewModel.denyOrCancelFriendRequest(friend.friendCode) },
-                                onResendRequest = { viewModel.addFriendByCode(friend.friendCode) },
+                                onConfirmRequest = { friends.confirmFriendRequest(friend.friendCode) },
+                                onDenyOrCancelRequest = { friends.denyOrCancelFriendRequest(friend.friendCode) },
+                                onResendRequest = { friends.addFriendByCode(friend.friendCode) },
                                 onRemove = { friendPendingRemoval = friend }
                             )
                         }
@@ -728,9 +717,9 @@ fun MultiplayerLobbyScreen(
                                     ?: liveHostingPeer?.hostingIsLiveInMatch
                                     ?: false,
                                 isWaitingToJoin = waitingToJoinResumedMatchId == summary.matchId,
-                                onSmartResume = { viewModel.smartResumeMultiplayerMatch(summary.matchId) },
-                                onHostInstead = { viewModel.openSavedMatchInHostLobby(summary.matchId) },
-                                onCancelWait = viewModel::cancelWaitingToJoinResumedMatch,
+                                onSmartResume = { session.smartResumeMultiplayerMatch(summary.matchId) },
+                                onHostInstead = { session.openSavedMatchInHostLobby(summary.matchId) },
+                                onCancelWait = session::cancelWaitingToJoinResumedMatch,
                                 onDelete = { matchPendingDeletion = summary }
                             )
                         }
@@ -745,7 +734,7 @@ fun MultiplayerLobbyScreen(
     val ambiguousMatch = pendingSeatSelectionMatch
     if (ambiguousMatch != null) {
         AlertDialog(
-            onDismissRequest = viewModel::dismissPendingResumeSeatSelection,
+            onDismissRequest = session::dismissPendingResumeSeatSelection,
             title = {
                 Text(
                     text = "Confirm Your Seat",
@@ -761,7 +750,7 @@ fun MultiplayerLobbyScreen(
                     )
                     ambiguousMatch.players.forEachIndexed { idx, seat ->
                         OutlinedButton(
-                            onClick = { viewModel.confirmPendingResumeSeatSelection(seat.playerId) },
+                            onClick = { session.confirmPendingResumeSeatSelection(seat.playerId) },
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Text(
@@ -774,7 +763,7 @@ fun MultiplayerLobbyScreen(
             },
             confirmButton = {},
             dismissButton = {
-                TextButton(onClick = viewModel::dismissPendingResumeSeatSelection) {
+                TextButton(onClick = session::dismissPendingResumeSeatSelection) {
                     Text("Cancel")
                 }
             }
@@ -807,7 +796,7 @@ fun MultiplayerLobbyScreen(
             confirmButton = {
                 Button(
                     onClick = {
-                        viewModel.removeSavedFriend(pendingRemoveFriend.friendCode)
+                        friends.removeSavedFriend(pendingRemoveFriend.friendCode)
                         friendPendingRemoval = null
                     },
                     colors = ButtonDefaults.buttonColors(
@@ -851,7 +840,7 @@ fun MultiplayerLobbyScreen(
             confirmButton = {
                 Button(
                     onClick = {
-                        viewModel.deleteSavedMatch(pendingDeleteMatch.matchId)
+                        session.board.deleteSavedMatch(pendingDeleteMatch.matchId)
                         matchPendingDeletion = null
                     },
                     colors = ButtonDefaults.buttonColors(
@@ -1284,4 +1273,3 @@ private fun SavedMultiplayerMatchRow(
         }
     }
 }
-

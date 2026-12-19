@@ -57,7 +57,7 @@ sealed interface NetworkEnvelope {
         val matchState: MatchState,
         /** Monotonically increasing per Host so Guests can drop stale / out-of-order snapshots. */
         val seq: Long = 0L,
-        /** Map of seatPlayerId -> most recently applied clientActionId from that Guest. */
+        /** Map of seatPlayerId -> most recently processed clientActionId from that Guest. */
         val lastAckedClientActionIds: Map<String, String> = emptyMap(),
         /** Number of undo snapshots currently available on the authoritative Host. */
         val undoDepth: Int = 0,
@@ -138,6 +138,15 @@ sealed interface NetworkEnvelope {
         override val envelopeId: String = UUID.randomUUID().toString()
     ) : NetworkEnvelope
 }
+
+internal enum class SnapshotDisposition { REPLACE, RECEIPT_ONLY, IGNORE }
+
+internal fun NetworkEnvelope.StateSnapshot.disposition(matchId: String?, lastSeq: Long): SnapshotDisposition =
+    when {
+        matchState.matchId != matchId || seq > lastSeq || (seq == 0L && lastSeq == 0L) -> SnapshotDisposition.REPLACE
+        seq == lastSeq && !clearPendingActions -> SnapshotDisposition.RECEIPT_ONLY
+        else -> SnapshotDisposition.IGNORE
+    }
 
 object NetworkEnvelopeCodec {
 

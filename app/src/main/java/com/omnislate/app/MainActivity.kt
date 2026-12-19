@@ -17,7 +17,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
@@ -45,9 +48,11 @@ import com.omnislate.app.ui.HomeScreen
 import com.omnislate.app.ui.MainViewModel
 import com.omnislate.app.ui.MultiplayerLobbyScreen
 import com.omnislate.app.ui.RoomMessageTopPopupBanner
-import com.omnislate.app.ui.Slice1Screen
+import com.omnislate.app.ui.DeckBuilderScreen
 import com.omnislate.app.ui.TabletopScreen
 import com.omnislate.app.ui.TapRippleStyle
+import com.omnislate.app.ui.practice.GuidedPracticeScreen
+import com.omnislate.app.ui.practice.PracticeSyncDialog
 import com.omnislate.app.ui.resolveEffectiveThemeState
 import com.omnislate.app.ui.theme.OmniSlateTheme
 import okhttp3.OkHttpClient
@@ -60,11 +65,16 @@ class MainActivity : ComponentActivity() {
         configureCoilImageLoader()
         setContent {
             val mainViewModel: MainViewModel = viewModel()
+            val session = mainViewModel.session
+            val board = session.board
+            val lobby = session.lobby
+            val settings = mainViewModel.settings
+
             val lifecycleOwner = LocalLifecycleOwner.current
             DisposableEffect(lifecycleOwner) {
                 val observer = LifecycleEventObserver { _, event ->
                     if (event == Lifecycle.Event.ON_START) {
-                        mainViewModel.checkOracleDatabaseUpToDateOnAppOpen()
+                        mainViewModel.catalog.checkOracleDatabaseUpToDateOnAppOpen()
                     }
                 }
                 lifecycleOwner.lifecycle.addObserver(observer)
@@ -72,9 +82,9 @@ class MainActivity : ComponentActivity() {
                     lifecycleOwner.lifecycle.removeObserver(observer)
                 }
             }
-            val appSettings by mainViewModel.appSettings.collectAsStateWithLifecycle()
-            val savedDecks by mainViewModel.savedDecks.collectAsStateWithLifecycle()
-            val deckNameInput by mainViewModel.deckNameInput.collectAsStateWithLifecycle()
+            val appSettings by settings.appSettings.collectAsStateWithLifecycle()
+            val savedDecks by mainViewModel.decks.savedDecks.collectAsStateWithLifecycle()
+            val deckNameInput by mainViewModel.decks.deckNameInput.collectAsStateWithLifecycle()
 
             val activeDeck = remember(savedDecks, deckNameInput) {
                 savedDecks.firstOrNull {
@@ -98,28 +108,37 @@ class MainActivity : ComponentActivity() {
                 customColors = customThemeColors,
                 cardSleeveId = activeCardSleeve
             ) {
-                val destination by mainViewModel.currentDestination.collectAsStateWithLifecycle()
-                val activeMatch by mainViewModel.activeMatchState.collectAsStateWithLifecycle()
-                val localSeatPlayerId by mainViewModel.localSeatPlayerId.collectAsStateWithLifecycle()
-                val multiplayerRole by mainViewModel.multiplayerRole.collectAsStateWithLifecycle()
-                val areAllPlayersPresent by mainViewModel.areAllPlayersPresent.collectAsStateWithLifecycle()
-                val presentPlayerIds by mainViewModel.presentTabletopPlayerIds.collectAsStateWithLifecycle()
-                val canUndo by mainViewModel.canUndo.collectAsStateWithLifecycle()
-                val savedFriends by mainViewModel.savedFriends.collectAsStateWithLifecycle()
-                val onlineFriends by mainViewModel.onlineFriends.collectAsStateWithLifecycle()
-                val incomingInvite by mainViewModel.incomingInvite.collectAsStateWithLifecycle()
-                val incomingRoomMessagePopup by mainViewModel.incomingRoomMessagePopup.collectAsStateWithLifecycle()
-                val matchChatMessages by mainViewModel.matchChatMessages.collectAsStateWithLifecycle()
-                val matchElapsedSeconds by mainViewModel.matchElapsedSeconds.collectAsStateWithLifecycle()
-                val activeLoadingState by mainViewModel.activeLoadingState.collectAsStateWithLifecycle()
+                val destination by session.currentDestination.collectAsStateWithLifecycle()
+                val activeMatch by board.activeMatchState.collectAsStateWithLifecycle()
+                val localSeatPlayerId by session.localSeatPlayerId.collectAsStateWithLifecycle()
+                val multiplayerRole by session.multiplayerRole.collectAsStateWithLifecycle()
+                val areAllPlayersPresent by board.areAllPlayersPresent.collectAsStateWithLifecycle()
+                val presentPlayerIds by session.presentTabletopPlayerIds.collectAsStateWithLifecycle()
+                val inFlightActionId by board.inFlightActionId.collectAsStateWithLifecycle()
+                val guestQueueFull by board.guestQueueFull.collectAsStateWithLifecycle()
+                val canUndo by board.canUndo.collectAsStateWithLifecycle()
+                val savedFriends by session.friends.savedFriends.collectAsStateWithLifecycle()
+                val onlineFriends by session.onlineFriends.collectAsStateWithLifecycle()
+                val incomingInvite by session.incomingInvite.collectAsStateWithLifecycle()
+                val incomingRoomMessagePopup by lobby.incomingRoomMessagePopup.collectAsStateWithLifecycle()
+                val matchChatMessages by lobby.matchChatMessages.collectAsStateWithLifecycle()
+                val activeLoadingState by mainViewModel.loading.activeLoadingState.collectAsStateWithLifecycle()
 
                 val onlineFriendCount = remember(savedFriends, onlineFriends) {
                     savedFriends.count { onlineFriends[it.friendCode.uppercase()]?.isOnline == true }
                 }
 
                 val isInMatch = destination == AppDestination.TABLETOP && activeMatch != null
-                LaunchedEffect(isInMatch) {
-                    val targetOrientation = if (isInMatch) {
+                // Keep practice local to Home so a real match or room always takes precedence.
+                var practiceRequested by rememberSaveable { mutableStateOf(false) }
+                val wantsPractice = practiceRequested && destination == AppDestination.HOME
+                val cards by mainViewModel.catalog.practiceCards.collectAsStateWithLifecycle()
+                val practicing = wantsPractice && cards?.ready == true
+                LaunchedEffect(destination) {
+                    if (destination != AppDestination.HOME) practiceRequested = false
+                }
+                LaunchedEffect(isInMatch, practicing) {
+                    val targetOrientation = if (isInMatch || practicing) {
                         ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
                     } else {
                         ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
@@ -137,17 +156,33 @@ class MainActivity : ComponentActivity() {
                     tapRippleIntensity = appSettings.tapRippleIntensity,
                     tapRippleStyle = TapRippleStyle.fromStoredName(appSettings.tapRippleStyle)
                 ) {
-                    if (isInMatch) {
+                    if (practicing) {
+                        GuidedPracticeScreen(
+                            cards = requireNotNull(cards),
+                            tabletopThemeId = activeTabletopTheme,
+                            keepScreenOn = appSettings.keepScreenOnTabletop,
+                            onCompleted = {
+                                if (!appSettings.hasCompletedPractice) {
+                                    settings.updateAppSettings { it.copy(hasCompletedPractice = true) }
+                                }
+                            },
+                            onExit = { practiceRequested = false }
+                        )
+                    } else if (isInMatch) {
                         val matchState = activeMatch!!
+                        // Defer reads to the timer labels. A tick must not invalidate this whole screen.
+                        val clock = board.matchElapsedSeconds.collectAsStateWithLifecycle()
                         TabletopScreen(
                             matchState = matchState,
                             localPlayerId = localSeatPlayerId,
-                            canUndo = canUndo,
+                            canUndo = canUndo && inFlightActionId == null,
+                            inFlightActionId = inFlightActionId,
+                            guestQueueFull = guestQueueFull,
                             isMultiplayer = multiplayerRole != MultiplayerRole.SOLO || matchState.isMultiplayerMatch,
                             areAllPlayersPresent = areAllPlayersPresent,
                             presentPlayerIds = presentPlayerIds,
                             isGuestPeer = multiplayerRole == MultiplayerRole.GUEST,
-                            matchElapsedSeconds = matchElapsedSeconds,
+                            readElapsedSeconds = { clock.value },
                             keepScreenOn = appSettings.keepScreenOnTabletop,
                             showActionTicker = appSettings.showActionTickerOnTabletop,
                             appThemeId = activeMenuTheme,
@@ -162,43 +197,43 @@ class MainActivity : ComponentActivity() {
                             customPlaymatPath = appSettings.customPlaymatPath,
                             playmatDimAlpha = appSettings.playmatDimAlpha,
                             onSelectMenuTheme = { theme ->
-                                mainViewModel.updateAppSettings { it.copy(appThemeId = theme.name) }
+                                settings.updateAppSettings { it.copy(appThemeId = theme.name) }
                             },
                             onSelectTabletopTheme = mainViewModel::selectTabletopThemeFromMatch,
                             onSelectPlaymatPattern = mainViewModel::selectPlaymatPatternFromMatch,
                             onPlaymatPatternIntensityChange = { intensity ->
-                                mainViewModel.updateAppSettings {
+                                settings.updateAppSettings {
                                     it.copy(playmatPatternIntensity = intensity.coerceIn(0.25f, 2.0f))
                                 }
                             },
                             onSelectCardSleeve = mainViewModel::selectCardSleeveFromMatch,
                             onUpdateCustomThemeColors = mainViewModel::applyCustomThemeColorsFromMatch,
-                            onSaveCustomThemeSlot = mainViewModel::saveCustomThemeSlot,
-                            onDeleteCustomThemeSlot = mainViewModel::deleteCustomThemeSlot,
-                            onImportCustomPlaymatUri = mainViewModel::importCustomPlaymatFromUri,
-                            onClearCustomPlaymat = mainViewModel::clearCustomPlaymat,
+                            onSaveCustomThemeSlot = settings::saveCustomThemeSlot,
+                            onDeleteCustomThemeSlot = settings::deleteCustomThemeSlot,
+                            onImportCustomPlaymatUri = settings::importCustomPlaymatFromUri,
+                            onClearCustomPlaymat = settings::clearCustomPlaymat,
                             onPlaymatDimAlphaChange = { alpha ->
-                                mainViewModel.updateAppSettings { it.copy(playmatDimAlpha = alpha) }
+                                settings.updateAppSettings { it.copy(playmatDimAlpha = alpha) }
                             },
                             showFirstMatchQuickTip = !appSettings.hasDismissedTabletopTip,
                             onDismissFirstMatchQuickTip = {
-                                mainViewModel.updateAppSettings { it.copy(hasDismissedTabletopTip = true) }
+                                settings.updateAppSettings { it.copy(hasDismissedTabletopTip = true) }
                             },
-                            onDispatchAction = mainViewModel::dispatchAction,
-                            onSpawnLinkedToken = mainViewModel::spawnLinkedTokenForCard,
-                            onSpawnCustomTokens = mainViewModel::spawnCustomTokens,
-                            onSearchTokens = mainViewModel::searchTokens,
-                            onSpawnOracleToken = mainViewModel::spawnOracleToken,
-                            onUndo = mainViewModel::undoLastAction,
+                            onDispatchAction = board::dispatchAction,
+                            onSpawnLinkedToken = mainViewModel.tokens::spawnLinkedTokenForCard,
+                            onSpawnCustomTokens = mainViewModel.tokens::spawnCustomTokens,
+                            onSearchTokens = mainViewModel.tokens::searchTokens,
+                            onSpawnOracleToken = mainViewModel.tokens::spawnOracleToken,
+                            onUndo = board::undoLastAction,
                             chatMessages = matchChatMessages,
-                            onSendChatMessage = mainViewModel::sendRoomChatMessage,
-                            onRestartMatch = { mainViewModel.restartCurrentMatch() },
-                            onReturnToRoom = mainViewModel::returnAllPlayersToPostMatchRoom,
-                            onRequestSync = mainViewModel::requestBoardSyncFromHost,
-                            onTabletopPresenceChanged = mainViewModel::updateLocalTabletopPresence,
-                            onToggleAbsentPlayerExemption = mainViewModel::toggleAbsentPlayerExemption,
-                            onOpenMultiplayerLobby = { mainViewModel.enterGameRoom() },
-                            onExitToHome = { mainViewModel.navigateTo(AppDestination.HOME) }
+                            onSendChatMessage = lobby::sendRoomChatMessage,
+                            onRestartMatch = { session.restartCurrentMatch() },
+                            onReturnToRoom = lobby::returnAllPlayersToPostMatchRoom,
+                            onRequestSync = board::requestBoardSyncFromHost,
+                            onTabletopPresenceChanged = session::updateLocalTabletopPresence,
+                            onToggleAbsentPlayerExemption = board::toggleAbsentPlayerExemption,
+                            onOpenMultiplayerLobby = { session.enterGameRoom() },
+                            onExitToHome = { session.navigateTo(AppDestination.HOME) }
                         )
                     } else if (destination == AppDestination.GAME_ROOM) {
                         GameRoomScreen(viewModel = mainViewModel)
@@ -216,9 +251,9 @@ class MainActivity : ComponentActivity() {
                                     currentDestination = effectiveTab,
                                     onlineFriendCount = onlineFriendCount,
                                     hasPendingInvite = incomingInvite != null,
-                                    onSelectHome = { mainViewModel.selectTabDestination(AppDestination.HOME) },
-                                    onSelectMultiplayer = { mainViewModel.selectTabDestination(AppDestination.MULTIPLAYER_LOBBY) },
-                                    onSelectOracle = { mainViewModel.selectTabDestination(AppDestination.ORACLE_TOOLS) }
+                                    onSelectHome = { session.selectTabDestination(AppDestination.HOME) },
+                                    onSelectMultiplayer = { session.selectTabDestination(AppDestination.MULTIPLAYER_LOBBY) },
+                                    onSelectOracle = { session.selectTabDestination(AppDestination.ORACLE_TOOLS) }
                                 )
                             }
                         }
@@ -232,6 +267,7 @@ class MainActivity : ComponentActivity() {
                                 AppDestination.HOME, AppDestination.TABLETOP, AppDestination.GAME_ROOM -> {
                                     HomeScreen(
                                         viewModel = mainViewModel,
+                                        onStartPractice = { practiceRequested = true },
                                         bottomBar = navBar
                                     )
                                 }
@@ -242,9 +278,9 @@ class MainActivity : ComponentActivity() {
                                     )
                                 }
                                 AppDestination.ORACLE_TOOLS -> {
-                                    Slice1Screen(
+                                    DeckBuilderScreen(
                                         viewModel = mainViewModel,
-                                        onBackToHome = mainViewModel::navigateBackFromOracleTools,
+                                        onBackToHome = session::navigateBackFromOracleTools,
                                         bottomBar = navBar
                                     )
                                 }
@@ -252,9 +288,18 @@ class MainActivity : ComponentActivity() {
                         }
                     }
 
+                    if (wantsPractice && !practicing) {
+                        PracticeSyncDialog(
+                            checking = cards == null,
+                            progress = mainViewModel.catalog.syncProgress.collectAsStateWithLifecycle().value,
+                            onSync = mainViewModel.catalog::startOracleSync,
+                            onDismiss = { practiceRequested = false }
+                        )
+                    }
+
                     RoomMessageTopPopupBanner(
                         message = incomingRoomMessagePopup,
-                        onDismiss = mainViewModel::dismissIncomingRoomMessagePopup,
+                        onDismiss = lobby::dismissIncomingRoomMessagePopup,
                         modifier = Modifier
                             .align(Alignment.TopCenter)
                             .zIndex(50f)

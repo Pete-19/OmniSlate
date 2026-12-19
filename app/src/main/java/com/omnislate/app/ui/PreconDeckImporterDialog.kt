@@ -81,10 +81,10 @@ import com.omnislate.app.data.remote.LoadedPreconDeck
 import com.omnislate.app.data.remote.MtgjsonPreconRepository
 import com.omnislate.app.data.remote.PreconCategory
 import com.omnislate.app.data.remote.PreconDeckSummary
-import com.omnislate.app.data.remote.SyncProgress
-import kotlinx.coroutines.delay
+import com.omnislate.app.ui.home.ArenaDeckBoxCard
 import java.util.Locale
 import kotlin.math.abs
+import kotlinx.coroutines.delay
 
 private enum class PreconSortMode(val label: String) {
     NEWEST("Newest"),
@@ -253,20 +253,20 @@ fun PreconImporterModalHost(
     onDismiss: () -> Unit,
     onImported: ((String) -> Unit)? = null
 ) {
-    val catalog by viewModel.preconCatalog.collectAsStateWithLifecycle()
-    val catalogDate by viewModel.preconCatalogDate.collectAsStateWithLifecycle()
-    val isLoadingCatalog by viewModel.isLoadingPreconCatalog.collectAsStateWithLifecycle()
-    val catalogError by viewModel.preconCatalogError.collectAsStateWithLifecycle()
-    val setNames by viewModel.preconSetNames.collectAsStateWithLifecycle()
-    val cachedDecks by viewModel.cachedPreconDecks.collectAsStateWithLifecycle()
-    val isImportingDeck by viewModel.isImportingDeck.collectAsStateWithLifecycle()
-    val savedDecks by viewModel.savedDecks.collectAsStateWithLifecycle()
-    val cardCount by viewModel.cardCount.collectAsStateWithLifecycle()
-    val syncProgress by viewModel.syncProgress.collectAsStateWithLifecycle()
+    val precons = viewModel.precons
 
-    val isSyncingOracle = syncProgress is SyncProgress.FetchingMetadata ||
-        syncProgress is SyncProgress.Streaming ||
-        syncProgress is SyncProgress.RebuildingSearchIndex
+    val catalog by precons.preconCatalog.collectAsStateWithLifecycle()
+    val catalogDate by precons.preconCatalogDate.collectAsStateWithLifecycle()
+    val isLoadingCatalog by precons.isLoadingPreconCatalog.collectAsStateWithLifecycle()
+    val catalogError by precons.preconCatalogError.collectAsStateWithLifecycle()
+    val setNames by precons.preconSetNames.collectAsStateWithLifecycle()
+    val cachedDecks by precons.cachedPreconDecks.collectAsStateWithLifecycle()
+    val isImportingDeck by viewModel.imports.isImportingDeck.collectAsStateWithLifecycle()
+    val savedDecks by viewModel.decks.savedDecks.collectAsStateWithLifecycle()
+    val cardCount by viewModel.catalog.cardCount.collectAsStateWithLifecycle()
+    val syncProgress by viewModel.catalog.syncProgress.collectAsStateWithLifecycle()
+
+    val isSyncingOracle = syncProgress.isSyncing
     val savedDecksByNameLower = remember(savedDecks) {
         savedDecks.associateBy { it.name.trim().lowercase(Locale.US) }
     }
@@ -283,11 +283,11 @@ fun PreconImporterModalHost(
         oracleCardCount = cardCount,
         isSyncingOracle = isSyncingOracle,
         initialCategory = initialCategory,
-        onLoadCatalog = viewModel::loadPreconCatalog,
-        onPrefetchDeck = viewModel::prefetchPreconDeckMetadata,
-        onPreviewDeck = viewModel::previewPreconDeck,
+        onLoadCatalog = precons::loadPreconCatalog,
+        onPrefetchDeck = precons::prefetchPreconDeckMetadata,
+        onPreviewDeck = precons::previewPreconDeck,
         onImportDeck = { summary, preloaded, onResult ->
-            viewModel.importPreconDeck(
+            viewModel.imports.importPreconDeck(
                 summary = summary,
                 preloaded = preloaded
             ) { success, message ->
@@ -298,7 +298,7 @@ fun PreconImporterModalHost(
                 }
             }
         },
-        onStartOracleSync = viewModel::startOracleSync,
+        onStartOracleSync = viewModel.catalog::startOracleSync,
         onDismiss = onDismiss
     )
 }

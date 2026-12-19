@@ -2,7 +2,6 @@ package com.omnislate.app.data.local
 
 import androidx.room.Dao
 import androidx.room.Query
-import androidx.room.Transaction
 import androidx.room.Upsert
 import kotlinx.coroutines.flow.Flow
 
@@ -12,16 +11,12 @@ interface CardDao {
     @Upsert
     suspend fun upsertCards(cards: List<OracleCard>)
 
-    @Query("INSERT INTO oracle_cards_fts(oracle_cards_fts) VALUES('rebuild')")
-    suspend fun rebuildFts()
+    @Query("SELECT * FROM oracle_cards WHERE oracleId IN (:ids)")
+    suspend fun cardsByIds(ids: List<String>): List<OracleCard>
 
-    @Transaction
-    suspend fun upsertBatch(cards: List<OracleCard>) {
-        upsertCards(cards)
-    }
-
-    @Query("SELECT COUNT(*) FROM oracle_cards")
-    fun observeCardCount(): Flow<Int>
+    // Exact names use the name index. Room emits only committed changes to the catalog.
+    @Query("SELECT * FROM oracle_cards WHERE name IN (:names) ORDER BY oracleId")
+    fun observeCardsByName(names: List<String>): Flow<List<OracleCard>>
 
     @Query("SELECT COUNT(*) FROM oracle_cards")
     suspend fun getCardCount(): Int
@@ -84,6 +79,20 @@ interface CardDao {
         """
     )
     suspend fun findCardByName(name: String): OracleCard?
+
+    // Scan the narrow name index once per deck, then load the full rows for matching names.
+    @Query(
+        """
+        SELECT * FROM oracle_cards WHERE name IN (
+            SELECT name FROM oracle_cards
+            WHERE name COLLATE NOCASE IN (:names)
+               OR (instr(name, ' // ') > 0 AND
+                   substr(name, 1, instr(name, ' // ') - 1) COLLATE NOCASE IN (:names))
+        )
+        ORDER BY rowid
+        """
+    )
+    suspend fun findCardsByNames(names: List<String>): List<OracleCard>
 
     @Query(
         """

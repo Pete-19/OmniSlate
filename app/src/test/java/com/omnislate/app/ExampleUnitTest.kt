@@ -1,6 +1,5 @@
 package com.omnislate.app
 
-import com.omnislate.app.data.local.CardDao
 import com.omnislate.app.data.local.OracleCard
 import com.omnislate.app.data.persistence.MatchPersistenceRepository
 import com.omnislate.app.data.remote.ScryfallBulkDataDto
@@ -16,8 +15,6 @@ import com.omnislate.app.game.model.GameZone
 import com.omnislate.app.game.model.MatchState
 import com.omnislate.app.game.model.PlayerState
 import com.omnislate.app.game.model.TurnPhase
-import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -1869,65 +1866,5 @@ class ExampleUnitTest {
             com.omnislate.app.ui.theme.PlaymatPattern.NYX_STARS.name,
             deckEffective.customColors.playmatPatternOverride
         )
-    }
-
-    private class FakeCardDao(initialCards: List<OracleCard>) : CardDao {
-        private val cards = initialCards.toMutableList()
-        private val countFlow = MutableStateFlow(cards.size)
-
-        override suspend fun upsertCards(cards: List<OracleCard>) {
-            this.cards.addAll(cards)
-            countFlow.value = this.cards.size
-        }
-
-        override suspend fun rebuildFts() = Unit
-
-        override fun observeCardCount(): Flow<Int> = countFlow
-
-        override suspend fun getCardCount(): Int = cards.size
-
-        override suspend fun searchCardsFts(
-            ftsQuery: String,
-            rawQuery: String,
-            limit: Int
-        ): List<OracleCard> = searchCardsByNameOrType(rawQuery, limit)
-
-        override suspend fun searchCardsByNameOrType(query: String, limit: Int): List<OracleCard> {
-            return cards.filter {
-                it.name.contains(query, ignoreCase = true) ||
-                    it.typeLine.contains(query, ignoreCase = true)
-            }.take(limit)
-        }
-
-        override suspend fun findCardByName(name: String): OracleCard? {
-            return cards.firstOrNull {
-                it.name.equals(name, ignoreCase = true) ||
-                    it.name.startsWith("$name // ", ignoreCase = true)
-            }
-        }
-
-        override suspend fun searchTokens(query: String, limit: Int): List<OracleCard> {
-            return cards.filter { card ->
-                val isToken = card.typeLine.contains("Token", ignoreCase = true) ||
-                    card.typeLine.contains("Emblem", ignoreCase = true)
-                val matches = query.isBlank() ||
-                    card.name.contains(query, ignoreCase = true) ||
-                    card.typeLine.contains(query, ignoreCase = true) ||
-                    (card.oracleText?.contains(query, ignoreCase = true) == true)
-                isToken && matches
-            }.take(limit)
-        }
-
-        override suspend fun getCardByOracleId(oracleId: String): OracleCard? {
-            return cards.firstOrNull { it.oracleId == oracleId }
-        }
-
-        override suspend fun searchCardsFiltered(
-            query: androidx.sqlite.db.SupportSQLiteQuery
-        ): List<OracleCard> = cards
-
-        override suspend fun countCardsFiltered(
-            query: androidx.sqlite.db.SupportSQLiteQuery
-        ): Int = cards.size
     }
 }

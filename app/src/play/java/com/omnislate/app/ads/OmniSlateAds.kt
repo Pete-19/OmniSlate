@@ -31,8 +31,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -197,10 +198,12 @@ fun OmniSlateBannerAdSlot(modifier: Modifier = Modifier) {
 
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
-    val screenWidthDp = LocalConfiguration.current.screenWidthDp
+    val density = LocalDensity.current
+    val containerWidthPx = LocalWindowInfo.current.containerSize.width
+    val isTabletWidth = with(density) { containerWidthPx.toDp() >= 728.dp }
     // Use slim fixed banner (320×50 dp) on phones and standard leaderboard (728×90 dp) on tablets.
-    val adSize = remember(screenWidthDp) {
-        if (screenWidthDp >= 728) AdSize.LEADERBOARD else AdSize.BANNER
+    val adSize = remember(isTabletWidth) {
+        if (isTabletWidth) AdSize.LEADERBOARD else AdSize.BANNER
     }
     val adUnitId = remember {
         if (BuildConfig.DEBUG) {

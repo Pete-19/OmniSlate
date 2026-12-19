@@ -56,6 +56,11 @@ import com.omnislate.app.data.network.RoomSeatInfo
 import com.omnislate.app.data.network.StartingPlayerRule
 import com.omnislate.app.data.persistence.SavedDeck
 import com.omnislate.app.domain.deck.DeckZone
+import com.omnislate.app.ui.home.ChangeDeckCoverCardDialog
+import com.omnislate.app.ui.home.CommanderPickerDialog
+import com.omnislate.app.ui.home.RenameSavedDeckDialog
+import com.omnislate.app.ui.home.SavedDeckRow
+import com.omnislate.app.ui.home.SavedDecksPopupModal
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -63,30 +68,34 @@ fun GameRoomScreen(
     viewModel: MainViewModel,
     modifier: Modifier = Modifier
 ) {
+    val session = viewModel.session
+    val lobby = session.lobby
+    val decks = viewModel.decks
+
     val context = LocalContext.current
     val clipboardManager = LocalClipboardManager.current
 
-    val role by viewModel.multiplayerRole.collectAsStateWithLifecycle()
-    val localSeatPlayerId by viewModel.localSeatPlayerId.collectAsStateWithLifecycle()
-    val localFriendCode by viewModel.localFriendCode.collectAsStateWithLifecycle()
-    val savedFriends by viewModel.savedFriends.collectAsStateWithLifecycle()
-    val onlineFriends by viewModel.onlineFriends.collectAsStateWithLifecycle()
-    val hostSeats by viewModel.hostSeats.collectAsStateWithLifecycle()
-    val guestStatus by viewModel.guestStatus.collectAsStateWithLifecycle()
-    val transportLabel by viewModel.multiplayerTransportLabel.collectAsStateWithLifecycle()
-    val incomingInvite by viewModel.incomingInvite.collectAsStateWithLifecycle()
+    val role by session.multiplayerRole.collectAsStateWithLifecycle()
+    val localSeatPlayerId by session.localSeatPlayerId.collectAsStateWithLifecycle()
+    val localFriendCode by session.localFriendCode.collectAsStateWithLifecycle()
+    val savedFriends by session.friends.savedFriends.collectAsStateWithLifecycle()
+    val onlineFriends by session.onlineFriends.collectAsStateWithLifecycle()
+    val hostSeats by session.hostSeats.collectAsStateWithLifecycle()
+    val guestStatus by session.guestStatus.collectAsStateWithLifecycle()
+    val transportLabel by session.multiplayerTransportLabel.collectAsStateWithLifecycle()
+    val incomingInvite by session.incomingInvite.collectAsStateWithLifecycle()
 
-    val isResumingMatch by viewModel.isResumingMultiplayerMatch.collectAsStateWithLifecycle()
-    val activeMatchState by viewModel.activeMatchState.collectAsStateWithLifecycle()
-    val roomState by viewModel.lobbyRoomState.collectAsStateWithLifecycle()
-    val isLocalGuestReady by viewModel.isLocalGuestReady.collectAsStateWithLifecycle()
-    val sessionSideboardEntries by viewModel.sessionSideboardEntries.collectAsStateWithLifecycle()
-    val hasSessionSideboardSwaps by viewModel.hasSessionSideboardSwaps.collectAsStateWithLifecycle()
+    val isResumingMatch by lobby.isResumingMultiplayerMatch.collectAsStateWithLifecycle()
+    val activeMatchState by session.board.activeMatchState.collectAsStateWithLifecycle()
+    val roomState by lobby.lobbyRoomState.collectAsStateWithLifecycle()
+    val isLocalGuestReady by lobby.isLocalGuestReady.collectAsStateWithLifecycle()
+    val sessionSideboardEntries by decks.sessionSideboardEntries.collectAsStateWithLifecycle()
+    val hasSessionSideboardSwaps by decks.hasSessionSideboardSwaps.collectAsStateWithLifecycle()
 
-    val deckNameInput by viewModel.deckNameInput.collectAsStateWithLifecycle()
-    val deckParseResult by viewModel.deckParseResult.collectAsStateWithLifecycle()
-    val selectedCommanderName by viewModel.selectedCommanderName.collectAsStateWithLifecycle()
-    val savedDecks by viewModel.savedDecks.collectAsStateWithLifecycle()
+    val deckNameInput by decks.deckNameInput.collectAsStateWithLifecycle()
+    val deckParseResult by decks.deckParseResult.collectAsStateWithLifecycle()
+    val selectedCommanderName by decks.selectedCommanderName.collectAsStateWithLifecycle()
+    val savedDecks by decks.savedDecks.collectAsStateWithLifecycle()
 
     var showSavedDecksPopup by remember { mutableStateOf(false) }
     var showCommanderPickerDialog by remember { mutableStateOf(false) }
@@ -117,7 +126,7 @@ fun GameRoomScreen(
                     if (nameIdx >= 0 && cursor.moveToFirst()) cursor.getString(nameIdx) else null
                 }
             }.getOrNull()
-            viewModel.importDeckFromUri(uri, fallbackFileName = fileName)
+            viewModel.imports.importDeckFromUri(uri, fallbackFileName = fileName)
         }
     }
 
@@ -195,7 +204,7 @@ fun GameRoomScreen(
                         if (role != MultiplayerRole.GUEST) {
                             FilledTonalButton(
                                 onClick = {
-                                    viewModel.refreshFriendsOnlineStatus()
+                                    session.friends.refreshFriendsOnlineStatus()
                                     showInviteFriendsDialog = true
                                 },
                                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
@@ -245,8 +254,8 @@ fun GameRoomScreen(
             if (currentInvite != null) {
                 IncomingInviteBanner(
                     invite = currentInvite,
-                    onAccept = { viewModel.acceptIncomingInvite(currentInvite) },
-                    onDismiss = viewModel::dismissIncomingInvite
+                    onAccept = { session.acceptIncomingInvite(currentInvite) },
+                    onDismiss = session::dismissIncomingInvite
                 )
             }
 
@@ -310,13 +319,13 @@ fun GameRoomScreen(
                 RoomRulesConfigCard(
                     roomState = activeRoom,
                     isHost = role != MultiplayerRole.GUEST,
-                    onSelectStartingLife = viewModel::updateRoomStartingLife,
-                    onSelectStartingHandSize = viewModel::updateRoomStartingHandSize,
-                    onSelectStartingPlayer = viewModel::updateRoomStartingPlayer,
-                    onToggleOpenDecklists = viewModel::toggleRoomOpenDecklists,
-                    onToggleAllowUndo = viewModel::toggleRoomAllowUndo,
-                    onToggleAllowUndoDuringOtherTurns = viewModel::toggleRoomAllowUndoDuringOtherTurns,
-                    onRollHighDie = viewModel::rollHighDieInRoom
+                    onSelectStartingLife = lobby::updateRoomStartingLife,
+                    onSelectStartingHandSize = lobby::updateRoomStartingHandSize,
+                    onSelectStartingPlayer = lobby::updateRoomStartingPlayer,
+                    onToggleOpenDecklists = lobby::toggleRoomOpenDecklists,
+                    onToggleAllowUndo = lobby::toggleRoomAllowUndo,
+                    onToggleAllowUndoDuringOtherTurns = lobby::toggleRoomAllowUndoDuringOtherTurns,
+                    onRollHighDie = lobby::rollHighDieInRoom
                 )
             }
 
@@ -363,7 +372,7 @@ fun GameRoomScreen(
                         {
                             FilledTonalButton(
                                 onClick = {
-                                    viewModel.refreshFriendsOnlineStatus()
+                                    session.friends.refreshFriendsOnlineStatus()
                                     showInviteFriendsDialog = true
                                 },
                                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
@@ -391,7 +400,7 @@ fun GameRoomScreen(
                     ) {
                         if (hostSeats.size < 3) {
                             OutlinedButton(
-                                onClick = viewModel::addRoomGuestSeat,
+                                onClick = lobby::addRoomGuestSeat,
                                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
                                 modifier = Modifier.height(30.dp)
                             ) {
@@ -400,7 +409,7 @@ fun GameRoomScreen(
                         }
                         if (hostSeats.size >= 2) {
                             OutlinedButton(
-                                onClick = viewModel::shuffleRoomSeatOrder,
+                                onClick = lobby::shuffleRoomSeatOrder,
                                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
                                 modifier = Modifier.height(30.dp)
                             ) {
@@ -439,10 +448,10 @@ fun GameRoomScreen(
                                 canReinviteSeat = role != MultiplayerRole.GUEST && isLockedMatchSeats,
                                 canMoveUp = guestIdx > 0,
                                 canMoveDown = guestIdx >= 0 && guestIdx < guestSeatsOnly.lastIndex,
-                                onMoveUp = { viewModel.moveRoomSeatOrder(seat.seatPlayerId, -1) },
-                                onMoveDown = { viewModel.moveRoomSeatOrder(seat.seatPlayerId, 1) },
+                                onMoveUp = { lobby.moveRoomSeatOrder(seat.seatPlayerId, -1) },
+                                onMoveDown = { lobby.moveRoomSeatOrder(seat.seatPlayerId, 1) },
                                 onRemoveOrKick = { seatPendingKick = seat },
-                                onReinviteSeat = { viewModel.reinviteResumedMatchSeat(seat.seatPlayerId) },
+                                onReinviteSeat = { session.reinviteResumedMatchSeat(seat.seatPlayerId) },
                                 onInspectDeck = { inspectedRoomSeat = it }
                             )
                         }
@@ -451,7 +460,7 @@ fun GameRoomScreen(
 
                 if (isLiveMatchInRoom) {
                     Button(
-                        onClick = viewModel::returnToActiveMultiplayerMatch,
+                        onClick = session::returnToActiveMultiplayerMatch,
                         shape = RoundedCornerShape(14.dp),
                         modifier = Modifier
                             .fillMaxWidth()
@@ -504,7 +513,7 @@ fun GameRoomScreen(
                                 }
                                 if (activeMatchState != null && activeRoom?.phase == RoomPhase.IN_MATCH) {
                                     FilledTonalButton(
-                                        onClick = { viewModel.navigateTo(AppDestination.TABLETOP) },
+                                        onClick = { session.navigateTo(AppDestination.TABLETOP) },
                                         shape = RoundedCornerShape(12.dp)
                                     ) {
                                         Text("Board", fontWeight = FontWeight.Bold)
@@ -523,7 +532,7 @@ fun GameRoomScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Button(
-                                onClick = viewModel::toggleLocalGuestReady,
+                                onClick = lobby::toggleLocalGuestReady,
                                 enabled = hasLocalDeck && guestStatus == PeerSeatStatus.CONNECTED,
                                 colors = ButtonDefaults.buttonColors(
                                     containerColor = if (isLocalGuestReady) {
@@ -552,7 +561,7 @@ fun GameRoomScreen(
 
                             if (activeMatchState != null && activeRoom?.phase == RoomPhase.IN_MATCH) {
                                 FilledTonalButton(
-                                    onClick = { viewModel.navigateTo(AppDestination.TABLETOP) },
+                                    onClick = { session.navigateTo(AppDestination.TABLETOP) },
                                     modifier = Modifier.height(48.dp),
                                     shape = RoundedCornerShape(14.dp)
                                 ) {
@@ -583,7 +592,7 @@ fun GameRoomScreen(
                             } else if (!effectiveIsResuming && !allConnectedGuestsReady && connectedGuestSeats.isNotEmpty()) {
                                 showForceLaunchConfirm = true
                             } else {
-                                viewModel.launchHostMultiplayerMatch()
+                                session.launchHostMultiplayerMatch()
                             }
                         },
                         enabled = canLaunch,
@@ -616,7 +625,7 @@ fun GameRoomScreen(
                     if (!canLaunch) {
                         OutlinedButton(
                             onClick = {
-                                viewModel.refreshFriendsOnlineStatus()
+                                session.friends.refreshFriendsOnlineStatus()
                                 showInviteFriendsDialog = true
                             },
                             modifier = Modifier.fillMaxWidth()
@@ -824,7 +833,7 @@ fun GameRoomScreen(
                             onClick = {
                                 val clip = clipboardManager.getText()?.text
                                 if (!clip.isNullOrBlank()) {
-                                    viewModel.importDeckFromClipboardText(clip)
+                                    viewModel.imports.importDeckFromClipboardText(clip)
                                 }
                             },
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
@@ -846,8 +855,8 @@ fun GameRoomScreen(
             if (activeRoom != null) {
                 RoomRollAndChatCard(
                     chatLog = activeRoom.chatLog,
-                    onSendChat = viewModel::sendRoomChatMessage,
-                    onRollHighDie = viewModel::rollHighDieInRoom
+                    onSendChat = lobby::sendRoomChatMessage,
+                    onRollHighDie = lobby::rollHighDieInRoom
                 )
             }
 
@@ -861,7 +870,7 @@ fun GameRoomScreen(
             activeDeckName = deckNameInput,
             showOpponentControls = false,
             onLoadForPlayer = { saved ->
-                viewModel.loadSavedDeck(saved)
+                decks.loadSavedDeck(saved)
                 showSavedDecksPopup = false
             },
             onEditDeck = { saved ->
@@ -909,9 +918,9 @@ fun GameRoomScreen(
                         deckPendingEditInBuilder = null
                         showSavedDecksPopup = false
                         if (deckToEdit != null) {
-                            viewModel.openDeckBuilderWithSavedDeck(deckToEdit)
+                            session.openDeckBuilderWithSavedDeck(deckToEdit)
                         } else {
-                            viewModel.openDeckBuilderWithActiveDeck()
+                            session.openDeckBuilderWithActiveDeck()
                         }
                     },
                     colors = ButtonDefaults.buttonColors(
@@ -941,7 +950,7 @@ fun GameRoomScreen(
             parseResult = currentParsedForCmd,
             selectedCommanderName = selectedCommanderName,
             onSelectCommander = { chosen ->
-                viewModel.selectCommanderName(chosen)
+                decks.selectCommanderName(chosen)
                 showCommanderPickerDialog = false
             },
             onDismiss = { showCommanderPickerDialog = false }
@@ -953,8 +962,8 @@ fun GameRoomScreen(
             deckName = deckNameInput.ifBlank { "Loaded Deck" },
             entries = sessionSideboardEntries,
             hasSwaps = hasSessionSideboardSwaps,
-            onSwapCard = viewModel::swapSessionSideboardCard,
-            onResetSwaps = viewModel::resetSessionSideboardSwaps,
+            onSwapCard = decks::swapSessionSideboardCard,
+            onResetSwaps = decks::resetSessionSideboardSwaps,
             onDismiss = { showSideboardModal = false }
         )
     }
@@ -965,14 +974,14 @@ fun GameRoomScreen(
             savedFriends = savedFriends,
             onlineFriends = onlineFriends,
             hostSeats = hostSeats,
-            onScanFriends = viewModel::refreshFriendsOnlineStatus,
-            onAddFriendByCode = viewModel::addFriendByCode,
-            onConfirmFriendRequest = viewModel::confirmFriendRequest,
-            onDenyOrCancelFriendRequest = viewModel::denyOrCancelFriendRequest,
+            onScanFriends = session.friends::refreshFriendsOnlineStatus,
+            onAddFriendByCode = session.friends::addFriendByCode,
+            onConfirmFriendRequest = session.friends::confirmFriendRequest,
+            onDenyOrCancelFriendRequest = session.friends::denyOrCancelFriendRequest,
             onInviteAndConnectFriend = { friend ->
-                viewModel.inviteAndConnectFriend(friend)
+                session.inviteAndConnectFriend(friend)
             },
-            onRemoveFriend = viewModel::removeSavedFriend,
+            onRemoveFriend = session.friends::removeSavedFriend,
             onCopyCode = { code -> clipboardManager.setText(AnnotatedString(code)) },
             onDismiss = { showInviteFriendsDialog = false }
         )
@@ -1009,7 +1018,7 @@ fun GameRoomScreen(
             confirmButton = {
                 Button(
                     onClick = {
-                        viewModel.removeOrKickRoomGuestSeat(pendingKickSeat.seatPlayerId)
+                        lobby.removeOrKickRoomGuestSeat(pendingKickSeat.seatPlayerId)
                         seatPendingKick = null
                     },
                     colors = ButtonDefaults.buttonColors(
@@ -1039,7 +1048,7 @@ fun GameRoomScreen(
                 Button(
                     onClick = {
                         showForceLaunchConfirm = false
-                        viewModel.launchHostMultiplayerMatch()
+                        session.launchHostMultiplayerMatch()
                     }
                 ) {
                     Text("Launch Anyway", fontWeight = FontWeight.Bold)
@@ -1067,7 +1076,7 @@ fun GameRoomScreen(
                 Button(
                     onClick = {
                         showResumeWarningConfirm = false
-                        viewModel.launchHostMultiplayerMatch()
+                        session.launchHostMultiplayerMatch()
                     }
                 ) {
                     Text("Resume With Host's Save", fontWeight = FontWeight.Bold)
@@ -1106,7 +1115,7 @@ fun GameRoomScreen(
                 Button(
                     onClick = {
                         showLeaveRoomConfirm = false
-                        viewModel.leaveGameRoomToLobby()
+                        session.leaveGameRoomToLobby()
                     },
                     colors = ButtonDefaults.buttonColors(
                         containerColor = MaterialTheme.colorScheme.error,
@@ -1132,7 +1141,7 @@ fun GameRoomScreen(
                 .filter { it.deckId != pendingRenameDeck.deckId }
                 .map { it.name },
             onConfirmRename = { newName ->
-                viewModel.renameSavedDeck(pendingRenameDeck.deckId, newName)
+                decks.renameSavedDeck(pendingRenameDeck.deckId, newName)
                 deckPendingRename = null
             },
             onDismiss = { deckPendingRename = null }
@@ -1143,10 +1152,10 @@ fun GameRoomScreen(
     if (pendingCoverDeck != null) {
         ChangeDeckCoverCardDialog(
             deck = pendingCoverDeck,
-            onLoadDeckCards = viewModel::loadCoverCardOptionsForDeck,
-            onSearchDbCards = viewModel::searchCoverCardOptionsInDb,
+            onLoadDeckCards = decks::loadCoverCardOptionsForDeck,
+            onSearchDbCards = decks::searchCoverCardOptionsInDb,
             onSelectCoverCard = { cardName, imageUri ->
-                viewModel.updateSavedDeckCoverCard(pendingCoverDeck.deckId, cardName, imageUri)
+                decks.updateSavedDeckCoverCard(pendingCoverDeck.deckId, cardName, imageUri)
                 deckPendingCoverChange = null
             },
             onDismiss = { deckPendingCoverChange = null }
@@ -1174,7 +1183,7 @@ fun GameRoomScreen(
             confirmButton = {
                 Button(
                     onClick = {
-                        viewModel.deleteSavedDeck(pendingDeleteDeck.deckId)
+                        decks.deleteSavedDeck(pendingDeleteDeck.deckId)
                         deckPendingDeletion = null
                     },
                     colors = ButtonDefaults.buttonColors(
