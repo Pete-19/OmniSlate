@@ -564,8 +564,9 @@ internal class MatchController(
                 if (pendingGuestActions.acknowledge(applied.clientActionId)) resendPendingGuestActions()
             }
             _activeMatchState.value = pendingGuestActions.replay(nextAuth)
-            val flushNow = applied.action is GameAction.ConcedePlayer ||
-                (applied.action is GameAction.AdvancePhase && applied.action.passTurn)
+            val appliedAction = applied.action
+            val flushNow = appliedAction is GameAction.ConcedePlayer ||
+                (appliedAction is GameAction.AdvancePhase && appliedAction.passTurn)
             scheduleDebouncedSaveMatch(nextAuth, immediate = flushNow)
         }
     }

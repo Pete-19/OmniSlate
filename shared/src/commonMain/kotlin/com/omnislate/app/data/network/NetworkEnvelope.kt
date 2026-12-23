@@ -3,17 +3,15 @@ package com.omnislate.app.data.network
 import com.omnislate.app.game.model.CardInstance
 import com.omnislate.app.game.model.GameAction
 import com.omnislate.app.game.model.MatchState
+import com.omnislate.app.platform.PlatformLock
+import com.omnislate.app.platform.currentEpochMillis
+import com.omnislate.app.platform.gzipCompress
+import com.omnislate.app.platform.gzipDecompress
+import com.omnislate.app.platform.randomUuidString
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
-import java.io.ByteArrayInputStream
-import java.io.ByteArrayOutputStream
-import java.nio.ByteBuffer
-import java.util.Base64
-import java.util.UUID
-import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.atomic.AtomicInteger
-import java.util.zip.GZIPInputStream
-import java.util.zip.GZIPOutputStream
+import kotlin.io.encoding.Base64
+import kotlin.io.encoding.ExperimentalEncodingApi
 
 @Serializable
 sealed interface NetworkEnvelope {
@@ -28,7 +26,7 @@ sealed interface NetworkEnvelope {
         val action: GameAction,
         /** Optional client-local id so the Guest can reconcile optimistic pending actions without rubber-banding. */
         val clientActionId: String? = null,
-        override val envelopeId: String = UUID.randomUUID().toString()
+        override val envelopeId: String = randomUuidString()
     ) : NetworkEnvelope
 
     /**
@@ -45,7 +43,7 @@ sealed interface NetworkEnvelope {
         val elapsedMatchSeconds: Long = 0L,
         /** Number of undo snapshots currently available on the authoritative Host. */
         val undoDepth: Int = 0,
-        override val envelopeId: String = UUID.randomUUID().toString()
+        override val envelopeId: String = randomUuidString()
     ) : NetworkEnvelope
 
     /**
@@ -63,7 +61,7 @@ sealed interface NetworkEnvelope {
         val undoDepth: Int = 0,
         /** When true (e.g. after an undo revert), Guests discard optimistic in-flight actions. */
         val clearPendingActions: Boolean = false,
-        override val envelopeId: String = UUID.randomUUID().toString()
+        override val envelopeId: String = randomUuidString()
     ) : NetworkEnvelope
 
     /**
@@ -72,7 +70,7 @@ sealed interface NetworkEnvelope {
     @Serializable
     data class UndoRequest(
         val senderPlayerId: String,
-        override val envelopeId: String = UUID.randomUUID().toString()
+        override val envelopeId: String = randomUuidString()
     ) : NetworkEnvelope
 
     /**
@@ -84,7 +82,7 @@ sealed interface NetworkEnvelope {
         val senderPlayerId: String,
         val senderFriendCode: String? = null,
         val matchId: String? = null,
-        override val envelopeId: String = UUID.randomUUID().toString()
+        override val envelopeId: String = randomUuidString()
     ) : NetworkEnvelope
 
     /**
@@ -99,7 +97,7 @@ sealed interface NetworkEnvelope {
         val knownPresentPlayerIds: Set<String> = emptySet(),
         val stateSeq: Long = 0L,
         val elapsedMatchSeconds: Long = 0L,
-        override val envelopeId: String = UUID.randomUUID().toString()
+        override val envelopeId: String = randomUuidString()
     ) : NetworkEnvelope
 
     /**
@@ -112,7 +110,7 @@ sealed interface NetworkEnvelope {
         val seq: Long = 0L,
         val returnToRoomScreen: Boolean = false,
         val roomClosed: Boolean = false,
-        override val envelopeId: String = UUID.randomUUID().toString()
+        override val envelopeId: String = randomUuidString()
     ) : NetworkEnvelope
 
     /**
@@ -135,20 +133,24 @@ sealed interface NetworkEnvelope {
         val localSavedStateVersion: Long? = null,
         val localSavedTurnNumber: Int? = null,
         val localSavedTimestamp: Long? = null,
-        override val envelopeId: String = UUID.randomUUID().toString()
+        override val envelopeId: String = randomUuidString()
     ) : NetworkEnvelope
 }
 
-internal enum class SnapshotDisposition { REPLACE, RECEIPT_ONLY, IGNORE }
+enum class SnapshotDisposition { REPLACE, RECEIPT_ONLY, IGNORE }
 
-internal fun NetworkEnvelope.StateSnapshot.disposition(matchId: String?, lastSeq: Long): SnapshotDisposition =
+fun NetworkEnvelope.StateSnapshot.disposition(matchId: String?, lastSeq: Long): SnapshotDisposition =
     when {
         matchState.matchId != matchId || seq > lastSeq || (seq == 0L && lastSeq == 0L) -> SnapshotDisposition.REPLACE
         seq == lastSeq && !clearPendingActions -> SnapshotDisposition.RECEIPT_ONLY
         else -> SnapshotDisposition.IGNORE
     }
 
+@OptIn(ExperimentalEncodingApi::class)
 object NetworkEnvelopeCodec {
+
+    private val urlBase64NoPad = Base64.UrlSafe.withPadding(Base64.PaddingOption.ABSENT_OPTIONAL)
+    private val stdBase64OptionalPad = Base64.Default.withPadding(Base64.PaddingOption.ABSENT_OPTIONAL)
 
     val json = Json {
         ignoreUnknownKeys = true
@@ -158,12 +160,7 @@ object NetworkEnvelopeCodec {
 
     fun encodeToGzipBytes(envelope: NetworkEnvelope): ByteArray {
         val jsonText = json.encodeToString(NetworkEnvelope.serializer(), envelope)
-        return ByteArrayOutputStream().use { byteOut ->
-            GZIPOutputStream(byteOut).use { gzip ->
-                gzip.write(jsonText.toByteArray(Charsets.UTF_8))
-            }
-            byteOut.toByteArray()
-        }
+        return gzipCompress(jsonText.encodeToByteArray())
     }
 
     /**
@@ -172,32 +169,30 @@ object NetworkEnvelopeCodec {
      */
     fun encodeToGzipAndBase64(envelope: NetworkEnvelope): Pair<ByteArray, String> {
         val gz = encodeToGzipBytes(envelope)
-        val b64 = Base64.getUrlEncoder().withoutPadding().encodeToString(gz)
+        val b64 = urlBase64NoPad.encode(gz)
         return gz to b64
     }
 
     fun decodeFromBytes(bytes: ByteArray, isGzipped: Boolean): NetworkEnvelope {
         val jsonText = if (isGzipped) {
-            ByteArrayInputStream(bytes).use { byteIn ->
-                GZIPInputStream(byteIn).bufferedReader(Charsets.UTF_8).use { it.readText() }
-            }
+            gzipDecompress(bytes).decodeToString()
         } else {
-            bytes.toString(Charsets.UTF_8)
+            bytes.decodeToString()
         }
         return json.decodeFromString(NetworkEnvelope.serializer(), jsonText)
     }
 
     fun encodeToBase64Gzip(envelope: NetworkEnvelope): String {
         val gz = encodeToGzipBytes(envelope)
-        return Base64.getUrlEncoder().withoutPadding().encodeToString(gz)
+        return urlBase64NoPad.encode(gz)
     }
 
     fun decodeFromBase64Gzip(base64: String): NetworkEnvelope {
         val clean = base64.trim()
         val bytes = try {
-            Base64.getUrlDecoder().decode(clean)
+            urlBase64NoPad.decode(clean)
         } catch (_: IllegalArgumentException) {
-            Base64.getDecoder().decode(clean)
+            stdBase64OptionalPad.decode(clean)
         }
         return decodeFromBytes(bytes, isGzipped = true)
     }
@@ -205,31 +200,35 @@ object NetworkEnvelopeCodec {
 
 /**
  * Splits large binary payloads (e.g., 4-player Commander snapshots) into <= 14 KB frames so
- * WebRTC SCTP DataChannels never drop messages exceeding Android's SCTP max-message-size.
+ * WebRTC SCTP DataChannels never drop messages exceeding SCTP max-message-size.
  * Unchunked raw GZIP payloads (starting with 0x1F 0x8B) pass through transparently.
  */
 object DataChannelChunkCodec {
     private val MAGIC = byteArrayOf('P'.code.toByte(), 'S'.code.toByte(), 'C'.code.toByte(), 'K'.code.toByte())
     private const val HEADER_SIZE = 12 // 4 magic + 4 groupId + 2 index + 2 total
     const val DEFAULT_MAX_CHUNK_BYTES = 14_000
-    private val nextGroupId = AtomicInteger(1)
+    private val counterLock = PlatformLock()
+    private var nextGroupId = 1
 
     fun encodeFrames(payload: ByteArray, maxChunkBytes: Int = DEFAULT_MAX_CHUNK_BYTES): List<ByteArray> {
         if (payload.size <= maxChunkBytes) return listOf(payload)
-        val groupId = nextGroupId.incrementAndGet()
+        val groupId = counterLock.withLock {
+            nextGroupId += 1
+            nextGroupId
+        }
         val totalChunks = (payload.size + maxChunkBytes - 1) / maxChunkBytes
         val frames = ArrayList<ByteArray>(totalChunks)
         var offset = 0
         var index = 0
         while (offset < payload.size) {
             val len = minOf(maxChunkBytes, payload.size - offset)
-            val buf = ByteBuffer.allocate(HEADER_SIZE + len)
-            buf.put(MAGIC)
-            buf.putInt(groupId)
-            buf.putShort(index.toShort())
-            buf.putShort(totalChunks.toShort())
-            buf.put(payload, offset, len)
-            frames.add(buf.array())
+            val frame = ByteArray(HEADER_SIZE + len)
+            MAGIC.copyInto(frame, destinationOffset = 0)
+            writeIntBE(frame, 4, groupId)
+            writeShortBE(frame, 8, index)
+            writeShortBE(frame, 10, totalChunks)
+            payload.copyInto(frame, destinationOffset = HEADER_SIZE, startIndex = offset, endIndex = offset + len)
+            frames.add(frame)
             offset += len
             index++
         }
@@ -244,14 +243,39 @@ object DataChannelChunkCodec {
             frame[3] == MAGIC[3]
     }
 
+    private fun writeIntBE(dest: ByteArray, offset: Int, value: Int) {
+        dest[offset] = ((value ushr 24) and 0xFF).toByte()
+        dest[offset + 1] = ((value ushr 16) and 0xFF).toByte()
+        dest[offset + 2] = ((value ushr 8) and 0xFF).toByte()
+        dest[offset + 3] = (value and 0xFF).toByte()
+    }
+
+    private fun writeShortBE(dest: ByteArray, offset: Int, value: Int) {
+        dest[offset] = ((value ushr 8) and 0xFF).toByte()
+        dest[offset + 1] = (value and 0xFF).toByte()
+    }
+
+    private fun readIntBE(src: ByteArray, offset: Int): Int {
+        return ((src[offset].toInt() and 0xFF) shl 24) or
+            ((src[offset + 1].toInt() and 0xFF) shl 16) or
+            ((src[offset + 2].toInt() and 0xFF) shl 8) or
+            (src[offset + 3].toInt() and 0xFF)
+    }
+
+    private fun readUShortBE(src: ByteArray, offset: Int): Int {
+        return ((src[offset].toInt() and 0xFF) shl 8) or
+            (src[offset + 1].toInt() and 0xFF)
+    }
+
     class Reassembler(private val maxPendingGroups: Int = 32) {
         private data class PendingGroup(
             val totalChunks: Int,
-            val chunks: ConcurrentHashMap<Int, ByteArray> = ConcurrentHashMap(),
-            val createdMs: Long = System.currentTimeMillis()
+            val chunks: MutableMap<Int, ByteArray> = mutableMapOf(),
+            val createdMs: Long = currentEpochMillis()
         )
 
-        private val groups = ConcurrentHashMap<Int, PendingGroup>()
+        private val lock = PlatformLock()
+        private val groups = mutableMapOf<Int, PendingGroup>()
 
         /**
          * Accepts a raw DataChannel frame and returns the complete reassembled payload once all
@@ -259,38 +283,42 @@ object DataChannelChunkCodec {
          */
         fun accept(frame: ByteArray): ByteArray? {
             if (!isChunkedFrame(frame)) return frame
-            val buf = ByteBuffer.wrap(frame)
-            buf.position(4)
-            val groupId = buf.int
-            val index = buf.short.toInt() and 0xFFFF
-            val total = buf.short.toInt() and 0xFFFF
+            val groupId = readIntBE(frame, 4)
+            val index = readUShortBE(frame, 8)
+            val total = readUShortBE(frame, 10)
             if (total <= 0 || index >= total) return null
 
-            val body = ByteArray(frame.size - HEADER_SIZE)
-            buf.get(body)
+            val body = frame.copyOfRange(HEADER_SIZE, frame.size)
 
-            if (groups.size > maxPendingGroups) {
-                val cutoff = System.currentTimeMillis() - 15_000L
-                groups.entries.removeIf { it.value.createdMs < cutoff }
+            return lock.withLock {
+                if (groups.size > maxPendingGroups) {
+                    val cutoff = currentEpochMillis() - 15_000L
+                    val iterator = groups.entries.iterator()
+                    while (iterator.hasNext()) {
+                        if (iterator.next().value.createdMs < cutoff) {
+                            iterator.remove()
+                        }
+                    }
+                }
+
+                val group = groups.getOrPut(groupId) { PendingGroup(totalChunks = total) }
+                group.chunks[index] = body
+                if (group.chunks.size < group.totalChunks) return@withLock null
+
+                groups.remove(groupId)
+                val totalLen = (0 until group.totalChunks).sumOf { group.chunks[it]?.size ?: return@withLock null }
+                val out = ByteArray(totalLen)
+                var pos = 0
+                for (i in 0 until group.totalChunks) {
+                    val part = group.chunks[i] ?: return@withLock null
+                    part.copyInto(out, destinationOffset = pos)
+                    pos += part.size
+                }
+                out
             }
-
-            val group = groups.computeIfAbsent(groupId) { PendingGroup(totalChunks = total) }
-            group.chunks[index] = body
-            if (group.chunks.size < group.totalChunks) return null
-
-            groups.remove(groupId)
-            val totalLen = (0 until group.totalChunks).sumOf { group.chunks[it]?.size ?: return null }
-            val out = ByteArray(totalLen)
-            var pos = 0
-            for (i in 0 until group.totalChunks) {
-                val part = group.chunks[i] ?: return null
-                System.arraycopy(part, 0, out, pos, part.size)
-                pos += part.size
-            }
-            return out
         }
 
-        fun clear() {
+        fun clear() = lock.withLock {
             groups.clear()
         }
     }

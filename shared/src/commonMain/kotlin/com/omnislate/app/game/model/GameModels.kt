@@ -1,5 +1,6 @@
 package com.omnislate.app.game.model
 
+import com.omnislate.app.platform.currentEpochMillis
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
@@ -255,7 +256,7 @@ data class RevealedCardsEvent(
     val title: String,
     val cards: List<LogCardRef>,
     val dismissedByPlayerIds: Set<String> = emptySet(),
-    val timestamp: Long = System.currentTimeMillis()
+    val timestamp: Long = currentEpochMillis()
 )
 
 @Serializable
@@ -266,7 +267,7 @@ data class ControlRequest(
     val cardInstanceId: String,
     val cardName: String,
     val currentControllerId: String,
-    val timestamp: Long = System.currentTimeMillis()
+    val timestamp: Long = currentEpochMillis()
 )
 
 @Serializable
@@ -275,7 +276,7 @@ data class PriorityAlert(
     val senderPlayerId: String,
     val senderName: String,
     val message: String = "Holds priority / In response!",
-    val timestamp: Long = System.currentTimeMillis()
+    val timestamp: Long = currentEpochMillis()
 )
 
 @Serializable
@@ -294,7 +295,7 @@ data class GameLogEntry(
     val actorName: String,
     val message: String,
     val mentionedCards: List<LogCardRef> = emptyList(),
-    val timestamp: Long = System.currentTimeMillis(),
+    val timestamp: Long = currentEpochMillis(),
     val matchElapsedSeconds: Long = 0L,
     /** Player ID allowed to see [privateMessage] and [privateMentionedCards] (e.g. drawn card names). */
     val privateViewerPlayerId: String? = null,
@@ -345,7 +346,7 @@ data class MatchState(
     val hostPlayerId: String? = null,
     val stateVersion: Long = 0L,
     val elapsedMatchSeconds: Long = 0L,
-    val lastUpdatedTimestamp: Long = System.currentTimeMillis()
+    val lastUpdatedTimestamp: Long = currentEpochMillis()
 ) {
     fun canPlayerUndo(playerId: String, isMultiplayer: Boolean): Boolean {
         if (!isMultiplayer) return true
@@ -395,10 +396,12 @@ fun formatMatchTimer(totalSeconds: Long): String {
     val hours = clamped / 3600L
     val minutes = (clamped % 3600L) / 60L
     val seconds = clamped % 60L
+    val mm = minutes.toString().padStart(2, '0')
+    val ss = seconds.toString().padStart(2, '0')
     return if (hours > 0L) {
-        "%d:%02d:%02d".format(hours, minutes, seconds)
+        "$hours:$mm:$ss"
     } else {
-        "%02d:%02d".format(minutes, seconds)
+        "$mm:$ss"
     }
 }
 

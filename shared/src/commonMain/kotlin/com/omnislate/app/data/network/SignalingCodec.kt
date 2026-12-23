@@ -1,13 +1,12 @@
 package com.omnislate.app.data.network
 
+import com.omnislate.app.platform.gzipCompress
+import com.omnislate.app.platform.gzipDecompress
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
-import java.io.ByteArrayInputStream
-import java.io.ByteArrayOutputStream
-import java.util.Base64
-import java.util.zip.GZIPInputStream
-import java.util.zip.GZIPOutputStream
+import kotlin.io.encoding.Base64
+import kotlin.io.encoding.ExperimentalEncodingApi
 
 @Serializable
 data class IceCandidateDto(
@@ -25,9 +24,13 @@ data class SignalingPayload(
     val matchId: String? = null
 )
 
+@OptIn(ExperimentalEncodingApi::class)
 object SignalingCodec {
 
     const val CODE_PREFIX = "ARENA1:"
+
+    private val urlBase64NoPad = Base64.UrlSafe.withPadding(Base64.PaddingOption.ABSENT_OPTIONAL)
+    private val stdBase64OptionalPad = Base64.Default.withPadding(Base64.PaddingOption.ABSENT_OPTIONAL)
 
     private val json = Json {
         ignoreUnknownKeys = true
@@ -40,13 +43,8 @@ object SignalingCodec {
      */
     fun encode(payload: SignalingPayload): String {
         val rawJson = json.encodeToString(payload)
-        val compressedBytes = ByteArrayOutputStream().use { byteStream ->
-            GZIPOutputStream(byteStream).use { gzip ->
-                gzip.write(rawJson.toByteArray(Charsets.UTF_8))
-            }
-            byteStream.toByteArray()
-        }
-        val base64 = Base64.getUrlEncoder().withoutPadding().encodeToString(compressedBytes)
+        val compressedBytes = gzipCompress(rawJson.encodeToByteArray())
+        val base64 = urlBase64NoPad.encode(compressedBytes)
         return "$CODE_PREFIX$base64"
     }
 
@@ -61,16 +59,12 @@ object SignalingCodec {
         require(clean.isNotEmpty()) { "Invite code is empty." }
 
         val compressedBytes = try {
-            Base64.getUrlDecoder().decode(clean)
+            urlBase64NoPad.decode(clean)
         } catch (_: IllegalArgumentException) {
-            Base64.getDecoder().decode(clean)
+            stdBase64OptionalPad.decode(clean)
         }
 
-        val decompressedJson = ByteArrayInputStream(compressedBytes).use { byteIn ->
-            GZIPInputStream(byteIn).bufferedReader(Charsets.UTF_8).use { reader ->
-                reader.readText()
-            }
-        }
+        val decompressedJson = gzipDecompress(compressedBytes).decodeToString()
         return json.decodeFromString<SignalingPayload>(decompressedJson)
     }
 }

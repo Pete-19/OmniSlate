@@ -11,7 +11,7 @@ import kotlinx.coroutines.flow.asStateFlow
  * Otherwise a later request arriving first can acknowledge a lost earlier request.
  * Resending must reuse each original ID so the host can ignore duplicates.
  */
-internal class PendingGuestActions {
+class PendingGuestActions {
     data class Request(val clientActionId: String, val action: GameAction)
 
     private val requests = ArrayDeque<Request>()

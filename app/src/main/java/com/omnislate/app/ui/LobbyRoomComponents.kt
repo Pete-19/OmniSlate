@@ -615,16 +615,17 @@ internal fun RoomSeatCard(
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    if (!seat.isHost && seat.isConnected && !seat.transportLabel.isNullOrBlank()) {
+                    val seatTransport = seat.transportLabel
+                    if (!seat.isHost && seat.isConnected && !seatTransport.isNullOrBlank()) {
                         ArenaStatusPill(
                             text = when {
-                                seat.transportLabel.contains("WebRTC", ignoreCase = true) -> "WebRTC"
-                                seat.transportLabel.contains("Wi-Fi", ignoreCase = true) -> "Wi-Fi"
+                                seatTransport.contains("WebRTC", ignoreCase = true) -> "WebRTC"
+                                seatTransport.contains("Wi-Fi", ignoreCase = true) -> "Wi-Fi"
                                 else -> "Relay"
                             },
                             color = when {
-                                seat.transportLabel.contains("WebRTC", ignoreCase = true) ||
-                                    seat.transportLabel.contains("Wi-Fi", ignoreCase = true) -> MaterialTheme.colorScheme.tertiary
+                                seatTransport.contains("WebRTC", ignoreCase = true) ||
+                                    seatTransport.contains("Wi-Fi", ignoreCase = true) -> MaterialTheme.colorScheme.tertiary
                                 else -> MaterialTheme.colorScheme.secondary
                             }
                         )
@@ -978,16 +979,18 @@ internal fun DeckProfileDialog(
                                     fontWeight = FontWeight.Bold
                                 )
                                 ManaCostPipsRow(manaCost = summary.commanderManaCost, pipSize = 14.dp)
-                                if (!summary.commanderTypeLine.isNullOrBlank()) {
+                                val cmdTypeLine = summary.commanderTypeLine
+                                if (!cmdTypeLine.isNullOrBlank()) {
                                     Text(
-                                        text = summary.commanderTypeLine,
+                                        text = cmdTypeLine,
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.secondary
                                     )
                                 }
-                                if (!summary.commanderOracleText.isNullOrBlank()) {
+                                val cmdOracleText = summary.commanderOracleText
+                                if (!cmdOracleText.isNullOrBlank()) {
                                     OracleTextWithInlineMana(
-                                        oracleText = summary.commanderOracleText,
+                                        oracleText = cmdOracleText,
                                         fontSize = 12.sp,
                                         lineHeight = 17.sp
                                     )

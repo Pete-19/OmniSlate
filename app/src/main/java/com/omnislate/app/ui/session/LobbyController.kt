@@ -763,10 +763,11 @@ internal class LobbyController(
                     senderSeatId = targetSeatId
                 )
             }
-            if (!update.chatMessage.isNullOrBlank()) {
+            val chatMsg = update.chatMessage
+            if (!chatMsg.isNullOrBlank()) {
                 appendRoomChatOnHost(
                     senderName = guestDisplay,
-                    text = update.chatMessage.take(180),
+                    text = chatMsg.take(180),
                     isSystemEvent = false,
                     senderSeatId = targetSeatId
                 )

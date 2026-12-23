@@ -543,7 +543,8 @@ internal fun SavedDeckLargeCard(
                         )
                     }
 
-                    if (!deck.commanderName.isNullOrBlank()) {
+                    val cmdName = deck.commanderName
+                    if (!cmdName.isNullOrBlank()) {
                         Surface(
                             shape = RoundedCornerShape(8.dp),
                             color = MaterialTheme.colorScheme.surfaceContainerHigh,
@@ -562,7 +563,7 @@ internal fun SavedDeckLargeCard(
                                     modifier = Modifier.size(14.dp)
                                 )
                                 Text(
-                                    text = deck.commanderName,
+                                    text = cmdName,
                                     style = MaterialTheme.typography.labelMedium,
                                     fontWeight = FontWeight.Bold,
                                     color = MaterialTheme.colorScheme.onSurface,

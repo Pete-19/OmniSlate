@@ -23,4 +23,5 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "OmniSlate"
+include(":shared")
 include(":app")

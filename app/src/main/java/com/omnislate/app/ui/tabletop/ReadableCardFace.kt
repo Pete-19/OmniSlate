@@ -45,9 +45,10 @@ private fun CardTextFace(card: CardInstance) {
             textAlign = TextAlign.Center, fontWeight = FontWeight.Bold, maxLines = 2,
             modifier = Modifier.fillMaxWidth().padding(top = 5.dp)
         )
+        val mana = card.manaCost
         val center = when {
             card.power != null && card.toughness != null -> "${card.power}/${card.toughness}"
-            !card.manaCost.isNullOrBlank() -> card.manaCost
+            !mana.isNullOrBlank() -> mana
             else -> card.typeLine.substringBefore(" —").take(10)
         }
         Text(

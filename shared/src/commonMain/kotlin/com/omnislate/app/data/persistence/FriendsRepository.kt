@@ -1,11 +1,12 @@
 package com.omnislate.app.data.persistence
 
-import kotlinx.coroutines.Dispatchers
+import com.omnislate.app.platform.PlatformFileStorage
+import com.omnislate.app.platform.currentEpochMillis
+import com.omnislate.app.platform.ioDispatcher
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
-import java.io.File
 import kotlin.random.Random
 
 @Serializable
@@ -26,15 +27,14 @@ data class SavedFriend(
     val friendCode: String,
     val displayName: String,
     val lastKnownLanIp: String? = null,
-    val addedTimestamp: Long = System.currentTimeMillis(),
+    val addedTimestamp: Long = currentEpochMillis(),
     val status: FriendRelationStatus = FriendRelationStatus.CONFIRMED
 )
 
-class FriendsRepository(rootDir: File) {
+class FriendsRepository(private val storage: PlatformFileStorage) {
 
-    private val multiplayerDir = File(rootDir, "multiplayer").apply { mkdirs() }
-    private val profileFile = File(multiplayerDir, "local_profile.json")
-    private val friendsFile = File(multiplayerDir, "saved_friends.json")
+    private val profilePath = "multiplayer/local_profile.json"
+    private val friendsPath = "multiplayer/saved_friends.json"
 
     private val json = Json {
         prettyPrint = true
@@ -55,10 +55,10 @@ class FriendsRepository(rootDir: File) {
     }
 
     suspend fun getOrCreateLocalProfile(defaultName: String = "Player"): LocalFriendProfile =
-        withContext(Dispatchers.IO) {
-            if (profileFile.exists()) {
+        withContext(ioDispatcher) {
+            storage.readText(profilePath)?.let { raw ->
                 runCatching {
-                    json.decodeFromString(LocalFriendProfile.serializer(), profileFile.readText())
+                    json.decodeFromString(LocalFriendProfile.serializer(), raw)
                 }.getOrNull()?.takeIf { it.friendCode.length >= 4 }?.let { return@withContext it }
             }
             val generated = LocalFriendProfile(
@@ -69,18 +69,18 @@ class FriendsRepository(rootDir: File) {
             generated
         }
 
-    suspend fun saveLocalProfile(profile: LocalFriendProfile) = withContext(Dispatchers.IO) {
+    suspend fun saveLocalProfile(profile: LocalFriendProfile) = withContext(ioDispatcher) {
         val normalized = profile.copy(
             friendCode = normalizeFriendCode(profile.friendCode),
             displayName = profile.displayName.trim().ifEmpty { "Player" }
         )
-        profileFile.writeText(json.encodeToString(LocalFriendProfile.serializer(), normalized))
+        storage.writeText(profilePath, json.encodeToString(LocalFriendProfile.serializer(), normalized))
     }
 
-    suspend fun listFriends(): List<SavedFriend> = withContext(Dispatchers.IO) {
-        if (!friendsFile.exists()) return@withContext emptyList()
+    suspend fun listFriends(): List<SavedFriend> = withContext(ioDispatcher) {
+        val raw = storage.readText(friendsPath) ?: return@withContext emptyList()
         val decoded = runCatching {
-            json.decodeFromString(ListSerializer(SavedFriend.serializer()), friendsFile.readText())
+            json.decodeFromString(ListSerializer(SavedFriend.serializer()), raw)
         }.getOrDefault(emptyList())
         sortFriends(decoded)
     }
@@ -90,7 +90,7 @@ class FriendsRepository(rootDir: File) {
         displayName: String,
         lastKnownLanIp: String? = null,
         status: FriendRelationStatus? = null
-    ): List<SavedFriend> = withContext(Dispatchers.IO) {
+    ): List<SavedFriend> = withContext(ioDispatcher) {
         val code = normalizeFriendCode(friendCode)
         if (code.length < 4) return@withContext listFriends()
 
@@ -119,7 +119,7 @@ class FriendsRepository(rootDir: File) {
             )
         }
         val sorted = sortFriends(current)
-        friendsFile.writeText(json.encodeToString(ListSerializer(SavedFriend.serializer()), sorted))
+        storage.writeText(friendsPath, json.encodeToString(ListSerializer(SavedFriend.serializer()), sorted))
         sorted
     }
 
@@ -131,7 +131,7 @@ class FriendsRepository(rootDir: File) {
         friendCode: String,
         displayName: String,
         lastKnownLanIp: String? = null
-    ): List<SavedFriend> = withContext(Dispatchers.IO) {
+    ): List<SavedFriend> = withContext(ioDispatcher) {
         val code = normalizeFriendCode(friendCode)
         val current = listFriends().toMutableList()
         val existingIdx = current.indexOfFirst { it.friendCode.equals(code, ignoreCase = true) }
@@ -148,7 +148,7 @@ class FriendsRepository(rootDir: File) {
             lastKnownLanIp = lastKnownLanIp ?: prev.lastKnownLanIp
         )
         val sorted = sortFriends(current)
-        friendsFile.writeText(json.encodeToString(ListSerializer(SavedFriend.serializer()), sorted))
+        storage.writeText(friendsPath, json.encodeToString(ListSerializer(SavedFriend.serializer()), sorted))
         sorted
     }
 
@@ -162,7 +162,7 @@ class FriendsRepository(rootDir: File) {
         friendCode: String,
         displayName: String,
         lastKnownLanIp: String? = null
-    ): Pair<List<SavedFriend>, Boolean> = withContext(Dispatchers.IO) {
+    ): Pair<List<SavedFriend>, Boolean> = withContext(ioDispatcher) {
         val code = normalizeFriendCode(friendCode)
         if (code.length < 4) return@withContext listFriends() to false
 
@@ -200,7 +200,7 @@ class FriendsRepository(rootDir: File) {
             )
         }
         val sorted = sortFriends(current)
-        friendsFile.writeText(json.encodeToString(ListSerializer(SavedFriend.serializer()), sorted))
+        storage.writeText(friendsPath, json.encodeToString(ListSerializer(SavedFriend.serializer()), sorted))
         sorted to autoAccepted
     }
 
@@ -208,7 +208,7 @@ class FriendsRepository(rootDir: File) {
         friendCode: String,
         displayName: String? = null,
         lastKnownLanIp: String? = null
-    ): List<SavedFriend> = withContext(Dispatchers.IO) {
+    ): List<SavedFriend> = withContext(ioDispatcher) {
         val code = normalizeFriendCode(friendCode)
         val current = listFriends().toMutableList()
         val existingIdx = current.indexOfFirst { it.friendCode.equals(code, ignoreCase = true) }
@@ -234,14 +234,14 @@ class FriendsRepository(rootDir: File) {
             )
         }
         val sorted = sortFriends(current)
-        friendsFile.writeText(json.encodeToString(ListSerializer(SavedFriend.serializer()), sorted))
+        storage.writeText(friendsPath, json.encodeToString(ListSerializer(SavedFriend.serializer()), sorted))
         sorted
     }
 
-    suspend fun removeFriend(friendCode: String): List<SavedFriend> = withContext(Dispatchers.IO) {
+    suspend fun removeFriend(friendCode: String): List<SavedFriend> = withContext(ioDispatcher) {
         val code = normalizeFriendCode(friendCode)
         val updated = listFriends().filterNot { it.friendCode.equals(code, ignoreCase = true) }
-        friendsFile.writeText(json.encodeToString(ListSerializer(SavedFriend.serializer()), updated))
+        storage.writeText(friendsPath, json.encodeToString(ListSerializer(SavedFriend.serializer()), updated))
         updated
     }
 

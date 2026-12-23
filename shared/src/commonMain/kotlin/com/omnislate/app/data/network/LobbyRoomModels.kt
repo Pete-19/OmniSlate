@@ -1,9 +1,8 @@
 package com.omnislate.app.data.network
 
-import com.omnislate.app.domain.deck.DeckEditorEntry
-import com.omnislate.app.domain.deck.DeckZone
 import com.omnislate.app.game.model.CardInstance
 import com.omnislate.app.game.model.GameZone
+import com.omnislate.app.platform.currentEpochMillis
 import kotlinx.serialization.Serializable
 import kotlin.math.roundToInt
 
@@ -49,8 +48,8 @@ data class PublicDeckSummary(
         get() = mainboardCount + commanderCount
 
     companion object {
-        private val SYMBOL_REGEX = Regex("""\{([^}]+)\}""")
-        private val WUBRG_ORDER = listOf("W", "U", "B", "R", "G")
+        val SYMBOL_REGEX = Regex("""\{([^}]+)\}""")
+        val WUBRG_ORDER = listOf("W", "U", "B", "R", "G")
 
         fun estimateManaValue(manaCost: String?): Int {
             if (manaCost.isNullOrBlank()) return 0
@@ -120,14 +119,14 @@ data class PublicDeckSummary(
                 0f
             }
 
-            val groupedMain = playable
-                .groupBy { it.name }
-                .entries
-                .sortedBy { it.key }
-                .map { (name, list) ->
-                    val prefix = if (list.any { it.zone == GameZone.COMMAND }) "[CMDR] " else ""
-                    "${list.size}x $prefix$name"
-                }
+            val groupedMain = mainboard.groupingBy { it.name }.eachCount().entries
+                .sortedBy { it.key.lowercase() }
+                .map { (name, qty) -> "${qty}x $name" }
+            val groupedCmd = commanders.groupingBy { it.name }.eachCount().entries
+                .map { (name, qty) -> "${qty}x $name (Commander)" }
+            val groupedSb = sideboard.groupingBy { it.name }.eachCount().entries
+                .sortedBy { it.key.lowercase() }
+                .map { (name, qty) -> "${qty}x $name (SB)" }
 
             return PublicDeckSummary(
                 deckName = deckName.trim().ifEmpty { "Loaded Deck" },
@@ -136,7 +135,8 @@ data class PublicDeckSummary(
                 commanderCount = commanders.size,
                 sideboardCount = sideboard.size,
                 commanderNames = commanders.map { it.name }.distinct(),
-                commanderImageUri = primaryCmd?.imageUri ?: playable.firstOrNull { it.imageUri != null }?.imageUri,
+                commanderImageUri = primaryCmd?.imageUri
+                    ?: playable.firstOrNull { !it.imageUri.isNullOrBlank() }?.imageUri,
                 commanderBackImageUri = primaryCmd?.backImageUri,
                 commanderManaCost = primaryCmd?.manaCost,
                 commanderTypeLine = primaryCmd?.typeLine,
@@ -149,88 +149,7 @@ data class PublicDeckSummary(
                 artifactEnchantmentCount = artEnchOther,
                 landCount = lands,
                 averageCmc = avgCmc,
-                cardListLines = groupedMain
-            )
-        }
-
-        fun fromEditorEntries(
-            deckName: String,
-            formatLabel: String,
-            entries: List<DeckEditorEntry>
-        ): PublicDeckSummary {
-            val commanders = entries.filter { it.zone == DeckZone.COMMANDER }
-            val sideboard = entries.filter { it.zone == DeckZone.SIDEBOARD }
-            val mainboard = entries.filter { it.zone == DeckZone.MAIN }
-            val playable = commanders + mainboard
-
-            val primaryCmd = commanders.firstOrNull()?.card
-                ?: playable.firstOrNull { it.card?.typeLine?.contains("Legendary", ignoreCase = true) == true }?.card
-
-            val colorsFound = mutableSetOf<String>()
-            for (entry in playable) {
-                val card = entry.card ?: continue
-                val combined = "${card.manaCost.orEmpty()} ${card.oracleText.orEmpty()}"
-                for (match in SYMBOL_REGEX.findAll(combined)) {
-                    val token = match.groupValues[1].uppercase()
-                    for (c in WUBRG_ORDER) {
-                        if (token.contains(c)) colorsFound.add(c)
-                    }
-                }
-            }
-            val orderedColors = WUBRG_ORDER.filter { it in colorsFound }
-                .ifEmpty { if (playable.isNotEmpty()) listOf("C") else emptyList() }
-
-            var creatures = 0
-            var lands = 0
-            var spells = 0
-            var artEnchOther = 0
-            var nonLandCmcSum = 0.0
-            var nonLandCount = 0
-
-            for (entry in playable) {
-                val qty = entry.quantity
-                val lower = entry.card?.typeLine?.lowercase().orEmpty()
-                val isLand = lower.contains("land")
-                when {
-                    isLand -> lands += qty
-                    lower.contains("creature") -> creatures += qty
-                    lower.contains("instant") || lower.contains("sorcery") -> spells += qty
-                    else -> artEnchOther += qty
-                }
-                if (!isLand) {
-                    val cmc = entry.card?.cmc ?: estimateManaValue(entry.card?.manaCost).toDouble()
-                    nonLandCmcSum += cmc * qty
-                    nonLandCount += qty
-                }
-            }
-
-            val avgCmc = if (nonLandCount > 0) {
-                ((nonLandCmcSum.toFloat() / nonLandCount.toFloat()) * 100f).roundToInt() / 100f
-            } else {
-                0f
-            }
-
-            return PublicDeckSummary(
-                deckName = deckName.trim().ifEmpty { "Loaded Deck" },
-                formatLabel = formatLabel,
-                mainboardCount = mainboard.sumOf { it.quantity },
-                commanderCount = commanders.sumOf { it.quantity },
-                sideboardCount = sideboard.sumOf { it.quantity },
-                commanderNames = commanders.map { it.name }.distinct(),
-                commanderImageUri = primaryCmd?.imageUriNormal
-                    ?: playable.firstOrNull { it.card?.imageUriNormal != null }?.card?.imageUriNormal,
-                commanderBackImageUri = primaryCmd?.backImageUri,
-                commanderManaCost = primaryCmd?.manaCost,
-                commanderTypeLine = primaryCmd?.typeLine,
-                commanderOracleText = primaryCmd?.oracleText,
-                commanderPower = primaryCmd?.power,
-                commanderToughness = primaryCmd?.toughness,
-                colorIdentity = orderedColors,
-                creatureCount = creatures,
-                spellCount = spells,
-                artifactEnchantmentCount = artEnchOther,
-                landCount = lands,
-                averageCmc = avgCmc
+                cardListLines = groupedCmd + groupedMain + groupedSb
             )
         }
     }
@@ -270,7 +189,7 @@ data class RoomChatMessage(
     val senderName: String,
     val text: String,
     val isSystemEvent: Boolean = false,
-    val timestamp: Long = System.currentTimeMillis(),
+    val timestamp: Long = currentEpochMillis(),
     val senderSeatId: String? = null,
     val matchElapsedSeconds: Long? = null
 )
@@ -292,7 +211,7 @@ data class LobbyRoomState(
     val lastWinnerSeatId: String? = null,
     val lastLoserSeatId: String? = null,
     val chatLog: List<RoomChatMessage> = emptyList(),
-    val updatedTimestamp: Long = System.currentTimeMillis(),
+    val updatedTimestamp: Long = currentEpochMillis(),
     val hostSeatPlayerId: String = "player_1",
     val resumedMatchId: String? = null,
     val resumedStateVersion: Long = 0L,

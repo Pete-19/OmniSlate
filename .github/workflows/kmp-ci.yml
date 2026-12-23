@@ -1,0 +1,42 @@
+name: KMP Android & iOS CI
+
+on:
+  push:
+    branches: [ master, kmp-ios ]
+  pull_request:
+    branches: [ master, kmp-ios ]
+  workflow_dispatch:
+
+jobs:
+  android-and-jvm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Run shared JVM tests and Android unit tests
+        run: ./gradlew :shared:jvmTest :app:testGithubDebugUnitTest :app:testPlayDebugUnitTest
+      - name: Assemble Android debug APKs
+        run: ./gradlew :app:assembleGithubDebug :app:assemblePlayDebug
+
+  ios-shared:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Run shared KMP tests on iOS Simulator
+        run: ./gradlew :shared:iosSimulatorArm64Test
+      - name: Build OmniSlateShared iOS frameworks
+        run: ./gradlew :shared:linkDebugFrameworkIosSimulatorArm64 :shared:linkReleaseFrameworkIosArm64
+      - name: Upload iOS Simulator Framework artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: OmniSlateShared-iosSimulatorArm64-framework
+          path: shared/build/bin/iosSimulatorArm64/debugFramework/OmniSlateShared.framework

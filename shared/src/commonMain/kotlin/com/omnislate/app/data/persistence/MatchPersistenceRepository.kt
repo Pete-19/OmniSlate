@@ -2,11 +2,12 @@ package com.omnislate.app.data.persistence
 
 import com.omnislate.app.game.model.MatchState
 import com.omnislate.app.game.model.TurnPhase
-import kotlinx.coroutines.Dispatchers
+import com.omnislate.app.platform.PlatformFileStorage
+import com.omnislate.app.platform.currentEpochMillis
+import com.omnislate.app.platform.ioDispatcher
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
-import java.io.File
 
 data class SavedMatchSeatSummary(
     val playerId: String,
@@ -34,7 +35,7 @@ data class SavedDeck(
     val rawContent: String,
     val formatLabel: String = "Plaintext",
     val cardCount: Int = 0,
-    val lastUpdatedTimestamp: Long = System.currentTimeMillis(),
+    val lastUpdatedTimestamp: Long = currentEpochMillis(),
     val commanderImageUri: String? = null,
     val colorIdentity: List<String> = emptyList(),
     val averageCmc: Float = 0f,
@@ -62,37 +63,29 @@ data class SavedDeck(
 }
 
 class MatchPersistenceRepository(
-    private val rootFilesDir: File,
+    private val storage: PlatformFileStorage,
     private val json: Json = defaultJson
 ) {
-    private val savesDir: File
-        get() = File(rootFilesDir, "saves").apply { mkdirs() }
-
-    private val decksDir: File
-        get() = File(rootFilesDir, "decks").apply { mkdirs() }
-
-    suspend fun saveMatch(state: MatchState) = withContext(Dispatchers.IO) {
-        val targetFile = fileForMatch(state.matchId)
+    suspend fun saveMatch(state: MatchState) = withContext(ioDispatcher) {
         val serialized = json.encodeToString(MatchState.serializer(), state)
-        targetFile.writeText(serialized, Charsets.UTF_8)
+        storage.writeText(pathForMatch(state.matchId), serialized)
     }
 
-    suspend fun loadMatch(matchId: String): MatchState? = withContext(Dispatchers.IO) {
-        val file = fileForMatch(matchId)
-        if (!file.exists()) return@withContext null
+    suspend fun loadMatch(matchId: String): MatchState? = withContext(ioDispatcher) {
+        val raw = storage.readText(pathForMatch(matchId)) ?: return@withContext null
         runCatching {
-            json.decodeFromString(MatchState.serializer(), file.readText(Charsets.UTF_8))
+            json.decodeFromString(MatchState.serializer(), raw)
         }.getOrNull()
     }
 
-    suspend fun listSavedMatches(): List<MatchSummary> = withContext(Dispatchers.IO) {
-        val files = savesDir.listFiles { file ->
-            file.isFile && file.name.startsWith("match_") && file.name.endsWith(".json")
-        } ?: return@withContext emptyList()
+    suspend fun listSavedMatches(): List<MatchSummary> = withContext(ioDispatcher) {
+        val fileNames = storage.listFileNames(SAVES_DIR)
+            .filter { it.startsWith("match_") && it.endsWith(".json") }
 
-        files.mapNotNull { file ->
+        fileNames.mapNotNull { fileName ->
+            val raw = storage.readText("$SAVES_DIR/$fileName") ?: return@mapNotNull null
             runCatching {
-                val state = json.decodeFromString(MatchState.serializer(), file.readText(Charsets.UTF_8))
+                val state = json.decodeFromString(MatchState.serializer(), raw)
                 MatchSummary(
                     matchId = state.matchId,
                     playerNames = state.players.map { it.name },
@@ -114,72 +107,63 @@ class MatchPersistenceRepository(
         }.sortedByDescending { it.lastUpdatedTimestamp }
     }
 
-    suspend fun deleteMatch(matchId: String) = withContext(Dispatchers.IO) {
-        val file = fileForMatch(matchId)
-        if (file.exists()) {
-            file.delete()
-        }
+    suspend fun deleteMatch(matchId: String) = withContext(ioDispatcher) {
+        storage.delete(pathForMatch(matchId))
     }
 
-    suspend fun saveDeck(deck: SavedDeck) = withContext(Dispatchers.IO) {
-        val targetFile = fileForDeck(deck.deckId)
+    suspend fun saveDeck(deck: SavedDeck) = withContext(ioDispatcher) {
         val serialized = json.encodeToString(SavedDeck.serializer(), deck)
-        targetFile.writeText(serialized, Charsets.UTF_8)
+        storage.writeText(pathForDeck(deck.deckId), serialized)
     }
 
-    suspend fun listSavedDecks(): List<SavedDeck> = withContext(Dispatchers.IO) {
-        val files = decksDir.listFiles { file ->
-            file.isFile && file.name.startsWith("deck_") && file.name.endsWith(".json")
-        } ?: return@withContext emptyList()
+    suspend fun listSavedDecks(): List<SavedDeck> = withContext(ioDispatcher) {
+        val fileNames = storage.listFileNames(DECKS_DIR)
+            .filter { it.startsWith("deck_") && it.endsWith(".json") }
 
-        files.mapNotNull { file ->
+        fileNames.mapNotNull { fileName ->
+            val raw = storage.readText("$DECKS_DIR/$fileName") ?: return@mapNotNull null
             runCatching {
-                json.decodeFromString(SavedDeck.serializer(), file.readText(Charsets.UTF_8))
+                json.decodeFromString(SavedDeck.serializer(), raw)
             }.getOrNull()
         }.sortedByDescending { it.lastUpdatedTimestamp }
     }
 
-    suspend fun deleteDeck(deckId: String) = withContext(Dispatchers.IO) {
-        val file = fileForDeck(deckId)
-        if (file.exists()) {
-            file.delete()
-        }
+    suspend fun deleteDeck(deckId: String) = withContext(ioDispatcher) {
+        storage.delete(pathForDeck(deckId))
         if (loadLastUsedDeckId() == deckId) {
             clearLastUsedDeckId()
         }
     }
 
-    suspend fun saveLastUsedDeckId(deckId: String) = withContext(Dispatchers.IO) {
-        lastUsedDeckFile.writeText(deckId.trim(), Charsets.UTF_8)
+    suspend fun saveLastUsedDeckId(deckId: String) = withContext(ioDispatcher) {
+        storage.writeText(LAST_USED_DECK_PATH, deckId.trim())
     }
 
-    suspend fun loadLastUsedDeckId(): String? = withContext(Dispatchers.IO) {
-        if (!lastUsedDeckFile.exists()) return@withContext null
-        runCatching { lastUsedDeckFile.readText(Charsets.UTF_8).trim() }
-            .getOrNull()
+    suspend fun loadLastUsedDeckId(): String? = withContext(ioDispatcher) {
+        storage.readText(LAST_USED_DECK_PATH)
+            ?.trim()
             ?.takeIf { it.isNotEmpty() }
     }
 
-    suspend fun clearLastUsedDeckId() = withContext(Dispatchers.IO) {
-        if (lastUsedDeckFile.exists()) {
-            lastUsedDeckFile.delete()
-        }
+    suspend fun clearLastUsedDeckId() = withContext(ioDispatcher) {
+        storage.delete(LAST_USED_DECK_PATH)
     }
 
-    private val lastUsedDeckFile: File
-        get() = File(decksDir, "last_used_deck_id.txt")
-
-    private fun fileForMatch(matchId: String): File {
+    private fun pathForMatch(matchId: String): String {
         val safeId = matchId.replace(Regex("[^A-Za-z0-9_-]"), "_")
-        return File(savesDir, "match_$safeId.json")
+        return "$SAVES_DIR/match_$safeId.json"
     }
 
-    private fun fileForDeck(deckId: String): File {
+    private fun pathForDeck(deckId: String): String {
         val safeId = deckId.replace(Regex("[^A-Za-z0-9_-]"), "_")
-        return File(decksDir, "deck_$safeId.json")
+        return "$DECKS_DIR/deck_$safeId.json"
     }
 
     companion object {
+        private const val SAVES_DIR = "saves"
+        private const val DECKS_DIR = "decks"
+        private const val LAST_USED_DECK_PATH = "$DECKS_DIR/last_used_deck_id.txt"
+
         val defaultJson = Json {
             ignoreUnknownKeys = true
             encodeDefaults = true

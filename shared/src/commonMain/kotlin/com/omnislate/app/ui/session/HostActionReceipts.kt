@@ -5,7 +5,7 @@ import com.omnislate.app.game.model.GameReducer
 import com.omnislate.app.game.model.MatchState
 
 /** Accessed on the session's main dispatcher. Retries from one seat cannot evict another's IDs. */
-internal class HostActionReceipts {
+class HostActionReceipts {
     private val recent = mutableMapOf<String, LinkedHashSet<String>>()
 
     fun shouldApply(state: MatchState, seat: String, id: String?, action: GameAction): Boolean {

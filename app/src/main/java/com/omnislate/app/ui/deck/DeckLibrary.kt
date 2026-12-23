@@ -2,6 +2,7 @@ package com.omnislate.app.ui.deck
 
 import com.omnislate.app.data.local.CardDao
 import com.omnislate.app.data.network.PublicDeckSummary
+import com.omnislate.app.data.network.fromEditorEntries
 import com.omnislate.app.data.persistence.MatchPersistenceRepository
 import com.omnislate.app.data.persistence.SavedDeck
 import com.omnislate.app.data.persistence.UserDeckBackupManager

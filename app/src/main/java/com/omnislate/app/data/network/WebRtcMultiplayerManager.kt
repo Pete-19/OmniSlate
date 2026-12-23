@@ -54,74 +54,6 @@ import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
-enum class MultiplayerRole {
-    SOLO,
-    HOST,
-    GUEST
-}
-
-enum class PeerSeatStatus(val label: String) {
-    IDLE("Ready to Invite Friend"),
-    GATHERING_ICE("Connecting to Friend..."),
-    OFFER_READY("Waiting for Friend to Accept..."),
-    CONNECTING("Completing Handshake..."),
-    CONNECTED("Connected (Live Ready)"),
-    DISCONNECTED("Disconnected"),
-    ERROR("Connection Error")
-}
-
-enum class PeerTransportType(val label: String) {
-    NONE("Not Connected"),
-    WEBRTC("WebRTC Direct"),
-    LAN("Wi-Fi Direct"),
-    RELAY("Internet Relay")
-}
-
-data class PeerSeatState(
-    val seatPlayerId: String,
-    val seatName: String,
-    val friendCode: String? = null,
-    val status: PeerSeatStatus = PeerSeatStatus.IDLE,
-    val transportType: PeerTransportType = PeerTransportType.NONE,
-    val offerCode: String? = null,
-    val errorMessage: String? = null
-)
-
-data class FriendOnlineStatus(
-    val friendCode: String,
-    val displayName: String,
-    val isOnline: Boolean = false,
-    val isSameWifiLan: Boolean = false,
-    val lanIp: String? = null,
-    val lanTcpPort: Int? = null,
-    val lastSeenMs: Long = 0L,
-    val hostingResumedMatchId: String? = null,
-    val hostingRoomId: String? = null,
-    val hostingSeatPlayerId: String? = null,
-    val hostingStateVersion: Long = 0L,
-    val hostingTurnNumber: Int = 0,
-    val hostingLastUpdatedMs: Long = 0L,
-    val hostingIsLiveInMatch: Boolean = false
-)
-
-@Serializable
-data class IncomingMatchInvite(
-    val inviteId: String,
-    val hostFriendCode: String,
-    val hostDisplayName: String,
-    val roomId: String,
-    val assignedSeatPlayerId: String,
-    val offerCode: String? = null,
-    val hostLanIp: String? = null,
-    val hostLanPort: Int? = null,
-    val hostSeatPlayerId: String = "player_1",
-    val resumedMatchId: String? = null,
-    val resumedStateVersion: Long = 0L,
-    val resumedTurnNumber: Int = 0,
-    val resumedLastUpdatedMs: Long = 0L,
-    val hostIsLiveInMatch: Boolean = false
-)
-
 @Serializable
 private data class FriendSignalPacket(
     val packetId: String,
@@ -785,10 +717,12 @@ class WebRtcMultiplayerManager(
 
         // Open direct LAN TCP socket if friend's LAN IP is known
         val friendOnline = _onlineFriends.value[cleanFriendCode]
-        if (friendOnline?.lanIp != null && (friendOnline.lanTcpPort ?: 0) > 0) {
+        val friendLanIp = friendOnline?.lanIp
+        val friendLanPort = friendOnline?.lanTcpPort ?: 0
+        if (friendLanIp != null && friendLanPort > 0) {
             connectLanSocketToPeer(
-                ip = friendOnline.lanIp,
-                port = friendOnline.lanTcpPort!!,
+                ip = friendLanIp,
+                port = friendLanPort,
                 peerFriendCode = cleanFriendCode,
                 seatPlayerId = targetSeatId,
                 asHost = true
@@ -855,10 +789,12 @@ class WebRtcMultiplayerManager(
         joinSharedRoomWebSocket(invite.roomId)
 
         // 1. If Host provided a LAN IP on the same Wi-Fi, connect via direct TCP socket (<50ms)!
-        if (!invite.hostLanIp.isNullOrBlank() && (invite.hostLanPort ?: 0) > 0) {
+        val hostLanIp = invite.hostLanIp
+        val hostLanPort = invite.hostLanPort ?: 0
+        if (!hostLanIp.isNullOrBlank() && hostLanPort > 0) {
             connectLanSocketToPeer(
-                ip = invite.hostLanIp,
-                port = invite.hostLanPort!!,
+                ip = hostLanIp,
+                port = hostLanPort,
                 peerFriendCode = invite.hostFriendCode,
                 seatPlayerId = invite.assignedSeatPlayerId,
                 asHost = false
@@ -883,9 +819,10 @@ class WebRtcMultiplayerManager(
         )
 
         // 3. Also complete WebRTC Offer/Answer in the background if Offer code is present
-        if (!invite.offerCode.isNullOrBlank()) {
+        val inviteOfferCode = invite.offerCode
+        if (!inviteOfferCode.isNullOrBlank()) {
             acceptHostOfferAndGenerateAnswer(
-                rawOfferCode = invite.offerCode,
+                rawOfferCode = inviteOfferCode,
                 autoSendAnswerToHostCode = invite.hostFriendCode,
                 roomId = invite.roomId
             )
@@ -1746,10 +1683,12 @@ class WebRtcMultiplayerManager(
                     val code = seat.friendCode ?: seatToFriendCode[seat.seatPlayerId] ?: continue
                     if (code.uppercase() !in directCodes) {
                         val online = _onlineFriends.value[code.uppercase()]
-                        if (online?.lanIp != null && (online.lanTcpPort ?: 0) > 0) {
+                        val onlineLanIp = online?.lanIp
+                        val onlineLanPort = online?.lanTcpPort ?: 0
+                        if (onlineLanIp != null && onlineLanPort > 0) {
                             connectLanSocketToPeer(
-                                ip = online.lanIp,
-                                port = online.lanTcpPort!!,
+                                ip = onlineLanIp,
+                                port = onlineLanPort,
                                 peerFriendCode = code,
                                 seatPlayerId = seat.seatPlayerId,
                                 asHost = true
@@ -1762,10 +1701,12 @@ class WebRtcMultiplayerManager(
                 val hostCode = connectedHostFriendCode ?: return
                 if (hostCode.uppercase() !in directCodes) {
                     val online = _onlineFriends.value[hostCode.uppercase()]
-                    if (online?.lanIp != null && (online.lanTcpPort ?: 0) > 0) {
+                    val onlineLanIp = online?.lanIp
+                    val onlineLanPort = online?.lanTcpPort ?: 0
+                    if (onlineLanIp != null && onlineLanPort > 0) {
                         connectLanSocketToPeer(
-                            ip = online.lanIp,
-                            port = online.lanTcpPort!!,
+                            ip = onlineLanIp,
+                            port = onlineLanPort,
                             peerFriendCode = hostCode,
                             seatPlayerId = _localSeatPlayerId.value,
                             asHost = false
